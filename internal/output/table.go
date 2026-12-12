@@ -127,7 +127,7 @@ func FormatCSV(docs []bson.D, columns []string) string {
 		_ = w.Write(row)
 	}
 	w.Flush()
-	return strings.TrimRight(buf.String(), "\n")
+	return strings.TrimSuffix(buf.String(), "\n")
 }
 
 // FormatTSV renders a slice of BSON documents as tab-separated values.
@@ -154,8 +154,9 @@ func FormatMarkdown(docs []bson.D, columns []string) string {
 	if len(cols) == 0 {
 		return "(0 rows)"
 	}
+	mdReplacer := strings.NewReplacer(`\`, `\\`, `|`, `\|`)
 	esc := func(s string) string {
-		return strings.ReplaceAll(s, "|", `\|`)
+		return mdReplacer.Replace(s)
 	}
 	var buf bytes.Buffer
 	writeRow := func(cells []string) {

@@ -42,7 +42,7 @@ var (
 	showTargets = []string{
 		"dbs", "databases", "collections", "tables", "users", "roles", "profile", "log",
 	}
-	formatTargets     = []string{"table", "json", "csv", "tsv", "markdown"}
+	formatTargets     = []string{"table", "json", "csv", "tsv", "markdown", "md"}
 	timingTargets     = []string{"on", "off"}
 	sqlClauseKeywords = []string{
 		"FROM ", "WHERE ", "GROUP BY ", "ORDER BY ", "HAVING ", "LIMIT ", "OFFSET ",

@@ -262,4 +262,54 @@ func TestTimingFormatsAndOutRedirect(t *testing.T) {
 	if !strings.Contains(buf.String(), "Timing is off.") {
 		t.Fatalf("expected Timing is off., got %q", buf.String())
 	}
+
+	// Interactive color=true: \out must disable ANSI escapes in the file,
+	// route help/cls/use to console, and restore color after \out closes.
+	var colorConsole bytes.Buffer
+	colorEng := New(session, output.New(&colorConsole, "", true))
+	defer colorEng.Close()
+
+	colorOutPath := filepath.Join(t.TempDir(), "no_ansi.txt")
+	if _, err := colorEng.Eval(`\out ` + colorOutPath); err != nil {
+		t.Fatalf("Eval(\\out) failed: %v", err)
+	}
+	if _, err := colorEng.Eval(`({a: 1, s: "hi"})`); err != nil {
+		t.Fatalf("Eval(object) failed: %v", err)
+	}
+	colorConsole.Reset()
+	for _, cmd := range []string{"help", "cls", "use otherdb"} {
+		if _, err := colorEng.Eval(cmd); err != nil {
+			t.Fatalf("Eval(%q) failed: %v", cmd, err)
+		}
+	}
+	if !strings.Contains(colorConsole.String(), "Shell Help:") || !strings.Contains(colorConsole.String(), "switched to db otherdb") {
+		t.Fatalf("expected help/use on console while \\out active, got:\n%s", colorConsole.String())
+	}
+	if _, err := colorEng.Eval(`\out`); err != nil {
+		t.Fatalf("Eval(\\out restore) failed: %v", err)
+	}
+
+	exportedBytes, err := os.ReadFile(colorOutPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", colorOutPath, err)
+	}
+	exportedStr := string(exportedBytes)
+	if strings.Contains(exportedStr, "\x1b[") {
+		t.Fatalf("expected no ANSI escape codes in \\out file, got:\n%q", exportedStr)
+	}
+	if strings.Contains(exportedStr, "Shell Help:") || strings.Contains(exportedStr, "switched to db") {
+		t.Fatalf("expected help/use not to leak into \\out file, got:\n%s", exportedStr)
+	}
+	if !strings.Contains(exportedStr, "a: 1") || !strings.Contains(exportedStr, "s: 'hi'") {
+		t.Fatalf("expected plain object output in \\out file, got:\n%s", exportedStr)
+	}
+
+	// Verify color is restored on console after \out closes.
+	colorConsole.Reset()
+	if _, err := colorEng.Eval(`({a: 1})`); err != nil {
+		t.Fatalf("Eval(object after restore) failed: %v", err)
+	}
+	if !strings.Contains(colorConsole.String(), "\x1b[") {
+		t.Fatalf("expected ANSI color to be restored on console after \\out closes, got:\n%q", colorConsole.String())
+	}
 }

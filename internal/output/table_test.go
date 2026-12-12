@@ -85,10 +85,22 @@ func TestFormatCSVTSVMarkdown(t *testing.T) {
 	if !strings.Contains(mdOut, "| name | note | age |\n| --- | --- | --- |\n") {
 		t.Fatalf("unexpected Markdown header:\n%s", mdOut)
 	}
-	if !strings.Contains(mdOut, `line1\nline2\|pipe`) {
-		t.Fatalf("expected escaped pipe in Markdown:\n%s", mdOut)
+	if !strings.Contains(mdOut, `line1\\nline2\|pipe`) {
+		t.Fatalf("expected escaped backslash and pipe in Markdown:\n%s", mdOut)
 	}
 	if emptyMD := FormatMarkdown(nil, cols); emptyMD != "(0 rows)" {
 		t.Fatalf("empty Markdown expected (0 rows), got %q", emptyMD)
+	}
+
+	// Single-column empty string row must not be stripped by FormatCSV.
+	singleEmpty := FormatCSV([]bson.D{{{Key: "a", Value: ""}}}, []string{"a"})
+	if singleEmpty != "a\n" {
+		t.Fatalf("single-column empty CSV row expected %q, got %q", "a\n", singleEmpty)
+	}
+
+	// Backslash before pipe in Markdown must be escaped before pipe.
+	bsPipeMD := FormatMarkdown([]bson.D{{{Key: "v", Value: `x\|y`}}}, []string{"v"})
+	if !strings.Contains(bsPipeMD, `| x\\\|y |`) {
+		t.Fatalf("expected escaped backslash+pipe in Markdown, got:\n%s", bsPipeMD)
 	}
 }

@@ -28,9 +28,9 @@ type Engine struct {
 	vm         *goja.Runtime
 	formatter  *output.Formatter
 	baseOut    io.Writer
+	baseColor  bool
 	out        io.Writer
 	outFile    *os.File
-	outPath    string
 	lastCursor *ShellCursor
 	sqlFormat  string
 	timing     bool
@@ -52,6 +52,7 @@ func New(session *client.Session, formatter *output.Formatter) *Engine {
 		vm:        vm,
 		formatter: formatter,
 		baseOut:   formatter.Out,
+		baseColor: formatter.Color,
 		out:       formatter.Out,
 		sqlFormat: "table",
 	}
@@ -64,9 +65,9 @@ func (e *Engine) Close() error {
 	if e.outFile != nil {
 		err := e.outFile.Close()
 		e.outFile = nil
-		e.outPath = ""
 		e.out = e.baseOut
 		e.formatter.Out = e.baseOut
+		e.formatter.Color = e.baseColor
 		return err
 	}
 	return nil
@@ -145,7 +146,7 @@ func (e *Engine) registerGlobals() {
 		return "nodb"
 	})
 	_ = vm.Set("cls", func() {
-		fmt.Fprint(e.out, "\033[H\033[2J")
+		fmt.Fprint(e.baseOut, "\033[H\033[2J")
 	})
 	exitFn := func(call goja.FunctionCall) goja.Value {
 		e.exitReq = true
@@ -319,14 +320,14 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 		}
 		return true, nil
 	case "cls":
-		fmt.Fprint(e.out, "\033[H\033[2J")
+		fmt.Fprint(e.baseOut, "\033[H\033[2J")
 		return true, nil
 	case "help":
 		e.printHelp()
 		return true, nil
 	case "it":
 		if e.lastCursor == nil {
-			fmt.Fprintln(e.out, "no cursor")
+			fmt.Fprintln(e.baseOut, "no cursor")
 			return true, nil
 		}
 		return true, e.printCursorBatch(e.lastCursor)
@@ -337,7 +338,7 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 		dbName := fields[1]
 		e.session.UseDB(dbName)
 		e.invalidateCache()
-		fmt.Fprintf(e.out, "switched to db %s\n", dbName)
+		fmt.Fprintf(e.baseOut, "switched to db %s\n", dbName)
 		return true, nil
 	case "show":
 		if len(fields) < 2 {
@@ -681,9 +682,9 @@ func (e *Engine) handleOutCommand(rawPath string) error {
 		_ = e.outFile.Close()
 	}
 	e.outFile = f
-	e.outPath = path
 	e.out = f
 	e.formatter.Out = f
+	e.formatter.Color = false
 	fmt.Fprintf(e.baseOut, "Output redirected to %s\n", path)
 	return nil
 }
@@ -697,7 +698,7 @@ func (e *Engine) handleSQLMetaCommand(args []string) error {
 }
 
 func (e *Engine) printHelp() {
-	fmt.Fprint(e.out, `Shell Help:
+	fmt.Fprint(e.baseOut, `Shell Help:
   show dbs / show databases    Show database names and sizes
   use <db>                     Switch current database
   show collections / tables    Show collections in current database

@@ -181,9 +181,15 @@ UPDATE users SET role = 'admin' WHERE _id = ObjectId('656565656565656565656565')
 DELETE FROM users WHERE age < 18;
 EXPLAIN DELETE FROM users WHERE 1 = 1;
 
--- Switch SQL result output between Table (default) and JSON view
-\format json
+-- Switch SQL result output format (table, json, csv, tsv, markdown/md)
+\format csv
+\out users.csv
+SELECT name, dept FROM users ORDER BY _id;
+\out
 \format table
+
+-- Toggle query execution timing
+\timing on
 ```
 
 ### Non-Interactive / Scripting
@@ -231,7 +237,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 
 ## Supported Shell API
 
-- **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it`, `cls`, `help`, `exit`, `quit`, `\format [table|json]`, `\sql`
+- **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it`, `cls`, `help`, `exit`, `quit`, `\format [table|json|csv|tsv|markdown]`, `\timing [on|off]`, `\out [file]` / `\o [file]`, `\sql`
 - **SQL Queries**: `SELECT [DISTINCT]`, `FROM`, `INNER JOIN` / `LEFT JOIN ... ON`, `WHERE` (`AND`/`OR`/`NOT`, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS NULL`), `GROUP BY`, `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY`, `LIMIT`/`OFFSET`, `EXPLAIN SELECT`
 - **Global Helpers**: `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`/`Long`, `NumberDecimal`/`Decimal128`, `UUID`, `BinData`, `Timestamp`, `print`, `printjson`, `sleep`, `load`, `pwd`, `ls`, `cat`, `version`
 - **Database (`db.*`)**: `getName`, `getSiblingDB`, `getCollection`, `getCollectionNames`, `getCollectionInfos`, `createCollection`, `dropDatabase`, `runCommand`, `adminCommand`, `stats`, `version`, `serverStatus`, `hostInfo`, `hello`, `currentOp`, `killOp`, `getProfilingStatus`, `setProfilingLevel`, `getUsers`, `createUser`, `dropUser`
