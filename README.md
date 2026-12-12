@@ -51,18 +51,43 @@ mongo-go --nodb
 ### Interactive Usage
 
 ```javascript
+// Switch databases & inspect collections
 rs0 [primary] test> show dbs
 rs0 [primary] test> use shop
 switched to db shop
+rs0 [primary] shop> show collections
 
-rs0 [primary] shop> db.users.insertOne({ name: "Alice", age: 28, createdAt: ISODate() })
-rs0 [primary] shop> db.users.find({ age: { $gt: 25 }, name: /^A/i }).sort({ age: -1 }).limit(10)
+// Create: insertOne & insertMany
+rs0 [primary] shop> db.users.insertOne({ name: "Alice", age: 28, role: "admin", balance: Decimal128("120.50"), createdAt: ISODate() })
+rs0 [primary] shop> db.users.insertMany([
+...   { name: "Bob", age: 24, role: "member" },
+...   { name: "Albert", age: 35, role: "member" },
+...   { name: "Charlie", age: 30, role: "member" }
+... ])
+
+// Read: findOne, chained find cursor, pagination with "it", and countDocuments
+rs0 [primary] shop> db.users.findOne({ name: "Alice" })
+rs0 [primary] shop> db.users.find({ age: { $gt: 25 }, name: /^A/i }, { _id: 0, name: 1, age: 1 }).sort({ age: -1 }).limit(10)
 rs0 [primary] shop> it
+rs0 [primary] shop> db.users.countDocuments({ role: "member" })
 
+// Update: updateOne, updateMany, and findOneAndUpdate
+rs0 [primary] shop> db.users.updateOne({ name: "Bob" }, { $set: { age: 25 } })
+rs0 [primary] shop> db.users.updateMany({ age: { $gte: 30 } }, { $set: { tier: "senior" } })
+rs0 [primary] shop> db.users.findOneAndUpdate({ name: "Charlie" }, { $inc: { age: 1 } }, { returnDocument: "after" })
+
+// Delete: deleteOne & deleteMany
+rs0 [primary] shop> db.users.deleteOne({ name: "Bob" })
+rs0 [primary] shop> db.users.deleteMany({ role: "guest" })
+
+// Aggregation & Indexes
 rs0 [primary] shop> db.orders.aggregate([
 ...   { $match: { status: "paid" } },
-...   { $group: { _id: "$userId", total: { $sum: "$amount" } } }
+...   { $group: { _id: "$userId", total: { $sum: "$amount" } } },
+...   { $sort: { total: -1 } }
 ... ])
+rs0 [primary] shop> db.users.createIndex({ name: 1 }, { unique: true })
+rs0 [primary] shop> db.users.find({ name: "Alice" }).explain()
 ```
 
 ### Non-Interactive / Scripting
