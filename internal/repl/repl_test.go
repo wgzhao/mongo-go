@@ -124,7 +124,7 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 		{
 			name:       "db collection method completion preserved",
 			line:       "db.users.findO",
-			want:       []string{"ne("},
+			want:       []string{"ne(", "neAndUpdate(", "neAndReplace(", "neAndDelete("},
 			wantLength: 5,
 		},
 	}
