@@ -153,7 +153,14 @@ func (e *Engine) Eval(input string) (bool, error) {
 	// Support multiple semicolon-separated statements on one line when a shell
 	// command (e.g. `show dbs; print("after")` or `use db; db.getName()`) is present.
 	if stmts := splitTopLevelStatements(trimmed); len(stmts) > 1 && containsShellCommand(stmts) {
+		sawSQL := false
 		for _, stmt := range stmts {
+			if sawSQL && sql.IsSQLCommentOrBlank(stmt) {
+				continue
+			}
+			if sql.IsSQLQuery(stmt) {
+				sawSQL = true
+			}
 			exit, err := e.evalSingle(stmt)
 			if err != nil || exit {
 				return exit, err
