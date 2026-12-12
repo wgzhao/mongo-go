@@ -1,0 +1,279 @@
+package output
+
+import (
+	"bytes"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"math"
+	"strconv"
+	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// Mode controls how query results are rendered.
+type Mode string
+
+const (
+	ModePretty    Mode = "pretty"
+	ModeRelaxed   Mode = "relaxed"
+	ModeCanonical Mode = "canonical"
+)
+
+// Formatter formats BSON / Go values in mongosh-style pretty output or Extended JSON.
+type Formatter struct {
+	Mode  Mode
+	Color bool
+	Out   io.Writer
+}
+
+// New creates a Formatter with the given mode and color setting.
+func New(out io.Writer, jsonMode string, color bool) *Formatter {
+	mode := ModePretty
+	switch jsonMode {
+	case "relaxed":
+		mode = ModeRelaxed
+		color = false
+	case "canonical":
+		mode = ModeCanonical
+		color = false
+	}
+	return &Formatter{
+		Mode:  mode,
+		Color: color,
+		Out:   out,
+	}
+}
+
+// Print renders a single value to the configured output writer.
+func (f *Formatter) Print(v any) {
+	if v == nil {
+		fmt.Fprintln(f.Out, f.colorize("null", ansiDim))
+		return
+	}
+	fmt.Fprintln(f.Out, f.Format(v))
+}
+
+// Format converts a value into a string according to the active Mode.
+func (f *Formatter) Format(v any) string {
+	switch f.Mode {
+	case ModeRelaxed:
+		return formatExtJSON(v, false)
+	case ModeCanonical:
+		return formatExtJSON(v, true)
+	default:
+		var buf bytes.Buffer
+		f.writePretty(&buf, v, 0)
+		return buf.String()
+	}
+}
+
+func formatExtJSON(v any, canonical bool) string {
+	b, err := bson.MarshalExtJSONIndent(v, canonical, false, "", "  ")
+	if err != nil {
+		return fmt.Sprintf("%v", v)
+	}
+	return string(b)
+}
+
+const (
+	ansiReset   = "\033[0m"
+	ansiDim     = "\033[2m"
+	ansiGreen   = "\033[32m"
+	ansiYellow  = "\033[33m"
+	ansiCyan    = "\033[36m"
+	ansiMagenta = "\033[35m"
+	ansiBlue    = "\033[34m"
+)
+
+func (f *Formatter) colorize(s, code string) string {
+	if !f.Color {
+		return s
+	}
+	return code + s + ansiReset
+}
+
+func (f *Formatter) writePretty(buf *bytes.Buffer, v any, indent int) {
+	switch val := v.(type) {
+	case nil:
+		buf.WriteString(f.colorize("null", ansiDim))
+	case bson.Undefined:
+		buf.WriteString(f.colorize("undefined", ansiDim))
+	case bool:
+		buf.WriteString(f.colorize(strconv.FormatBool(val), ansiYellow))
+	case int:
+		buf.WriteString(f.colorize(strconv.Itoa(val), ansiYellow))
+	case int32:
+		buf.WriteString(f.colorize(strconv.FormatInt(int64(val), 10), ansiYellow))
+	case int64:
+		buf.WriteString(f.colorize(fmt.Sprintf("Long('%d')", val), ansiYellow))
+	case float64:
+		if math.IsNaN(val) {
+			buf.WriteString(f.colorize("NaN", ansiYellow))
+		} else if math.IsInf(val, 1) {
+			buf.WriteString(f.colorize("Infinity", ansiYellow))
+		} else if math.IsInf(val, -1) {
+			buf.WriteString(f.colorize("-Infinity", ansiYellow))
+		} else {
+			buf.WriteString(f.colorize(strconv.FormatFloat(val, 'f', -1, 64), ansiYellow))
+		}
+	case string:
+		buf.WriteString(f.colorize(quoteSingle(val), ansiGreen))
+	case bson.ObjectID:
+		buf.WriteString(f.colorize(fmt.Sprintf("ObjectId('%s')", val.Hex()), ansiMagenta))
+	case bson.DateTime:
+		t := val.Time().UTC().Format(time.RFC3339Nano)
+		buf.WriteString(f.colorize(fmt.Sprintf("ISODate('%s')", t), ansiCyan))
+	case time.Time:
+		t := val.UTC().Format(time.RFC3339Nano)
+		buf.WriteString(f.colorize(fmt.Sprintf("ISODate('%s')", t), ansiCyan))
+	case bson.Regex:
+		buf.WriteString(f.colorize(fmt.Sprintf("/%s/%s", val.Pattern, val.Options), ansiCyan))
+	case bson.Decimal128:
+		buf.WriteString(f.colorize(fmt.Sprintf("Decimal128('%s')", val.String()), ansiYellow))
+	case bson.Binary:
+		if val.Subtype == 4 && len(val.Data) == 16 {
+			h := hex.EncodeToString(val.Data)
+			uuidStr := fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
+			buf.WriteString(f.colorize(fmt.Sprintf("UUID('%s')", uuidStr), ansiMagenta))
+		} else {
+			buf.WriteString(f.colorize(fmt.Sprintf("Binary.createFromHexString('%s', %d)", hex.EncodeToString(val.Data), val.Subtype), ansiBlue))
+		}
+	case bson.Timestamp:
+		buf.WriteString(f.colorize(fmt.Sprintf("Timestamp({ t: %d, i: %d })", val.T, val.I), ansiCyan))
+	case bson.D:
+		f.writeDoc(buf, val, indent)
+	case bson.M:
+		doc := make(bson.D, 0, len(val))
+		for k, mv := range val {
+			doc = append(doc, bson.E{Key: k, Value: mv})
+		}
+		f.writeDoc(buf, doc, indent)
+	case map[string]any:
+		doc := make(bson.D, 0, len(val))
+		for k, mv := range val {
+			doc = append(doc, bson.E{Key: k, Value: mv})
+		}
+		f.writeDoc(buf, doc, indent)
+	case bson.A:
+		f.writeArray(buf, []any(val), indent)
+	case []any:
+		f.writeArray(buf, val, indent)
+	case []bson.D:
+		items := make([]any, len(val))
+		for i, d := range val {
+			items[i] = d
+		}
+		f.writeArray(buf, items, indent)
+	case []string:
+		items := make([]any, len(val))
+		for i, s := range val {
+			items[i] = s
+		}
+		f.writeArray(buf, items, indent)
+	default:
+		buf.WriteString(fmt.Sprintf("%v", val))
+	}
+}
+
+func (f *Formatter) writeDoc(buf *bytes.Buffer, doc bson.D, indent int) {
+	if len(doc) == 0 {
+		buf.WriteString("{}")
+		return
+	}
+	pad := strings.Repeat("  ", indent)
+	innerPad := strings.Repeat("  ", indent+1)
+	buf.WriteString("{\n")
+	for i, elem := range doc {
+		buf.WriteString(innerPad)
+		if isSimpleIdent(elem.Key) {
+			buf.WriteString(elem.Key)
+		} else {
+			buf.WriteString(quoteSingle(elem.Key))
+		}
+		buf.WriteString(": ")
+		f.writePretty(buf, elem.Value, indent+1)
+		if i < len(doc)-1 {
+			buf.WriteByte(',')
+		}
+		buf.WriteByte('\n')
+	}
+	buf.WriteString(pad)
+	buf.WriteByte('}')
+}
+
+func (f *Formatter) writeArray(buf *bytes.Buffer, arr []any, indent int) {
+	if len(arr) == 0 {
+		buf.WriteString("[]")
+		return
+	}
+	// Render compact single-line array if all elements are primitives and short.
+	if len(arr) <= 6 && allPrimitives(arr) {
+		var tmp bytes.Buffer
+		tmp.WriteString("[ ")
+		for i, item := range arr {
+			f.writePretty(&tmp, item, indent)
+			if i < len(arr)-1 {
+				tmp.WriteString(", ")
+			}
+		}
+		tmp.WriteString(" ]")
+		if tmp.Len() <= 80 {
+			buf.Write(tmp.Bytes())
+			return
+		}
+	}
+
+	pad := strings.Repeat("  ", indent)
+	innerPad := strings.Repeat("  ", indent+1)
+	buf.WriteString("[\n")
+	for i, item := range arr {
+		buf.WriteString(innerPad)
+		f.writePretty(buf, item, indent+1)
+		if i < len(arr)-1 {
+			buf.WriteByte(',')
+		}
+		buf.WriteByte('\n')
+	}
+	buf.WriteString(pad)
+	buf.WriteByte(']')
+}
+
+func allPrimitives(arr []any) bool {
+	for _, v := range arr {
+		switch v.(type) {
+		case bson.D, bson.M, bson.A, []any, map[string]any, []bson.D:
+			return false
+		}
+	}
+	return true
+}
+
+func isSimpleIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i, r := range s {
+		if i == 0 {
+			if !(r == '_' || r == '$' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+				return false
+			}
+		} else {
+			if !(r == '_' || r == '$' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func quoteSingle(s string) string {
+	escaped := strings.ReplaceAll(s, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `'`, `\'`)
+	escaped = strings.ReplaceAll(escaped, "\n", `\n`)
+	escaped = strings.ReplaceAll(escaped, "\r", `\r`)
+	escaped = strings.ReplaceAll(escaped, "\t", `\t`)
+	return "'" + escaped + "'"
+}

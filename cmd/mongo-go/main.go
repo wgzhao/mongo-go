@@ -1,0 +1,143 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/ergochat/readline"
+
+	"github.com/wgzhao/mongo-go/internal/client"
+	"github.com/wgzhao/mongo-go/internal/config"
+	"github.com/wgzhao/mongo-go/internal/engine"
+	"github.com/wgzhao/mongo-go/internal/output"
+	"github.com/wgzhao/mongo-go/internal/repl"
+)
+
+var (
+	version   = "0.1.0-dev"
+	commit    = "none"
+	buildTime = "unknown"
+)
+
+func main() {
+	opts, fs, err := config.Parse(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(2)
+	}
+
+	if opts.Help {
+		fmt.Println("Usage: mongo-go [options] [connection string or db] [file.js ...]")
+		fmt.Println("\nOptions:")
+		fs.PrintDefaults()
+		return
+	}
+
+	if opts.Version {
+		fmt.Printf("mongo-go %s (commit %s, built %s)\n", version, commit, buildTime)
+		return
+	}
+
+	if !opts.NoDB && opts.PromptPassword && isTerminal(os.Stdin) {
+		rl, err := readline.New("")
+		if err == nil {
+			pw, perr := rl.ReadPassword("Enter password: ")
+			_ = rl.Close()
+			if perr != nil {
+				fmt.Fprintf(os.Stderr, "Error reading password: %v\n", perr)
+				os.Exit(1)
+			}
+			opts.Password = string(pw)
+		}
+	}
+
+	nonInteractive := len(opts.Eval) > 0 || len(opts.Files) > 0 || !isTerminal(os.Stdin)
+
+	ctx := context.Background()
+	session, err := client.Connect(ctx, opts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+	defer session.Close(context.Background())
+
+	if !opts.Quiet && !nonInteractive {
+		fmt.Printf("mongo-go %s (pure Go MongoDB Shell)\n", version)
+		if session.Connected() {
+			fmt.Printf("Connecting to:  %s\n", opts.RedactedURI())
+			if info := session.ServerInfo(); info.Version != "" {
+				fmt.Printf("Using MongoDB:  %s\n", info.Version)
+			}
+		} else {
+			fmt.Println("Running in --nodb mode")
+		}
+		fmt.Println(`Type "help" for help, "exit" to quit.`)
+	}
+
+	useColor := !opts.NoColor && isTerminal(os.Stdout)
+	formatter := output.New(os.Stdout, opts.JSON, useColor)
+	eng := engine.New(session, formatter)
+
+	for _, expr := range opts.Eval {
+		if _, err := eng.Eval(expr); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
+	for _, path := range opts.Files {
+		if err := eng.EvalFile(path); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			os.Exit(1)
+		}
+	}
+	if len(opts.Eval) > 0 || len(opts.Files) > 0 {
+		return
+	}
+
+	if !isTerminal(os.Stdin) {
+		scanner := bufio.NewScanner(os.Stdin)
+		var buf strings.Builder
+		for scanner.Scan() {
+			if buf.Len() > 0 {
+				buf.WriteByte('\n')
+			}
+			buf.WriteString(scanner.Text())
+			if engine.IsIncomplete(buf.String()) {
+				continue
+			}
+			exit, err := eng.Eval(buf.String())
+			buf.Reset()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+			if exit {
+				return
+			}
+		}
+		if buf.Len() > 0 {
+			if _, err := eng.Eval(buf.String()); err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				os.Exit(1)
+			}
+		}
+		return
+	}
+
+	if err := repl.Run(session, eng); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func isTerminal(f *os.File) bool {
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}

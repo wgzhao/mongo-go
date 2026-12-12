@@ -1,0 +1,512 @@
+package engine
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/dop251/goja"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/wgzhao/mongo-go/internal/bsonconv"
+	"github.com/wgzhao/mongo-go/internal/client"
+	"github.com/wgzhao/mongo-go/internal/output"
+)
+
+const cacheTTL = 5 * time.Second
+
+type Engine struct {
+	session    *client.Session
+	vm         *goja.Runtime
+	formatter  *output.Formatter
+	out        io.Writer
+	lastCursor *ShellCursor
+	exitReq    bool
+
+	cacheMu       sync.Mutex
+	cachedDB      string
+	cachedColls   []string
+	cachedCollsAt time.Time
+	cachedDBs     []string
+	cachedDBsAt   time.Time
+}
+
+func New(session *client.Session, formatter *output.Formatter) *Engine {
+	vm := goja.New()
+	e := &Engine{
+		session:   session,
+		vm:        vm,
+		formatter: formatter,
+		out:       formatter.Out,
+	}
+	e.registerGlobals()
+	return e
+}
+
+func (e *Engine) registerGlobals() {
+	vm := e.vm
+	bsonconv.RegisterHelpers(vm)
+
+	_ = vm.Set("db", e.newDBObject(""))
+	_ = vm.Set("rs", e.newRSObject())
+	_ = vm.Set("sh", e.newSHObject())
+
+	_ = vm.Set("print", func(call goja.FunctionCall) goja.Value {
+		parts := make([]string, 0, len(call.Arguments))
+		for _, arg := range call.Arguments {
+			parts = append(parts, arg.String())
+		}
+		fmt.Fprintln(e.out, strings.Join(parts, " "))
+		return goja.Undefined()
+	})
+	_ = vm.Set("printjson", func(call goja.FunctionCall) goja.Value {
+		for _, arg := range call.Arguments {
+			e.formatter.Print(bsonconv.JSToBSON(vm, arg))
+		}
+		return goja.Undefined()
+	})
+	_ = vm.Set("sleep", func(ms int64) {
+		if ms > 0 {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+	})
+	_ = vm.Set("load", func(path string) bool {
+		if err := e.EvalFile(path); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return true
+	})
+	_ = vm.Set("pwd", func() string {
+		dir, err := os.Getwd()
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return dir
+	})
+	_ = vm.Set("ls", func(call goja.FunctionCall) goja.Value {
+		dir := "."
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) {
+			dir = call.Arguments[0].String()
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		names := make([]string, 0, len(entries))
+		for _, ent := range entries {
+			name := ent.Name()
+			if ent.IsDir() {
+				name += "/"
+			}
+			names = append(names, name)
+		}
+		return vm.ToValue(names)
+	})
+	_ = vm.Set("cat", func(path string) string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return string(b)
+	})
+	_ = vm.Set("version", func() string {
+		if info := e.session.ServerInfo(); info.Version != "" {
+			return info.Version
+		}
+		return "nodb"
+	})
+	_ = vm.Set("cls", func() {
+		fmt.Fprint(e.out, "\033[H\033[2J")
+	})
+	exitFn := func() { e.exitReq = true }
+	_ = vm.Set("quit", exitFn)
+	_ = vm.Set("exit", exitFn)
+}
+
+func (e *Engine) Eval(input string) (bool, error) {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return false, nil
+	}
+
+	if handled, err := e.handleShellCommand(trimmed); handled {
+		return e.exitReq, err
+	}
+
+	val, err := e.vm.RunString(trimmed)
+	if err != nil {
+		return false, err
+	}
+	if e.exitReq {
+		return true, nil
+	}
+	if val == nil || goja.IsUndefined(val) {
+		return false, nil
+	}
+
+	if d := extractDB(val); d != nil {
+		fmt.Fprintln(e.out, d.activeName())
+		return false, nil
+	}
+
+	if cur := extractCursor(val); cur != nil {
+		e.lastCursor = cur
+		return false, e.printCursorBatch(cur)
+	}
+
+	e.formatter.Print(bsonconv.JSToBSON(e.vm, val))
+	return false, nil
+}
+
+func (e *Engine) EvalFile(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("load %s: %w", path, err)
+	}
+	_, err = e.vm.RunString(string(data))
+	return err
+}
+
+func (e *Engine) printCursorBatch(cur *ShellCursor) error {
+	docs, hasMore, err := cur.NextBatch()
+	if err != nil {
+		return err
+	}
+	if len(docs) == 0 {
+		return nil
+	}
+	e.formatter.Print(docs)
+	if hasMore {
+		fmt.Fprintln(e.out, `Type "it" for more`)
+	}
+	return nil
+}
+
+func (e *Engine) handleShellCommand(line string) (bool, error) {
+	clean := strings.TrimRight(line, "; ")
+	fields := strings.Fields(clean)
+	if len(fields) == 0 {
+		return true, nil
+	}
+
+	cmd := strings.ToLower(fields[0])
+	switch cmd {
+	case "exit", "quit":
+		e.exitReq = true
+		return true, nil
+	case "cls":
+		fmt.Fprint(e.out, "\033[H\033[2J")
+		return true, nil
+	case "help":
+		e.printHelp()
+		return true, nil
+	case "it":
+		if e.lastCursor == nil {
+			fmt.Fprintln(e.out, "no cursor")
+			return true, nil
+		}
+		return true, e.printCursorBatch(e.lastCursor)
+	case "use":
+		if len(fields) < 2 {
+			return true, fmt.Errorf("usage: use <database>")
+		}
+		dbName := fields[1]
+		e.session.UseDB(dbName)
+		e.invalidateCache()
+		fmt.Fprintf(e.out, "switched to db %s\n", dbName)
+		return true, nil
+	case "show":
+		if len(fields) < 2 {
+			return true, fmt.Errorf("usage: show <dbs|databases|collections|tables|users|roles|profile|log>")
+		}
+		arg := ""
+		if len(fields) >= 3 {
+			arg = fields[2]
+		}
+		return true, e.handleShow(strings.ToLower(fields[1]), arg)
+	}
+	return false, nil
+}
+
+func (e *Engine) handleShow(target, arg string) error {
+	if !e.session.Connected() {
+		return fmt.Errorf("not connected to a MongoDB server (--nodb mode)")
+	}
+	ctx, cancel := e.session.OpContext()
+	defer cancel()
+
+	switch target {
+	case "dbs", "databases":
+		res, err := e.session.Client().ListDatabases(ctx, bson.D{})
+		if err != nil {
+			return err
+		}
+		maxLen := 0
+		for _, db := range res.Databases {
+			if len(db.Name) > maxLen {
+				maxLen = len(db.Name)
+			}
+		}
+		for _, db := range res.Databases {
+			fmt.Fprintf(e.out, "%-*s  %s\n", maxLen, db.Name, humanBytes(db.SizeOnDisk))
+		}
+		return nil
+	case "collections", "tables":
+		names, err := e.session.Database().ListCollectionNames(ctx, bson.D{})
+		if err != nil {
+			return err
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fmt.Fprintln(e.out, name)
+		}
+		return nil
+	case "users":
+		var res bson.D
+		if err := e.session.Database().RunCommand(ctx, bson.D{{Key: "usersInfo", Value: 1}}).Decode(&res); err != nil {
+			return err
+		}
+		e.formatter.Print(res)
+		return nil
+	case "roles":
+		var res bson.D
+		if err := e.session.Database().RunCommand(ctx, bson.D{{Key: "rolesInfo", Value: 1}}).Decode(&res); err != nil {
+			return err
+		}
+		e.formatter.Print(res)
+		return nil
+	case "profile":
+		cur, err := e.session.Database().Collection("system.profile").Find(
+			ctx,
+			bson.D{},
+			options.Find().SetSort(bson.D{{Key: "ts", Value: -1}}).SetLimit(5),
+		)
+		if err != nil {
+			return err
+		}
+		defer cur.Close(ctx)
+		var docs []bson.D
+		if err := cur.All(ctx, &docs); err != nil {
+			return err
+		}
+		e.formatter.Print(docs)
+		return nil
+	case "log", "logs":
+		logName := "global"
+		if arg != "" {
+			logName = arg
+		}
+		var res struct {
+			Log []string `bson:"log"`
+		}
+		if err := e.session.SiblingDB("admin").RunCommand(ctx, bson.D{{Key: "getLog", Value: logName}}).Decode(&res); err != nil {
+			return err
+		}
+		for _, l := range res.Log {
+			fmt.Fprintln(e.out, l)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported show target %q", target)
+	}
+}
+
+func (e *Engine) printHelp() {
+	fmt.Fprint(e.out, `Shell Help:
+  show dbs / show databases    Show database names and sizes
+  use <db>                     Switch current database
+  show collections / tables    Show collections in current database
+  show users / roles           Show users or roles in current database
+  show profile                 Show 5 most recent system.profile entries
+  show log [global|rs]         Show recent server log entries
+  it                           Iterate next batch of current cursor
+  cls                          Clear screen
+  load("<file.js>")            Execute a JavaScript file
+  pwd() / ls() / cat("<f>")    Local filesystem helpers
+  exit / quit                  Exit the shell
+
+Common DB / Collection / Cluster Methods:
+  db / db.getName()            Current database name
+  db.stats()                   Current database statistics
+  db.getCollectionInfos()      Detailed collection metadata
+  db.runCommand({...})         Run a raw database command
+  db.<coll>.find({...})        Query documents (.sort/.limit/.skip/.toArray/.explain)
+  db.<coll>.findOne({...})     Find a single document
+  db.<coll>.insertOne/Many     Insert document(s) (legacy: insert)
+  db.<coll>.updateOne/Many     Update document(s) (legacy: update)
+  db.<coll>.deleteOne/Many     Delete document(s) (legacy: remove)
+  db.<coll>.bulkWrite([...])   Execute bulk write operations
+  db.<coll>.countDocuments(f)  Count matching documents (legacy: count)
+  db.<coll>.aggregate([...])   Run an aggregation pipeline
+  db.<coll>.createIndex({...}) Create an index (getIndexes/dropIndex)
+  rs.status() / rs.conf()      Replica set status and config
+  sh.status()                  Sharded cluster status
+`)
+}
+
+func (e *Engine) invalidateCache() {
+	e.cacheMu.Lock()
+	defer e.cacheMu.Unlock()
+	e.cachedCollsAt = time.Time{}
+	e.cachedDBsAt = time.Time{}
+}
+
+func (e *Engine) CollectionNames() []string {
+	if !e.session.Connected() {
+		return nil
+	}
+	curDB := e.session.CurrentDB()
+	e.cacheMu.Lock()
+	if e.cachedDB == curDB && time.Since(e.cachedCollsAt) < cacheTTL {
+		out := append([]string(nil), e.cachedColls...)
+		e.cacheMu.Unlock()
+		return out
+	}
+	e.cacheMu.Unlock()
+
+	ctx, cancel := e.session.OpContext()
+	defer cancel()
+	names, err := e.session.Database().ListCollectionNames(ctx, bson.D{})
+	if err != nil {
+		return nil
+	}
+	sort.Strings(names)
+
+	e.cacheMu.Lock()
+	e.cachedDB = curDB
+	e.cachedColls = names
+	e.cachedCollsAt = time.Now()
+	e.cacheMu.Unlock()
+	return names
+}
+
+func (e *Engine) DatabaseNames() []string {
+	if !e.session.Connected() {
+		return nil
+	}
+	e.cacheMu.Lock()
+	if time.Since(e.cachedDBsAt) < cacheTTL {
+		out := append([]string(nil), e.cachedDBs...)
+		e.cacheMu.Unlock()
+		return out
+	}
+	e.cacheMu.Unlock()
+
+	ctx, cancel := e.session.OpContext()
+	defer cancel()
+	names, err := e.session.Client().ListDatabaseNames(ctx, bson.D{})
+	if err != nil {
+		return nil
+	}
+	sort.Strings(names)
+
+	e.cacheMu.Lock()
+	e.cachedDBs = names
+	e.cachedDBsAt = time.Now()
+	e.cacheMu.Unlock()
+	return names
+}
+
+// IsIncomplete checks whether brackets, parens, quotes, or block comments remain unclosed.
+func IsIncomplete(code string) bool {
+	var (
+		curly, paren, bracket int
+		inSingle, inDouble    bool
+		inLineComment         bool
+		inBlockComment        bool
+		escaped               bool
+	)
+	runes := []rune(code)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		next := rune(0)
+		if i+1 < len(runes) {
+			next = runes[i+1]
+		}
+
+		if inLineComment {
+			if r == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if inBlockComment {
+			if r == '*' && next == '/' {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if r == '\\' && (inSingle || inDouble) {
+			escaped = true
+			continue
+		}
+		if inSingle {
+			if r == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if r == '"' {
+				inDouble = false
+			}
+			continue
+		}
+
+		if r == '/' && next == '/' {
+			inLineComment = true
+			i++
+			continue
+		}
+		if r == '/' && next == '*' {
+			inBlockComment = true
+			i++
+			continue
+		}
+
+		switch r {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '{':
+			curly++
+		case '}':
+			curly--
+		case '(':
+			paren++
+		case ')':
+			paren--
+		case '[':
+			bracket++
+		case ']':
+			bracket--
+		}
+	}
+	return curly > 0 || paren > 0 || bracket > 0 || inSingle || inDouble || inBlockComment
+}
+
+func humanBytes(b int64) string {
+	const unit = 1024.0
+	f := float64(b)
+	switch {
+	case f >= unit*unit*unit:
+		return fmt.Sprintf("%.2f GiB", f/(unit*unit*unit))
+	case f >= unit*unit:
+		return fmt.Sprintf("%.2f MiB", f/(unit*unit))
+	case f >= unit:
+		return fmt.Sprintf("%.2f KiB", f/unit)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}
