@@ -1,0 +1,198 @@
+package repl
+
+import (
+	"reflect"
+	"sort"
+	"testing"
+
+	"github.com/ergochat/readline"
+)
+
+type mockProvider struct {
+	dbs   []string
+	colls []string
+}
+
+func (m mockProvider) DatabaseNames() []string   { return m.dbs }
+func (m mockProvider) CollectionNames() []string { return m.colls }
+
+func toSortedStrings(rs [][]rune) []string {
+	out := make([]string, len(rs))
+	for i, r := range rs {
+		out[i] = string(r)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
+	c := &completer{
+		provider: mockProvider{
+			dbs:   []string{"admin", "analytics", "app_prod"},
+			colls: []string{"orders", "products", "user_logs", "users"},
+		},
+	}
+
+	tests := []struct {
+		name       string
+		line       string
+		want       []string
+		wantLength int
+	}{
+		{
+			name:       "select star from empty lists all collections",
+			line:       "select * from ",
+			want:       []string{"orders", "products", "user_logs", "users"},
+			wantLength: 0,
+		},
+		{
+			name:       "SELECT FROM partial collection name",
+			line:       "SELECT name FROM us",
+			want:       []string{"er_logs", "ers"},
+			wantLength: 2,
+		},
+		{
+			name:       "lowercase select from partial collection name",
+			line:       "select * from o",
+			want:       []string{"rders"},
+			wantLength: 1,
+		},
+		{
+			name:       "EXPLAIN SELECT FROM collection",
+			line:       "EXPLAIN SELECT * FROM p",
+			want:       []string{"roducts"},
+			wantLength: 1,
+		},
+		{
+			name:       "JOIN collection completion",
+			line:       "SELECT * FROM users LEFT JOIN o",
+			want:       []string{"rders"},
+			wantLength: 1,
+		},
+		{
+			name:       "INSERT INTO collection completion",
+			line:       "INSERT INTO us",
+			want:       []string{"er_logs", "ers"},
+			wantLength: 2,
+		},
+		{
+			name:       "UPDATE collection completion",
+			line:       "update u",
+			want:       []string{"ser_logs", "sers"},
+			wantLength: 1,
+		},
+		{
+			name:       "DELETE FROM collection completion",
+			line:       "DELETE FROM ",
+			want:       []string{"orders", "products", "user_logs", "users"},
+			wantLength: 0,
+		},
+		{
+			name:       "multi-line SQL FROM continuation",
+			line:       "  FROM us",
+			want:       []string{"er_logs", "ers"},
+			wantLength: 2,
+		},
+		{
+			name:       "multi-statement line after semicolon",
+			line:       "use app_prod; select * from us",
+			want:       []string{"er_logs", "ers"},
+			wantLength: 2,
+		},
+		{
+			name:       "multi-statement SQL after semicolon",
+			line:       "select 1; select * from o",
+			want:       []string{"rders"},
+			wantLength: 1,
+		},
+		{
+			name:       "multi-byte UTF-8 whitespace after FROM",
+			line:       "select * from\u3000",
+			want:       []string{"orders", "products", "user_logs", "users"},
+			wantLength: 0,
+		},
+		{
+			name:       "SQL clause keyword completion lowercase",
+			line:       "select * from users wh",
+			want:       []string{"ere "},
+			wantLength: 2,
+		},
+		{
+			name:       "SQL clause keyword completion uppercase",
+			line:       "SELECT * FROM users ORD",
+			want:       []string{"ER BY "},
+			wantLength: 3,
+		},
+		{
+			name:       "use database case-insensitive",
+			line:       "USE a",
+			want:       []string{"dmin", "nalytics", "pp_prod"},
+			wantLength: 1,
+		},
+		{
+			name:       "show target completion",
+			line:       "SHOW d",
+			want:       []string{"atabases", "bs"},
+			wantLength: 1,
+		},
+		{
+			name:       "format target completion",
+			line:       "\\format j",
+			want:       []string{"son"},
+			wantLength: 1,
+		},
+		{
+			name:       "top-level lowercase select verb",
+			line:       "sel",
+			want:       []string{"ect "},
+			wantLength: 3,
+		},
+		{
+			name:       "db collection and method completion preserved",
+			line:       "db.us",
+			want:       []string{"er_logs", "ers"},
+			wantLength: 2,
+		},
+		{
+			name:       "db collection method completion preserved",
+			line:       "db.users.findO",
+			want:       []string{"ne(", "neAndDelete(", "neAndReplace(", "neAndUpdate("},
+			wantLength: 5,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotLen := c.Do([]rune(tc.line), len([]rune(tc.line)))
+			if gotLen != tc.wantLength {
+				t.Fatalf("Do(%q) length = %d, want %d", tc.line, gotLen, tc.wantLength)
+			}
+			gotSorted := toSortedStrings(got)
+			wantSorted := append([]string(nil), tc.want...)
+			sort.Strings(wantSorted)
+			if !reflect.DeepEqual(gotSorted, wantSorted) {
+				t.Fatalf("Do(%q) = %v, want %v", tc.line, gotSorted, wantSorted)
+			}
+		})
+	}
+}
+
+func TestFilterInputRuneMacOSOptionKeys(t *testing.T) {
+	tests := []struct {
+		in   rune
+		want rune
+	}{
+		{'ƒ', readline.MetaForward},
+		{'∫', readline.MetaBackward},
+		{'∂', readline.MetaDelete},
+		{'˙', readline.MetaBackspace},
+		{'†', '†'}, // MetaTranspose is not implemented in ergochat/readline v0.1.3
+		{'a', 'a'},
+	}
+	for _, tc := range tests {
+		got, ok := filterInputRune(tc.in)
+		if !ok || got != tc.want {
+			t.Errorf("filterInputRune(%q) = (%v, %v), want (%v, true)", tc.in, got, ok, tc.want)
+		}
+	}
+}
