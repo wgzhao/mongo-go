@@ -8,7 +8,7 @@
 [![badge](https://img.shields.io/badge/CGO-0%20Static%20Binary-2EA44F)](#installation)
 [![badge](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-**A pure Go, zero-CGO, single-binary MongoDB Shell — lightweight alternative to Node.js `mongosh`, with an upcoming SQL-like query engine.**
+**A pure Go, zero-CGO, single-binary MongoDB Shell — lightweight alternative to Node.js `mongosh`, with a built-in SQL-like query engine.**
 
 [English](README.md) | [简体中文](README_zh.md)
 
@@ -18,26 +18,27 @@
 
 The official `mongosh` ships with an embedded Node.js runtime, making it heavy to install on minimal Linux containers, Kubernetes debug pods, CI runners, and air-gapped bastion hosts—and slow on cold start.
 
-**mongo-go** compiles into a **single ~17 MB static binary** (`CGO_ENABLED=0`) powered by `mongo-driver/v2` and the pure Go `goja` JavaScript engine. Drop it onto any Linux, macOS, or Windows machine and start querying MongoDB immediately with familiar `mongosh` syntax—and soon, standard SQL (`SELECT` / `GROUP BY` / `JOIN`) compiled straight into MongoDB Aggregation Pipelines.
+**mongo-go** compiles into a **single ~17 MB static binary** (`CGO_ENABLED=0`) powered by `mongo-driver/v2` and the pure Go `goja` JavaScript engine. Drop it onto any Linux, macOS, or Windows machine and start querying MongoDB immediately with familiar `mongosh` syntax—or run standard SQL (`SELECT` / `GROUP BY` / `JOIN`) compiled straight into MongoDB Find queries and Aggregation Pipelines.
 
 | Dimension | `mongo-go` | Official `mongosh` |
 | --- | --- | --- |
 | **Runtime & Distribution** | Single static Go binary (~17 MB, zero CGO) | Bundled Node.js + V8 runtime |
 | **Cold Start** | Instant (milliseconds) | Noticeable Node.js startup overhead |
 | **Containers & Bastion Hosts** | Copy one binary (`alpine` / `scratch` ready) | Heavy image layer or package install |
-| **Query Language** | `mongosh`-compatible JS (`goja`) + SQL engine (Phase 2) | Full JavaScript / `mongosh` API |
+| **Query Language** | `mongosh`-compatible JS (`goja`) + built-in SQL engine | Full JavaScript / `mongosh` API |
 | **Verified Compatibility** | Tested against MongoDB 7 & 8 (Replica Set) in CI | Full official MongoDB feature matrix |
 
 ## Key Use Cases
 
 - **DevOps & SREs**: Drop a single binary into Alpine/Debian containers, Kubernetes pods, or air-gapped jump servers—no Node.js, no shared library issues.
-- **Backend Developers & DBAs**: Enjoy instant startup, colored pretty-printing, Tab completion, `rs0 [primary] db>` prompts, and upcoming SQL queries over MongoDB collections.
+- **Backend Developers & DBAs**: Enjoy instant startup, colored pretty-printing, Tab completion, `rs0 [primary] db>` prompts, and ad-hoc SQL queries (`SELECT` / `GROUP BY` / `JOIN` / `EXPLAIN`) over MongoDB collections.
 - **CI/CD & Automation**: Run `--eval`, `-f script.js`, or stdin pipelines and emit valid Extended JSON (`--json=relaxed` / `--json=canonical`) for `jq` and downstream tooling.
 
 ## Features
 
 - **Zero-CGO Single Binary**: Built on `go.mongodb.org/mongo-driver/v2` with `CGO_ENABLED=0`—no Node.js runtime, fast startup, and easy cross-platform distribution.
 - **Embedded JavaScript Engine**: Powered by `github.com/dop251/goja` with `db.<collection>` dynamic proxies, supporting native JS expressions, variables, regex literals (`/pattern/i`), and chained cursors.
+- **Built-in SQL-Like Query Engine**: Run `SELECT ...` and `EXPLAIN SELECT ...` directly in the shell without switching modes—compiling `WHERE` / `ORDER BY` / `LIMIT` / `OFFSET` to `Find`, `GROUP BY` / `HAVING` / `COUNT` / `SUM` / `AVG` / `MIN` / `MAX` to Aggregation Pipelines, and `INNER JOIN` / `LEFT JOIN` to `$lookup` + `$unwind`, with Table and JSON result views (`\format table|json`).
 - **Familiar `mongosh` Experience**:
   - Shell commands: `show dbs`, `show collections`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help`, `exit`/`quit`.
   - BSON helpers: `ObjectId()`, `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
@@ -137,6 +138,39 @@ rs0 [primary] shop> db.users.createIndex({ name: 1 }, { unique: true })
 rs0 [primary] shop> db.users.find({ name: "Alice" }).explain()
 ```
 
+### SQL-Like Queries
+
+Run `SELECT` and `EXPLAIN SELECT` directly inside the shell (or via `--eval` / stdin):
+
+```sql
+-- Basic filtering, sorting, and pagination (compiles to Find; rendered as ASCII table)
+SELECT name, age, role FROM users
+WHERE age >= 25 AND name LIKE 'A%'
+ORDER BY age DESC LIMIT 10 OFFSET 0;
+
+-- Grouping, aggregates, and HAVING (compiles to Aggregation Pipeline)
+SELECT dept, COUNT(*) AS cnt, SUM(salary) AS total, AVG(salary) AS avg_sal
+FROM employees
+WHERE active = true
+GROUP BY dept
+HAVING COUNT(*) >= 2
+ORDER BY total DESC;
+
+-- Joins (INNER JOIN / LEFT JOIN compile to $lookup + $unwind)
+SELECT u.name, o.amount, o.status
+FROM users u
+LEFT JOIN orders o ON u._id = o.userId
+WHERE u.role = 'member'
+ORDER BY o.amount DESC;
+
+-- Preview the compiled MongoDB Find / Aggregation Pipeline (works in --nodb too)
+EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
+
+-- Switch SQL result output between Table (default) and JSON view
+\format json
+\format table
+```
+
 ### Non-Interactive / Scripting
 
 ```bash
@@ -182,7 +216,8 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 
 ## Supported Shell API
 
-- **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it`, `cls`, `help`, `exit`, `quit`
+- **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it`, `cls`, `help`, `exit`, `quit`, `\format [table|json]`, `\sql`
+- **SQL Queries**: `SELECT [DISTINCT]`, `FROM`, `INNER JOIN` / `LEFT JOIN ... ON`, `WHERE` (`AND`/`OR`/`NOT`, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS NULL`), `GROUP BY`, `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY`, `LIMIT`/`OFFSET`, `EXPLAIN SELECT`
 - **Global Helpers**: `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`/`Long`, `NumberDecimal`/`Decimal128`, `UUID`, `BinData`, `Timestamp`, `print`, `printjson`, `sleep`, `load`, `pwd`, `ls`, `cat`, `version`
 - **Database (`db.*`)**: `getName`, `getSiblingDB`, `getCollection`, `getCollectionNames`, `getCollectionInfos`, `createCollection`, `dropDatabase`, `runCommand`, `adminCommand`, `stats`, `version`, `serverStatus`, `hostInfo`, `hello`, `currentOp`, `killOp`, `getProfilingStatus`, `setProfilingLevel`, `getUsers`, `createUser`, `dropUser`
 - **Collection (`db.<coll>.*`)**: `find`, `findOne`, `insertOne`, `insertMany`, `insert`, `updateOne`, `updateMany`, `update`, `replaceOne`, `deleteOne`, `deleteMany`, `remove`, `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete`, `bulkWrite`, `countDocuments`, `count`, `estimatedDocumentCount`, `distinct`, `aggregate`, `createIndex`, `createIndexes`, `getIndexes`, `dropIndex`, `dropIndexes`, `drop`, `stats`, `dataSize`, `storageSize`, `totalIndexSize`, `totalSize`, `isCapped`, `validate`, `renameCollection`
@@ -199,9 +234,9 @@ mongo-go/
 │   ├── client/         # MongoDB driver v2 session, TLS, auth & prompt state
 │   ├── config/         # mongosh-compatible CLI flag & URI parser
 │   ├── engine/         # Goja JS runtime, shell preprocessor, db/collection/cursor/rs/sh
-│   ├── output/         # Colored pretty-printer & Extended JSON formatter
+│   ├── output/         # Colored pretty-printer, Extended JSON & ASCII table formatter
 │   ├── repl/           # Readline REPL, multi-line input & Tab completion
-│   └── sql/            # SQL-like query engine (Phase 2)
+│   └── sql/            # Zero-dependency SQL lexer, parser & MongoDB compiler
 ├── Makefile
 └── PLAN.md
 ```
@@ -212,11 +247,11 @@ mongo-go/
   - `mongo-driver/v2` zero-CGO connection layer with auth, TLS, and topology discovery
   - Goja JavaScript engine with `db.<collection>` dynamic proxy, BSON helpers, chained cursors, and shell command preprocessor
   - Interactive REPL with history, multi-line editing, Tab completion, and `rs0 [primary] db>` prompts
-- **Phase 2 — SQL-Like Query Engine (`internal/sql/`)** (Planned)
-  - Direct `SELECT ...` / `EXPLAIN SELECT ...` (or `\sql` mode) inside the shell
+- **Phase 2 — SQL-Like Query Engine (`internal/sql/`)** (Completed)
+  - Direct `SELECT ...` / `EXPLAIN SELECT ...` and `\format [table|json]` inside the shell
   - Compile `SELECT / WHERE / ORDER BY / LIMIT / OFFSET` to `Find` or aggregation stages
   - Compile `GROUP BY / HAVING / COUNT / SUM / AVG / MIN / MAX` and `LEFT JOIN / INNER JOIN` (`$lookup` + `$unwind`) to Aggregation Pipelines
-  - Table and JSON output views, plus `EXPLAIN SELECT` to inspect generated pipelines
+  - Aligned ASCII table and JSON output views, plus `EXPLAIN SELECT` to inspect generated pipelines
 
 ## Contributing
 

@@ -9,7 +9,7 @@
 [![badge](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 
-**纯 Go、零 CGO 单二进制 MongoDB Shell —— 轻量替代 Node.js 版 `mongosh`，并计划叠加类 SQL 查询引擎。**
+**纯 Go、零 CGO 单二进制 MongoDB Shell —— 轻量替代 Node.js 版 `mongosh`，内置类 SQL 查询引擎。**
 
 [English](README.md) | [简体中文](README_zh.md)
 
@@ -19,26 +19,27 @@
 
 官方 `mongosh` 内嵌了完整的 Node.js 运行时，在精简 Linux 容器、Kubernetes 调试 Pod、CI Runner 或离线堡垒机上不仅体积庞大、部署繁琐，冷启动也有明显延迟。
 
-**mongo-go** 基于 `mongo-driver/v2` 和纯 Go JS 引擎 `goja` 构建，编译为**单个约 17 MB 的零 CGO 静态二进制**。丢到任意 Linux、macOS 或 Windows 环境即可毫秒级启动，直接沿用熟悉的 `mongosh` 语法操作数据库；第二阶段还将原生支持类 SQL 查询（`SELECT` / `GROUP BY` / `JOIN`），自动编译为 MongoDB 聚合管道执行。
+**mongo-go** 基于 `mongo-driver/v2` 和纯 Go JS 引擎 `goja` 构建，编译为**单个约 17 MB 的零 CGO 静态二进制**。丢到任意 Linux、macOS 或 Windows 环境即可毫秒级启动，直接沿用熟悉的 `mongosh` 语法操作数据库，也支持直接编写类 SQL 查询（`SELECT` / `GROUP BY` / `JOIN`），自动编译为 MongoDB Find 或聚合管道执行。
 
 | 对比维度 | `mongo-go` | 官方 `mongosh` |
 | --- | --- | --- |
 | **运行时与分发** | 单文件静态二进制（约 17 MB，零 CGO） | 内嵌 Node.js + V8 运行时 |
 | **冷启动速度** | 毫秒级即时启动 | 存在 Node.js 冷启动开销 |
 | **容器与堡垒机部署** | 复制单个文件即可运行（适配 `alpine`/`scratch`） | 镜像层大或需安装完整依赖包 |
-| **查询语言** | 兼容 `mongosh` JS 语法（`goja`）+ 类 SQL（规划中） | 完整 JavaScript / `mongosh` API |
+| **查询语言** | 兼容 `mongosh` JS 语法（`goja`）+ 内置类 SQL 引擎 | 完整 JavaScript / `mongosh` API |
 | **版本验证** | CI 已接入真实 MongoDB 7 & 8 副本集集成测试 | 官方全量特性矩阵 |
 
 ## 典型适用场景
 
 - **运维与 SRE**：在精简容器、Kubernetes Pod 或内网跳板机中即拷即用，彻底告别 Node.js 体积和动态库依赖问题。
-- **后端开发与 DBA**：毫秒级启动、彩色格式化输出、Tab 自动补全、`rs0 [primary] db>` 拓扑提示符，以及即将到来的类 SQL 即席查询体验。
+- **后端开发与 DBA**：毫秒级启动、彩色格式化输出、Tab 自动补全、`rs0 [primary] db>` 拓扑提示符，以及开箱即用的类 SQL 即席查询（`SELECT` / `GROUP BY` / `JOIN` / `EXPLAIN`）。
 - **CI/CD 与自动化脚本**：通过 `--eval`、`-f script.js` 或标准输入管道批处理数据，并输出标准 Extended JSON（`--json=relaxed` / `--json=canonical`）无缝衔接 `jq` 等下游工具。
 
 ## 核心特性
 
 - **纯 Go 单二进制，零 CGO**：基于 `go.mongodb.org/mongo-driver/v2` 构建（`CGO_ENABLED=0`），无需 Node.js 运行时，启动快，易于跨平台分发。
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
+- **内置类 SQL 查询引擎**：无需切换模式即可直接输入 `SELECT ...` / `EXPLAIN SELECT ...`，自动将基础查询编译为 `Find`，将 `GROUP BY` / `HAVING` / 聚合函数编译为 Aggregation Pipeline，将 `INNER JOIN` / `LEFT JOIN` 编译为 `$lookup` + `$unwind`，支持表格与 JSON 双视图（`\format table|json`）。
 - **兼容 `mongosh` 使用习惯**：
   - Shell 快捷命令：`show dbs/databases/collections/tables/users/roles/profile/log`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help`、`exit`/`quit`。
   - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
@@ -138,6 +139,39 @@ rs0 [primary] shop> db.users.createIndex({ name: 1 }, { unique: true })
 rs0 [primary] shop> db.users.find({ name: "Alice" }).explain()
 ```
 
+### 类 SQL 查询
+
+在 Shell 中（或通过 `--eval` / 管道）可直接执行 `SELECT` 与 `EXPLAIN SELECT`：
+
+```sql
+-- 基础条件过滤、排序与分页（编译为 Find，默认以对齐表格展示）
+SELECT name, age, role FROM users
+WHERE age >= 25 AND name LIKE 'A%'
+ORDER BY age DESC LIMIT 10 OFFSET 0;
+
+-- 分组聚合与 HAVING（编译为 Aggregation Pipeline）
+SELECT dept, COUNT(*) AS cnt, SUM(salary) AS total, AVG(salary) AS avg_sal
+FROM employees
+WHERE active = true
+GROUP BY dept
+HAVING COUNT(*) >= 2
+ORDER BY total DESC;
+
+-- 关联查询（INNER JOIN / LEFT JOIN 编译为 $lookup + $unwind）
+SELECT u.name, o.amount, o.status
+FROM users u
+LEFT JOIN orders o ON u._id = o.userId
+WHERE u.role = 'member'
+ORDER BY o.amount DESC;
+
+-- 预览生成的 MongoDB Find / Pipeline（在 --nodb 离线模式下也可用）
+EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
+
+-- 在表格（默认）与 JSON 视图间切换
+\format json
+\format table
+```
+
 ### 非交互式与脚本执行
 
 ```bash
@@ -191,9 +225,9 @@ mongo-go/
 │   ├── client/         # MongoDB Driver v2 会话、TLS、认证与提示符状态
 │   ├── config/         # 兼容 mongosh 的参数与 URI 解析
 │   ├── engine/         # Goja JS 引擎、Shell 预处理器及 db/collection/cursor/rs/sh 实现
-│   ├── output/         # 彩色 Pretty 输出与 Extended JSON 格式化
+│   ├── output/         # 彩色 Pretty 输出、Extended JSON 与 ASCII 表格格式化
 │   ├── repl/           # Readline 交互层、多行续行与 Tab 补全
-│   └── sql/            # 类 SQL 查询引擎（第二阶段）
+│   └── sql/            # 零依赖 SQL 词法/语法解析器与 MongoDB 编译器
 ├── Makefile
 └── PLAN.md
 ```
@@ -204,11 +238,11 @@ mongo-go/
   - 基于 `mongo-driver/v2` 的零 CGO 连接层（认证、TLS、拓扑探测）
   - 基于 `goja` 的语法执行层、`db.<collection>` 动态代理、BSON 辅助函数、链式游标与 Shell 预处理器
   - 基于 `ergochat/readline` 的交互层（历史记录、多行续行、Tab 补全、拓扑状态提示符）
-- **第二阶段：类 SQL 查询引擎（`internal/sql/`）**（规划中）
-  - 在 Shell 中直接支持 `SELECT ...` / `EXPLAIN SELECT ...`（或 `\sql` 切换模式）
+- **第二阶段：类 SQL 查询引擎（`internal/sql/`）**（已完成）
+  - 在 Shell 中直接支持 `SELECT ...` / `EXPLAIN SELECT ...` 与 `\format [table|json]`
   - 基础查询（`SELECT / WHERE / ORDER BY / LIMIT / OFFSET`）编译为 `Find` 或聚合阶段
   - 分组聚合（`GROUP BY / HAVING / COUNT / SUM / AVG / MIN / MAX`）与关联查询（`LEFT JOIN / INNER JOIN` 编译为 `$lookup` + `$unwind`）
-  - 支持表格（Table）与 JSON 两种结果视图，以及 `EXPLAIN SELECT` 查看生成的 MongoDB Pipeline
+  - 支持对齐表格（Table）与 JSON 两种结果视图，以及 `EXPLAIN SELECT` 查看生成的 MongoDB Pipeline
 
 ## 参与贡献
 

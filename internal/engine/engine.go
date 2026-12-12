@@ -17,6 +17,7 @@ import (
 	"github.com/wgzhao/mongo-go/internal/bsonconv"
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/output"
+	"github.com/wgzhao/mongo-go/internal/sql"
 )
 
 const cacheTTL = 5 * time.Second
@@ -27,6 +28,7 @@ type Engine struct {
 	formatter  *output.Formatter
 	out        io.Writer
 	lastCursor *ShellCursor
+	sqlFormat  string
 	exitReq    bool
 	exitCode   int
 
@@ -45,6 +47,7 @@ func New(session *client.Session, formatter *output.Formatter) *Engine {
 		vm:        vm,
 		formatter: formatter,
 		out:       formatter.Out,
+		sqlFormat: "table",
 	}
 	e.registerGlobals()
 	return e
@@ -222,6 +225,9 @@ func (e *Engine) printCursorBatch(cur *ShellCursor) error {
 }
 
 func (e *Engine) handleShellCommand(line string) (bool, error) {
+	if sql.IsSQLQuery(line) {
+		return true, e.handleSQL(line)
+	}
 	clean := strings.TrimRight(line, "; ")
 	fields := strings.Fields(clean)
 	if len(fields) == 0 {
@@ -230,6 +236,10 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 
 	cmd := strings.ToLower(fields[0])
 	switch cmd {
+	case "\\format":
+		return true, e.handleFormatCommand(fields[1:])
+	case "\\sql":
+		return true, e.handleSQLMetaCommand(fields[1:])
 	case "exit", "quit":
 		e.exitReq = true
 		if len(fields) >= 2 {
@@ -355,6 +365,102 @@ func (e *Engine) handleShow(target, arg string) error {
 	}
 }
 
+func (e *Engine) handleSQL(query string) error {
+	stmt, err := sql.Parse(query)
+	if err != nil {
+		return fmt.Errorf("SQL parse error: %w", err)
+	}
+	plan, err := sql.Compile(stmt)
+	if err != nil {
+		return fmt.Errorf("SQL compile error: %w", err)
+	}
+
+	if stmt.Explain {
+		fmt.Fprintln(e.out, plan.FormatExplain())
+		return nil
+	}
+
+	if !e.session.Connected() {
+		return fmt.Errorf("not connected to a MongoDB server (--nodb mode)")
+	}
+
+	ctx, cancel := e.session.OpContext()
+	defer cancel()
+
+	coll := e.session.Database().Collection(plan.Collection)
+	var docs []bson.D
+
+	switch plan.Kind {
+	case sql.PlanFind:
+		findOpts := options.Find()
+		if len(plan.Projection) > 0 {
+			findOpts.SetProjection(plan.Projection)
+		}
+		if len(plan.Sort) > 0 {
+			findOpts.SetSort(plan.Sort)
+		}
+		if plan.Skip != nil {
+			findOpts.SetSkip(*plan.Skip)
+		}
+		if plan.Limit != nil {
+			findOpts.SetLimit(*plan.Limit)
+		}
+		cur, err := coll.Find(ctx, plan.Filter, findOpts)
+		if err != nil {
+			return err
+		}
+		defer cur.Close(ctx)
+		if err := cur.All(ctx, &docs); err != nil {
+			return err
+		}
+	case sql.PlanAggregate:
+		cur, err := coll.Aggregate(ctx, plan.Pipeline)
+		if err != nil {
+			return err
+		}
+		defer cur.Close(ctx)
+		if err := cur.All(ctx, &docs); err != nil {
+			return err
+		}
+	}
+
+	if docs == nil {
+		docs = []bson.D{}
+	}
+
+	if e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical || e.sqlFormat == "json" {
+		e.formatter.Print(docs)
+		return nil
+	}
+
+	fmt.Fprintln(e.out, output.FormatTable(docs, plan.Columns))
+	return nil
+}
+
+func (e *Engine) handleFormatCommand(args []string) error {
+	if len(args) == 0 {
+		fmt.Fprintf(e.out, "SQL output format: %s\n", e.sqlFormat)
+		return nil
+	}
+	mode := strings.ToLower(args[0])
+	switch mode {
+	case "table", "json":
+		e.sqlFormat = mode
+		fmt.Fprintf(e.out, "SQL output format set to %s\n", mode)
+		return nil
+	default:
+		return fmt.Errorf("invalid format %q: expected table or json", args[0])
+	}
+}
+
+func (e *Engine) handleSQLMetaCommand(args []string) error {
+	if len(args) > 0 {
+		return e.handleFormatCommand(args)
+	}
+	fmt.Fprintf(e.out, "SQL queries are active directly (format: %s). Run SELECT ..., EXPLAIN SELECT ..., or \\format table|json.\n", e.sqlFormat)
+	return nil
+}
+
 func (e *Engine) printHelp() {
 	fmt.Fprint(e.out, `Shell Help:
   show dbs / show databases    Show database names and sizes
@@ -368,6 +474,11 @@ func (e *Engine) printHelp() {
   load("<file.js>")            Execute a JavaScript file
   pwd() / ls() / cat("<f>")    Local filesystem helpers
   exit / quit                  Exit the shell
+
+SQL Queries:
+  SELECT ... FROM <coll>       Run SQL query (WHERE, GROUP BY, HAVING, JOIN, ORDER BY, LIMIT)
+  EXPLAIN SELECT ...           Print the compiled MongoDB Find / Aggregation Pipeline
+  \format [table|json]         Switch SQL output between Table and JSON view
 
 Common DB / Collection / Cluster Methods:
   db / db.getName()            Current database name
@@ -536,13 +647,16 @@ func IsIncomplete(code string) bool {
 }
 
 func isShellCommand(stmt string) bool {
+	if sql.IsSQLQuery(stmt) {
+		return true
+	}
 	clean := strings.TrimRight(strings.TrimSpace(stmt), "; ")
 	fields := strings.Fields(clean)
 	if len(fields) == 0 {
 		return false
 	}
 	switch strings.ToLower(fields[0]) {
-	case "show", "use", "it", "cls", "help", "exit", "quit":
+	case "show", "use", "it", "cls", "help", "exit", "quit", "\\format", "\\sql":
 		return true
 	}
 	return false

@@ -87,3 +87,40 @@ func TestQuitExitCodeAndMultiCommandLine(t *testing.T) {
 		t.Fatalf("expected exit=true, code=3, err=nil; got exit=%v, code=%d, err=%v", exit, eng.ExitCode(), err)
 	}
 }
+
+func TestSQLExplainAndFormatInNoDB(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+
+	if _, err := eng.Eval(`EXPLAIN SELECT dept, COUNT(*) AS cnt FROM emp WHERE active = true GROUP BY dept HAVING cnt > 1 ORDER BY cnt DESC LIMIT 5`); err != nil {
+		t.Fatalf("EXPLAIN SELECT failed: %v", err)
+	}
+	out := buf.String()
+	if !strings.Contains(out, "db.emp.aggregate([") || !strings.Contains(out, `"$group"`) {
+		t.Fatalf("unexpected EXPLAIN output:\n%s", out)
+	}
+
+	buf.Reset()
+	if _, err := eng.Eval(`\format json`); err != nil {
+		t.Fatalf("\\format json failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "SQL output format set to json") {
+		t.Fatalf("unexpected \\format output:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if _, err := eng.Eval(`\format table`); err != nil {
+		t.Fatalf("\\format table failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "SQL output format set to table") {
+		t.Fatalf("unexpected \\format table output:\n%s", buf.String())
+	}
+}

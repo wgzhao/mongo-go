@@ -1,0 +1,878 @@
+package sql
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+)
+
+// PlanKind indicates whether a SQL statement compiles to a Find query or an Aggregation Pipeline.
+type PlanKind string
+
+const (
+	PlanFind      PlanKind = "find"
+	PlanAggregate PlanKind = "aggregate"
+)
+
+// Plan is the compiled MongoDB execution plan for a SQL SELECT statement.
+type Plan struct {
+	Kind       PlanKind
+	Collection string
+
+	// Find fields (when Kind == PlanFind).
+	Filter     bson.D
+	Projection bson.D
+	Sort       bson.D
+	Skip       *int64
+	Limit      *int64
+
+	// Aggregate fields (when Kind == PlanAggregate).
+	Pipeline []bson.D
+
+	// Columns holds the preferred column order for table rendering (empty for SELECT *).
+	Columns []string
+}
+
+// Compile compiles a parsed SelectStmt into a MongoDB execution Plan.
+func Compile(stmt *SelectStmt) (*Plan, error) {
+	c := &compiler{
+		stmt:        stmt,
+		baseAliases: map[string]bool{stmt.From.Name: true},
+		joinAliases: make(map[string]string),
+	}
+	if stmt.From.Alias != "" {
+		c.baseAliases[stmt.From.Alias] = true
+	}
+	for _, j := range stmt.Joins {
+		eff := j.Table.EffectiveName()
+		c.joinAliases[eff] = eff
+		c.joinAliases[j.Table.Name] = eff
+	}
+
+	if c.needsPipeline() {
+		return c.compileAggregate()
+	}
+	return c.compileFind()
+}
+
+// FormatExplain renders the compiled plan as a copy-pasteable mongosh command.
+func (p *Plan) FormatExplain() string {
+	if p.Kind == PlanFind {
+		var sb strings.Builder
+		filterJSON := mustExtJSON(p.Filter)
+		sb.WriteString(fmt.Sprintf("db.%s.find(%s", p.Collection, filterJSON))
+		if len(p.Projection) > 0 {
+			sb.WriteString(", " + mustExtJSON(p.Projection))
+		}
+		sb.WriteString(")")
+		if len(p.Sort) > 0 {
+			sb.WriteString(".sort(" + mustExtJSON(p.Sort) + ")")
+		}
+		if p.Skip != nil {
+			sb.WriteString(fmt.Sprintf(".skip(%d)", *p.Skip))
+		}
+		if p.Limit != nil {
+			sb.WriteString(fmt.Sprintf(".limit(%d)", *p.Limit))
+		}
+		return sb.String()
+	}
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("db.%s.aggregate([\n", p.Collection))
+	for i, stage := range p.Pipeline {
+		b, err := bson.MarshalExtJSONIndent(stage, false, false, "  ", "  ")
+		if err != nil {
+			sb.WriteString("  " + fmt.Sprintf("%v", stage))
+		} else {
+			sb.WriteString("  ")
+			sb.Write(b)
+		}
+		if i < len(p.Pipeline)-1 {
+			sb.WriteByte(',')
+		}
+		sb.WriteByte('\n')
+	}
+	sb.WriteString("])")
+	return sb.String()
+}
+
+func mustExtJSON(doc bson.D) string {
+	if len(doc) == 0 {
+		return "{}"
+	}
+	b, err := bson.MarshalExtJSON(doc, false, false)
+	if err != nil {
+		return fmt.Sprintf("%v", doc)
+	}
+	return string(b)
+}
+
+type compiler struct {
+	stmt        *SelectStmt
+	baseAliases map[string]bool
+	joinAliases map[string]string
+}
+
+func (c *compiler) needsPipeline() bool {
+	if len(c.stmt.Joins) > 0 || len(c.stmt.GroupBy) > 0 || c.stmt.Having != nil || c.stmt.Distinct {
+		return true
+	}
+	for _, col := range c.stmt.Columns {
+		if col.Star {
+			continue
+		}
+		if _, isFn := col.Expr.(*FuncExpr); isFn {
+			return true
+		}
+		if col.Alias != "" {
+			if id, ok := col.Expr.(*IdentExpr); !ok || col.Alias != c.resolveField(id.Name) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *compiler) resolveField(name string) string {
+	if dot := strings.IndexByte(name, '.'); dot > 0 {
+		prefix := name[:dot]
+		rest := name[dot+1:]
+		if c.baseAliases[prefix] {
+			return rest
+		}
+		if mapped, ok := c.joinAliases[prefix]; ok {
+			return mapped + "." + rest
+		}
+	}
+	return name
+}
+
+func (c *compiler) compileFind() (*Plan, error) {
+	plan := &Plan{
+		Kind:       PlanFind,
+		Collection: c.stmt.From.Name,
+		Filter:     bson.D{},
+		Skip:       c.stmt.Offset,
+		Limit:      c.stmt.Limit,
+	}
+
+	if c.stmt.Where != nil {
+		filter, err := c.compileFilter(c.stmt.Where, c.resolveField)
+		if err != nil {
+			return nil, err
+		}
+		plan.Filter = filter
+	}
+
+	hasStar := false
+	explicitID := false
+	for _, col := range c.stmt.Columns {
+		if col.Star {
+			hasStar = true
+			break
+		}
+		id, ok := col.Expr.(*IdentExpr)
+		if !ok {
+			return nil, fmt.Errorf("unsupported expression in SELECT list")
+		}
+		field := c.resolveField(id.Name)
+		if field == "_id" {
+			explicitID = true
+		}
+		plan.Projection = append(plan.Projection, bson.E{Key: field, Value: int32(1)})
+		plan.Columns = append(plan.Columns, field)
+	}
+	if !hasStar && !explicitID && len(plan.Projection) > 0 {
+		plan.Projection = append(bson.D{{Key: "_id", Value: int32(0)}}, plan.Projection...)
+	}
+
+	for _, ord := range c.stmt.OrderBy {
+		id, ok := ord.Expr.(*IdentExpr)
+		if !ok {
+			return nil, fmt.Errorf("ORDER BY requires a column name")
+		}
+		dir := int32(1)
+		if ord.Desc {
+			dir = -1
+		}
+		plan.Sort = append(plan.Sort, bson.E{Key: c.resolveField(id.Name), Value: dir})
+	}
+
+	return plan, nil
+}
+
+type aggSpec struct {
+	key      string
+	field    string
+	fn       *FuncExpr
+	distinct bool
+}
+
+func (c *compiler) compileAggregate() (*Plan, error) {
+	plan := &Plan{
+		Kind:       PlanAggregate,
+		Collection: c.stmt.From.Name,
+	}
+
+	// 1. JOINs -> $lookup + $unwind
+	for _, j := range c.stmt.Joins {
+		joinAlias := j.Table.EffectiveName()
+		localField, foreignField, err := c.resolveJoinFields(j, joinAlias)
+		if err != nil {
+			return nil, err
+		}
+		plan.Pipeline = append(plan.Pipeline, bson.D{{
+			Key: "$lookup",
+			Value: bson.D{
+				{Key: "from", Value: j.Table.Name},
+				{Key: "localField", Value: localField},
+				{Key: "foreignField", Value: foreignField},
+				{Key: "as", Value: joinAlias},
+			},
+		}})
+		plan.Pipeline = append(plan.Pipeline, bson.D{{
+			Key: "$unwind",
+			Value: bson.D{
+				{Key: "path", Value: "$" + joinAlias},
+				{Key: "preserveNullAndEmptyArrays", Value: j.Type == JoinLeft},
+			},
+		}})
+	}
+
+	// 2. WHERE -> $match
+	if c.stmt.Where != nil {
+		filter, err := c.compileFilter(c.stmt.Where, c.resolveField)
+		if err != nil {
+			return nil, err
+		}
+		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$match", Value: filter}})
+	}
+
+	isGrouped := len(c.stmt.GroupBy) > 0 || c.stmt.Having != nil || c.hasAggregates()
+
+	if isGrouped {
+		if err := c.appendGroupStages(plan); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := c.appendNonGroupStages(plan); err != nil {
+			return nil, err
+		}
+	}
+
+	if c.stmt.Offset != nil {
+		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$skip", Value: *c.stmt.Offset}})
+	}
+	if c.stmt.Limit != nil {
+		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$limit", Value: *c.stmt.Limit}})
+	}
+
+	return plan, nil
+}
+
+func (c *compiler) resolveJoinFields(j JoinClause, joinAlias string) (localField, foreignField string, err error) {
+	isJoinSide := func(f string) (string, bool) {
+		if dot := strings.IndexByte(f, '.'); dot > 0 {
+			prefix := f[:dot]
+			if prefix == joinAlias || prefix == j.Table.Name {
+				return f[dot+1:], true
+			}
+		}
+		return "", false
+	}
+
+	if stripped, ok := isJoinSide(j.RightField); ok {
+		return c.resolveField(j.LeftField), stripped, nil
+	}
+	if stripped, ok := isJoinSide(j.LeftField); ok {
+		return c.resolveField(j.RightField), stripped, nil
+	}
+	return c.resolveField(j.LeftField), j.RightField, nil
+}
+
+func (c *compiler) hasAggregates() bool {
+	for _, col := range c.stmt.Columns {
+		if _, ok := col.Expr.(*FuncExpr); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *compiler) appendGroupStages(plan *Plan) error {
+	groupKeyPath := make(map[string]string)
+	var groupID any
+	if len(c.stmt.GroupBy) == 0 {
+		groupID = nil
+	} else if len(c.stmt.GroupBy) == 1 {
+		f := c.resolveField(c.stmt.GroupBy[0])
+		groupID = "$" + f
+		groupKeyPath[f] = "_id"
+	} else {
+		idDoc := make(bson.D, 0, len(c.stmt.GroupBy))
+		for i, raw := range c.stmt.GroupBy {
+			f := c.resolveField(raw)
+			k := fmt.Sprintf("k%d", i)
+			idDoc = append(idDoc, bson.E{Key: k, Value: "$" + f})
+			groupKeyPath[f] = "_id." + k
+		}
+		groupID = idDoc
+	}
+
+	aggBySig := make(map[string]*aggSpec)
+	var aggList []*aggSpec
+	aliasToGroupField := make(map[string]string)
+
+	registerAgg := func(fn *FuncExpr, preferredName string) (*aggSpec, error) {
+		sig := c.funcSignature(fn)
+		if existing, ok := aggBySig[sig]; ok {
+			return existing, nil
+		}
+		field := preferredName
+		if field == "" {
+			field = defaultFuncAlias(fn, c.resolveField)
+		}
+		for _, a := range aggList {
+			if a.field == field {
+				field = fmt.Sprintf("%s_%d", field, len(aggList))
+				break
+			}
+		}
+		spec := &aggSpec{
+			key:      sig,
+			field:    field,
+			fn:       fn,
+			distinct: fn.Distinct,
+		}
+		aggBySig[sig] = spec
+		aggList = append(aggList, spec)
+		return spec, nil
+	}
+
+	for _, col := range c.stmt.Columns {
+		if fn, ok := col.Expr.(*FuncExpr); ok {
+			spec, err := registerAgg(fn, col.Alias)
+			if err != nil {
+				return err
+			}
+			if col.Alias != "" {
+				aliasToGroupField[col.Alias] = spec.field
+			}
+		} else if id, ok := col.Expr.(*IdentExpr); ok && col.Alias != "" {
+			f := c.resolveField(id.Name)
+			if path, ok := groupKeyPath[f]; ok {
+				aliasToGroupField[col.Alias] = path
+			}
+		}
+	}
+
+	var walkForAggs func(e Expr) error
+	walkForAggs = func(e Expr) error {
+		switch node := e.(type) {
+		case *FuncExpr:
+			_, err := registerAgg(node, "")
+			return err
+		case *BinaryExpr:
+			if err := walkForAggs(node.Left); err != nil {
+				return err
+			}
+			return walkForAggs(node.Right)
+		case *UnaryExpr:
+			return walkForAggs(node.Expr)
+		case *InExpr:
+			return walkForAggs(node.Expr)
+		case *BetweenExpr:
+			return walkForAggs(node.Expr)
+		case *IsNullExpr:
+			return walkForAggs(node.Expr)
+		}
+		return nil
+	}
+	if c.stmt.Having != nil {
+		if err := walkForAggs(c.stmt.Having); err != nil {
+			return err
+		}
+	}
+	for _, ord := range c.stmt.OrderBy {
+		if err := walkForAggs(ord.Expr); err != nil {
+			return err
+		}
+	}
+
+	groupStage := bson.D{{Key: "_id", Value: groupID}}
+	var distinctSpecs []*aggSpec
+	for _, spec := range aggList {
+		acc, err := c.buildAccumulator(spec.fn)
+		if err != nil {
+			return err
+		}
+		groupStage = append(groupStage, bson.E{Key: spec.field, Value: acc})
+		if spec.distinct {
+			distinctSpecs = append(distinctSpecs, spec)
+		}
+	}
+	plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$group", Value: groupStage}})
+
+	if len(distinctSpecs) > 0 {
+		addFields := bson.D{}
+		for _, spec := range distinctSpecs {
+			addFields = append(addFields, bson.E{
+				Key: spec.field,
+				Value: bson.D{{
+					Key: "$size",
+					Value: bson.D{{
+						Key: "$filter",
+						Value: bson.D{
+							{Key: "input", Value: "$" + spec.field},
+							{Key: "cond", Value: bson.D{{Key: "$ne", Value: bson.A{"$$this", nil}}}},
+						},
+					}},
+				}},
+			})
+		}
+		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$addFields", Value: addFields}})
+	}
+
+	if c.stmt.Having != nil {
+		resolveHaving := func(name string) string {
+			if mapped, ok := aliasToGroupField[name]; ok {
+				return mapped
+			}
+			f := c.resolveField(name)
+			if path, ok := groupKeyPath[f]; ok {
+				return path
+			}
+			return name
+		}
+		havingFilter, err := c.compileHavingFilter(c.stmt.Having, resolveHaving, aggBySig)
+		if err != nil {
+			return err
+		}
+		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$match", Value: havingFilter}})
+	}
+
+	projectDoc := bson.D{}
+	explicitID := false
+	outFieldForExpr := make(map[string]string)
+	for _, col := range c.stmt.Columns {
+		if col.Star {
+			return fmt.Errorf("SELECT * cannot be combined with GROUP BY or aggregate functions")
+		}
+		switch node := col.Expr.(type) {
+		case *FuncExpr:
+			spec := aggBySig[c.funcSignature(node)]
+			outName := spec.field
+			if col.Alias != "" {
+				outName = col.Alias
+			}
+			if outName == "_id" {
+				explicitID = true
+			}
+			projectDoc = append(projectDoc, bson.E{Key: outName, Value: "$" + spec.field})
+			plan.Columns = append(plan.Columns, outName)
+			outFieldForExpr[spec.key] = outName
+			outFieldForExpr[outName] = outName
+		case *IdentExpr:
+			f := c.resolveField(node.Name)
+			path, ok := groupKeyPath[f]
+			if !ok {
+				return fmt.Errorf("column %q must appear in GROUP BY or be used in an aggregate function", node.Name)
+			}
+			outName := col.Alias
+			if outName == "" {
+				outName = f
+			}
+			if outName == "_id" {
+				explicitID = true
+			}
+			projectDoc = append(projectDoc, bson.E{Key: outName, Value: "$" + path})
+			plan.Columns = append(plan.Columns, outName)
+			outFieldForExpr[f] = outName
+			outFieldForExpr[outName] = outName
+		default:
+			return fmt.Errorf("unsupported expression in grouped SELECT")
+		}
+	}
+	if !explicitID {
+		projectDoc = append(bson.D{{Key: "_id", Value: int32(0)}}, projectDoc...)
+	}
+	plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$project", Value: projectDoc}})
+
+	if len(c.stmt.OrderBy) > 0 {
+		sortDoc := bson.D{}
+		for _, ord := range c.stmt.OrderBy {
+			dir := int32(1)
+			if ord.Desc {
+				dir = -1
+			}
+			switch node := ord.Expr.(type) {
+			case *FuncExpr:
+				sig := c.funcSignature(node)
+				if outName, ok := outFieldForExpr[sig]; ok {
+					sortDoc = append(sortDoc, bson.E{Key: outName, Value: dir})
+				} else if spec, ok := aggBySig[sig]; ok {
+					sortDoc = append(sortDoc, bson.E{Key: spec.field, Value: dir})
+				} else {
+					return fmt.Errorf("unknown aggregate in ORDER BY")
+				}
+			case *IdentExpr:
+				if outName, ok := outFieldForExpr[node.Name]; ok {
+					sortDoc = append(sortDoc, bson.E{Key: outName, Value: dir})
+				} else if outName, ok := outFieldForExpr[c.resolveField(node.Name)]; ok {
+					sortDoc = append(sortDoc, bson.E{Key: outName, Value: dir})
+				} else {
+					sortDoc = append(sortDoc, bson.E{Key: c.resolveField(node.Name), Value: dir})
+				}
+			default:
+				return fmt.Errorf("unsupported expression in ORDER BY")
+			}
+		}
+		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$sort", Value: sortDoc}})
+	}
+
+	return nil
+}
+
+func (c *compiler) appendNonGroupStages(plan *Plan) error {
+	aliasMap := make(map[string]string)
+	hasStar := false
+	explicitID := false
+	projectDoc := bson.D{}
+
+	for _, col := range c.stmt.Columns {
+		if col.Star {
+			hasStar = true
+			continue
+		}
+		id, ok := col.Expr.(*IdentExpr)
+		if !ok {
+			return fmt.Errorf("unsupported expression in SELECT list")
+		}
+		field := c.resolveField(id.Name)
+		outName := col.Alias
+		if outName == "" {
+			outName = field
+		}
+		if outName == "_id" {
+			explicitID = true
+		}
+		aliasMap[outName] = field
+		if outName == field {
+			projectDoc = append(projectDoc, bson.E{Key: outName, Value: int32(1)})
+		} else {
+			projectDoc = append(projectDoc, bson.E{Key: outName, Value: "$" + field})
+		}
+		plan.Columns = append(plan.Columns, outName)
+	}
+
+	if c.stmt.Distinct {
+		if hasStar || len(plan.Columns) == 0 {
+			return fmt.Errorf("SELECT DISTINCT requires explicit column names")
+		}
+		idDoc := bson.D{}
+		distinctProj := bson.D{{Key: "_id", Value: int32(0)}}
+		for i, col := range c.stmt.Columns {
+			id := col.Expr.(*IdentExpr)
+			field := c.resolveField(id.Name)
+			outName := col.Alias
+			if outName == "" {
+				outName = field
+			}
+			k := fmt.Sprintf("k%d", i)
+			idDoc = append(idDoc, bson.E{Key: k, Value: "$" + field})
+			distinctProj = append(distinctProj, bson.E{Key: outName, Value: "$_id." + k})
+		}
+		plan.Pipeline = append(plan.Pipeline,
+			bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: idDoc}}}},
+			bson.D{{Key: "$project", Value: distinctProj}},
+		)
+		if len(c.stmt.OrderBy) > 0 {
+			sortDoc := bson.D{}
+			for _, ord := range c.stmt.OrderBy {
+				id, ok := ord.Expr.(*IdentExpr)
+				if !ok {
+					return fmt.Errorf("ORDER BY requires a column name")
+				}
+				dir := int32(1)
+				if ord.Desc {
+					dir = -1
+				}
+				sortDoc = append(sortDoc, bson.E{Key: id.Name, Value: dir})
+			}
+			plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$sort", Value: sortDoc}})
+		}
+		return nil
+	}
+
+	if len(c.stmt.OrderBy) > 0 {
+		sortDoc := bson.D{}
+		for _, ord := range c.stmt.OrderBy {
+			id, ok := ord.Expr.(*IdentExpr)
+			if !ok {
+				return fmt.Errorf("ORDER BY requires a column name")
+			}
+			dir := int32(1)
+			if ord.Desc {
+				dir = -1
+			}
+			field := c.resolveField(id.Name)
+			if orig, ok := aliasMap[id.Name]; ok {
+				field = orig
+			}
+			sortDoc = append(sortDoc, bson.E{Key: field, Value: dir})
+		}
+		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$sort", Value: sortDoc}})
+	}
+
+	if !hasStar && len(projectDoc) > 0 {
+		if !explicitID {
+			projectDoc = append(bson.D{{Key: "_id", Value: int32(0)}}, projectDoc...)
+		}
+		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$project", Value: projectDoc}})
+	}
+
+	return nil
+}
+
+func (c *compiler) funcSignature(fn *FuncExpr) string {
+	if fn.Star {
+		return fn.Name + "(*)"
+	}
+	argStr := ""
+	if id, ok := fn.Arg.(*IdentExpr); ok {
+		argStr = c.resolveField(id.Name)
+	}
+	if fn.Distinct {
+		return fmt.Sprintf("%s(DISTINCT %s)", fn.Name, argStr)
+	}
+	return fmt.Sprintf("%s(%s)", fn.Name, argStr)
+}
+
+func defaultFuncAlias(fn *FuncExpr, resolve func(string) string) string {
+	lower := strings.ToLower(fn.Name)
+	if fn.Star {
+		return lower
+	}
+	if id, ok := fn.Arg.(*IdentExpr); ok {
+		clean := strings.ReplaceAll(resolve(id.Name), ".", "_")
+		if fn.Distinct {
+			return fmt.Sprintf("%s_distinct_%s", lower, clean)
+		}
+		return fmt.Sprintf("%s_%s", lower, clean)
+	}
+	return lower
+}
+
+func (c *compiler) buildAccumulator(fn *FuncExpr) (bson.D, error) {
+	switch fn.Name {
+	case "COUNT":
+		if fn.Star {
+			return bson.D{{Key: "$sum", Value: int32(1)}}, nil
+		}
+		id, ok := fn.Arg.(*IdentExpr)
+		if !ok {
+			return nil, fmt.Errorf("COUNT() argument must be * or a column name")
+		}
+		field := "$" + c.resolveField(id.Name)
+		if fn.Distinct {
+			return bson.D{{Key: "$addToSet", Value: field}}, nil
+		}
+		return bson.D{{
+			Key: "$sum",
+			Value: bson.D{{
+				Key: "$cond",
+				Value: bson.A{
+					bson.D{{
+						Key: "$and",
+						Value: bson.A{
+							bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: field}}, "missing"}}},
+							bson.D{{Key: "$ne", Value: bson.A{field, nil}}},
+						},
+					}},
+					int32(1),
+					int32(0),
+				},
+			}},
+		}}, nil
+	case "SUM", "AVG", "MIN", "MAX":
+		id, ok := fn.Arg.(*IdentExpr)
+		if !ok {
+			return nil, fmt.Errorf("%s() requires a column name", fn.Name)
+		}
+		op := "$" + strings.ToLower(fn.Name)
+		return bson.D{{Key: op, Value: "$" + c.resolveField(id.Name)}}, nil
+	default:
+		return nil, fmt.Errorf("unsupported aggregate function %q", fn.Name)
+	}
+}
+
+func (c *compiler) compileFilter(expr Expr, resolve func(string) string) (bson.D, error) {
+	return c.compileHavingFilter(expr, resolve, nil)
+}
+
+func (c *compiler) compileHavingFilter(expr Expr, resolve func(string) string, aggBySig map[string]*aggSpec) (bson.D, error) {
+	resolveLHS := func(lhs Expr) (string, error) {
+		switch node := lhs.(type) {
+		case *IdentExpr:
+			return resolve(node.Name), nil
+		case *FuncExpr:
+			if aggBySig != nil {
+				if spec, ok := aggBySig[c.funcSignature(node)]; ok {
+					return spec.field, nil
+				}
+			}
+			return "", fmt.Errorf("aggregate function %s is only allowed in SELECT/HAVING/ORDER BY", node.Name)
+		default:
+			return "", fmt.Errorf("left side of predicate must be a column or aggregate function")
+		}
+	}
+
+	switch node := expr.(type) {
+	case *BinaryExpr:
+		switch node.Op {
+		case "AND":
+			l, err := c.compileHavingFilter(node.Left, resolve, aggBySig)
+			if err != nil {
+				return nil, err
+			}
+			r, err := c.compileHavingFilter(node.Right, resolve, aggBySig)
+			if err != nil {
+				return nil, err
+			}
+			return bson.D{{Key: "$and", Value: bson.A{l, r}}}, nil
+		case "OR":
+			l, err := c.compileHavingFilter(node.Left, resolve, aggBySig)
+			if err != nil {
+				return nil, err
+			}
+			r, err := c.compileHavingFilter(node.Right, resolve, aggBySig)
+			if err != nil {
+				return nil, err
+			}
+			return bson.D{{Key: "$or", Value: bson.A{l, r}}}, nil
+		case "=", "!=", "<", "<=", ">", ">=":
+			field, err := resolveLHS(node.Left)
+			if err != nil {
+				return nil, err
+			}
+			lit, ok := node.Right.(*LiteralExpr)
+			if !ok {
+				return nil, fmt.Errorf("right side of %s must be a literal value", node.Op)
+			}
+			switch node.Op {
+			case "=":
+				return bson.D{{Key: field, Value: lit.Value}}, nil
+			case "!=":
+				return bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: lit.Value}}}}, nil
+			case "<":
+				return bson.D{{Key: field, Value: bson.D{{Key: "$lt", Value: lit.Value}}}}, nil
+			case "<=":
+				return bson.D{{Key: field, Value: bson.D{{Key: "$lte", Value: lit.Value}}}}, nil
+			case ">":
+				return bson.D{{Key: field, Value: bson.D{{Key: "$gt", Value: lit.Value}}}}, nil
+			case ">=":
+				return bson.D{{Key: field, Value: bson.D{{Key: "$gte", Value: lit.Value}}}}, nil
+			}
+		case "LIKE", "ILIKE", "NOT LIKE", "NOT ILIKE":
+			field, err := resolveLHS(node.Left)
+			if err != nil {
+				return nil, err
+			}
+			lit, ok := node.Right.(*LiteralExpr)
+			if !ok {
+				return nil, fmt.Errorf("LIKE pattern must be a string literal")
+			}
+			pat, ok := lit.Value.(string)
+			if !ok {
+				return nil, fmt.Errorf("LIKE pattern must be a string literal")
+			}
+			opts := ""
+			if node.Op == "ILIKE" || node.Op == "NOT ILIKE" {
+				opts = "i"
+			}
+			re := bson.Regex{Pattern: sqlLikeToRegex(pat), Options: opts}
+			if node.Op == "NOT LIKE" || node.Op == "NOT ILIKE" {
+				return bson.D{{Key: field, Value: bson.D{{Key: "$not", Value: re}}}}, nil
+			}
+			return bson.D{{Key: field, Value: re}}, nil
+		}
+
+	case *UnaryExpr:
+		if node.Op == "NOT" {
+			inner, err := c.compileHavingFilter(node.Expr, resolve, aggBySig)
+			if err != nil {
+				return nil, err
+			}
+			return bson.D{{Key: "$nor", Value: bson.A{inner}}}, nil
+		}
+
+	case *InExpr:
+		field, err := resolveLHS(node.Expr)
+		if err != nil {
+			return nil, err
+		}
+		vals := make(bson.A, 0, len(node.Values))
+		for _, ve := range node.Values {
+			lit, ok := ve.(*LiteralExpr)
+			if !ok {
+				return nil, fmt.Errorf("IN values must be literals")
+			}
+			vals = append(vals, lit.Value)
+		}
+		op := "$in"
+		if node.Not {
+			op = "$nin"
+		}
+		return bson.D{{Key: field, Value: bson.D{{Key: op, Value: vals}}}}, nil
+
+	case *BetweenExpr:
+		field, err := resolveLHS(node.Expr)
+		if err != nil {
+			return nil, err
+		}
+		low, ok1 := node.Low.(*LiteralExpr)
+		high, ok2 := node.High.(*LiteralExpr)
+		if !ok1 || !ok2 {
+			return nil, fmt.Errorf("BETWEEN bounds must be literal values")
+		}
+		if node.Not {
+			return bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: field, Value: bson.D{{Key: "$lt", Value: low.Value}}}},
+				bson.D{{Key: field, Value: bson.D{{Key: "$gt", Value: high.Value}}}},
+			}}}, nil
+		}
+		return bson.D{{Key: field, Value: bson.D{{Key: "$gte", Value: low.Value}, {Key: "$lte", Value: high.Value}}}}, nil
+
+	case *IsNullExpr:
+		field, err := resolveLHS(node.Expr)
+		if err != nil {
+			return nil, err
+		}
+		if node.Not {
+			return bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: nil}}}}, nil
+		}
+		return bson.D{{Key: field, Value: nil}}, nil
+	}
+
+	return nil, fmt.Errorf("unsupported filter expression")
+}
+
+// sqlLikeToRegex converts a SQL LIKE pattern (% and _) into an anchored regex.
+func sqlLikeToRegex(pattern string) string {
+	var sb strings.Builder
+	sb.WriteByte('^')
+	for i := 0; i < len(pattern); i++ {
+		switch pattern[i] {
+		case '%':
+			sb.WriteString(".*")
+		case '_':
+			sb.WriteByte('.')
+		default:
+			sb.WriteString(regexp.QuoteMeta(pattern[i : i+1]))
+		}
+	}
+	sb.WriteByte('$')
+	return sb.String()
+}

@@ -298,3 +298,59 @@ func TestIntegrationAggregationIndexesAndShellCommands(t *testing.T) {
 		t.Fatalf("expected drop()=true, got %q", strings.TrimSpace(out))
 	}
 }
+
+func TestIntegrationSQLQueries(t *testing.T) {
+	sess, eng, buf, _ := setupIntegrationEngine(t)
+	_ = sess
+
+	// Seed users and orders collections for SQL queries.
+	mustEval(t, eng, buf, `db.sql_users.insertMany([
+		{ _id: 1, name: "Alice", dept: "eng", age: 30, salary: 120 },
+		{ _id: 2, name: "Bob", dept: "eng", age: 25, salary: 100 },
+		{ _id: 3, name: "Charlie", dept: "sales", age: 35, salary: 90 },
+		{ _id: 4, name: "Diana", dept: "ops", age: 28, salary: 110 }
+	])`)
+	mustEval(t, eng, buf, `db.sql_orders.insertMany([
+		{ _id: 101, userId: 1, amount: 50, status: "paid" },
+		{ _id: 102, userId: 1, amount: 75, status: "paid" },
+		{ _id: 103, userId: 2, amount: 40, status: "pending" }
+	])`)
+
+	// 1. Basic SELECT / WHERE / ORDER BY / LIMIT / OFFSET (table view)
+	out := mustEval(t, eng, buf, `SELECT name, age FROM sql_users WHERE age >= 25 ORDER BY age DESC LIMIT 2 OFFSET 1`)
+	if !strings.Contains(out, "| Alice") || !strings.Contains(out, "| Diana") || !strings.Contains(out, "(2 rows)") {
+		t.Fatalf("unexpected basic SQL table output:\n%s", out)
+	}
+
+	// 2. GROUP BY + HAVING + COUNT/SUM/AVG/MIN/MAX
+	out = mustEval(t, eng, buf, `SELECT dept, COUNT(*) AS cnt, SUM(salary) AS total, AVG(salary) AS avg_sal, MIN(salary) AS min_sal, MAX(salary) AS max_sal FROM sql_users GROUP BY dept HAVING COUNT(*) >= 2 ORDER BY total DESC`)
+	if !strings.Contains(out, "| eng") || !strings.Contains(out, "| 220") || !strings.Contains(out, "| 110") || !strings.Contains(out, "(1 row)") {
+		t.Fatalf("unexpected GROUP BY SQL output:\n%s", out)
+	}
+
+	// 3. INNER JOIN
+	out = mustEval(t, eng, buf, `SELECT u.name, o.amount FROM sql_users u INNER JOIN sql_orders o ON u._id = o.userId WHERE o.status = 'paid' ORDER BY o.amount DESC`)
+	if !strings.Contains(out, "| Alice") || !strings.Contains(out, "| 75") || !strings.Contains(out, "| 50") || !strings.Contains(out, "(2 rows)") {
+		t.Fatalf("unexpected INNER JOIN SQL output:\n%s", out)
+	}
+
+	// 4. LEFT JOIN (includes Diana/Charlie with no orders)
+	out = mustEval(t, eng, buf, `SELECT u.name, o.amount FROM sql_users u LEFT JOIN sql_orders o ON u._id = o.userId WHERE u.dept = 'ops'`)
+	if !strings.Contains(out, "| Diana") || !strings.Contains(out, "(1 row)") {
+		t.Fatalf("unexpected LEFT JOIN SQL output:\n%s", out)
+	}
+
+	// 5. EXPLAIN SELECT prints compiled pipeline
+	out = mustEval(t, eng, buf, `EXPLAIN SELECT dept, COUNT(*) AS cnt FROM sql_users GROUP BY dept`)
+	if !strings.Contains(out, "db.sql_users.aggregate([") || !strings.Contains(out, `"$group"`) {
+		t.Fatalf("unexpected EXPLAIN SQL output:\n%s", out)
+	}
+
+	// 6. Toggle JSON format
+	mustEval(t, eng, buf, `\format json`)
+	out = mustEval(t, eng, buf, `SELECT name FROM sql_users WHERE _id = 1`)
+	if !strings.Contains(out, "name: 'Alice'") {
+		t.Fatalf("expected JSON/pretty output after \\format json, got:\n%s", out)
+	}
+	mustEval(t, eng, buf, `\format table`)
+}
