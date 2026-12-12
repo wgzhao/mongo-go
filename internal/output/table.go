@@ -2,6 +2,7 @@ package output
 
 import (
 	"bytes"
+	"encoding/csv"
 	"encoding/hex"
 	"fmt"
 	"math"
@@ -13,14 +14,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// FormatTable renders a slice of BSON documents as an aligned ASCII table.
-// If columns is non-empty, those columns are displayed in order; otherwise
-// columns are discovered in first-seen document order.
-func FormatTable(docs []bson.D, columns []string) string {
-	if len(docs) == 0 {
-		return "(0 rows)"
-	}
-
+func extractTableData(docs []bson.D, columns []string, preserveNewlines bool) ([]string, [][]string) {
 	cols := columns
 	if len(cols) == 0 {
 		seen := make(map[string]bool)
@@ -34,31 +28,50 @@ func FormatTable(docs []bson.D, columns []string) string {
 		}
 	}
 	if len(cols) == 0 {
-		return "(0 rows)"
+		return nil, nil
 	}
 
 	rows := make([][]string, len(docs))
-	widths := make([]int, len(cols))
-	for i, c := range cols {
-		widths[i] = displayWidth(c)
-	}
-
 	for rIdx, doc := range docs {
 		row := make([]string, len(cols))
 		for cIdx, col := range cols {
 			val, ok := lookupDocField(doc, col)
-			var cell string
 			if !ok {
-				cell = ""
+				row[cIdx] = ""
+			} else if preserveNewlines {
+				row[cIdx] = formatRawCellValue(val)
 			} else {
-				cell = formatCellValue(val)
+				row[cIdx] = formatCellValue(val)
 			}
-			row[cIdx] = cell
+		}
+		rows[rIdx] = row
+	}
+	return cols, rows
+}
+
+// FormatTable renders a slice of BSON documents as an aligned ASCII table.
+// If columns is non-empty, those columns are displayed in order; otherwise
+// columns are discovered in first-seen document order.
+func FormatTable(docs []bson.D, columns []string) string {
+	if len(docs) == 0 {
+		return "(0 rows)"
+	}
+
+	cols, rows := extractTableData(docs, columns, false)
+	if len(cols) == 0 {
+		return "(0 rows)"
+	}
+
+	widths := make([]int, len(cols))
+	for i, c := range cols {
+		widths[i] = displayWidth(c)
+	}
+	for _, row := range rows {
+		for cIdx, cell := range row {
 			if w := displayWidth(cell); w > widths[cIdx] {
 				widths[cIdx] = w
 			}
 		}
-		rows[rIdx] = row
 	}
 
 	var buf bytes.Buffer
@@ -99,6 +112,82 @@ func FormatTable(docs []bson.D, columns []string) string {
 		buf.WriteString(fmt.Sprintf("(%d rows)", len(docs)))
 	}
 	return buf.String()
+}
+
+// FormatCSV renders a slice of BSON documents as RFC 4180 CSV.
+func FormatCSV(docs []bson.D, columns []string) string {
+	cols, rows := extractTableData(docs, columns, true)
+	if len(cols) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	w := csv.NewWriter(&buf)
+	_ = w.Write(cols)
+	for _, row := range rows {
+		_ = w.Write(row)
+	}
+	w.Flush()
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+// FormatTSV renders a slice of BSON documents as tab-separated values.
+func FormatTSV(docs []bson.D, columns []string) string {
+	cols, rows := extractTableData(docs, columns, false)
+	if len(cols) == 0 {
+		return ""
+	}
+	var buf bytes.Buffer
+	buf.WriteString(strings.Join(cols, "\t"))
+	for _, row := range rows {
+		buf.WriteByte('\n')
+		buf.WriteString(strings.Join(row, "\t"))
+	}
+	return buf.String()
+}
+
+// FormatMarkdown renders a slice of BSON documents as a GitHub-Flavored Markdown table.
+func FormatMarkdown(docs []bson.D, columns []string) string {
+	if len(docs) == 0 {
+		return "(0 rows)"
+	}
+	cols, rows := extractTableData(docs, columns, false)
+	if len(cols) == 0 {
+		return "(0 rows)"
+	}
+	mdReplacer := strings.NewReplacer(`\`, `\\`, `|`, `\|`)
+	esc := func(s string) string {
+		return mdReplacer.Replace(s)
+	}
+	var buf bytes.Buffer
+	writeRow := func(cells []string) {
+		buf.WriteString("| ")
+		for i, c := range cells {
+			if i > 0 {
+				buf.WriteString(" | ")
+			}
+			buf.WriteString(esc(c))
+		}
+		buf.WriteString(" |")
+	}
+	writeRow(cols)
+	buf.WriteByte('\n')
+	seps := make([]string, len(cols))
+	for i := range seps {
+		seps[i] = "---"
+	}
+	writeRow(seps)
+	for _, row := range rows {
+		buf.WriteByte('\n')
+		writeRow(row)
+	}
+	return buf.String()
+}
+
+func formatRawCellValue(v any) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
+	return formatCellValue(v)
 }
 
 // lookupDocField resolves either a direct key or a dotted nested path inside doc.

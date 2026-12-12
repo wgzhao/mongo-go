@@ -32,7 +32,8 @@ var (
 		"show dbs", "show databases", "show collections", "show tables",
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
-		"\\format table", "\\format json", "\\sql",
+		"\\format table", "\\format json", "\\format csv", "\\format tsv", "\\format markdown",
+		"\\timing", "\\out ", "\\sql",
 		"db.", "rs.", "sh.",
 	}
 	sqlTopCommands = []string{
@@ -41,7 +42,8 @@ var (
 	showTargets = []string{
 		"dbs", "databases", "collections", "tables", "users", "roles", "profile", "log",
 	}
-	formatTargets     = []string{"table", "json"}
+	formatTargets     = []string{"table", "json", "csv", "tsv", "markdown", "md"}
+	timingTargets     = []string{"on", "off"}
 	sqlClauseKeywords = []string{
 		"FROM ", "WHERE ", "GROUP BY ", "ORDER BY ", "HAVING ", "LIMIT ", "OFFSET ",
 		"INNER JOIN ", "LEFT JOIN ", "LEFT OUTER JOIN ", "JOIN ", "ON ",
@@ -96,6 +98,11 @@ func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
 	// Case-insensitive "\format <mode>"
 	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\format"); ok {
 		return matchCandidates(formatTargets, rest, true)
+	}
+
+	// Case-insensitive "\timing <on|off>"
+	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\timing"); ok {
+		return matchCandidates(timingTargets, rest, true)
 	}
 
 	switch {

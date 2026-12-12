@@ -182,9 +182,15 @@ UPDATE users SET role = 'admin' WHERE _id = ObjectId('656565656565656565656565')
 DELETE FROM users WHERE age < 18;
 EXPLAIN DELETE FROM users WHERE 1 = 1;
 
--- 在表格（默认）与 JSON 视图间切换
-\format json
+-- 切换 SQL 输出格式（table / json / csv / tsv / markdown / md）与文件导出
+\format csv
+\out users.csv
+SELECT name, dept FROM users ORDER BY _id;
+\out
 \format table
+
+-- 开启或关闭命令执行耗时统计
+\timing on
 ```
 
 ### 非交互式与脚本执行

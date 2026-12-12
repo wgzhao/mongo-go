@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -26,9 +27,13 @@ type Engine struct {
 	session    *client.Session
 	vm         *goja.Runtime
 	formatter  *output.Formatter
+	baseOut    io.Writer
+	baseColor  bool
 	out        io.Writer
+	outFile    *os.File
 	lastCursor *ShellCursor
 	sqlFormat  string
+	timing     bool
 	exitReq    bool
 	exitCode   int
 
@@ -46,11 +51,26 @@ func New(session *client.Session, formatter *output.Formatter) *Engine {
 		session:   session,
 		vm:        vm,
 		formatter: formatter,
+		baseOut:   formatter.Out,
+		baseColor: formatter.Color,
 		out:       formatter.Out,
 		sqlFormat: "table",
 	}
 	e.registerGlobals()
 	return e
+}
+
+// Close flushes and closes any active \out output file.
+func (e *Engine) Close() error {
+	if e.outFile != nil {
+		err := e.outFile.Close()
+		e.outFile = nil
+		e.out = e.baseOut
+		e.formatter.Out = e.baseOut
+		e.formatter.Color = e.baseColor
+		return err
+	}
+	return nil
 }
 
 func (e *Engine) registerGlobals() {
@@ -126,7 +146,7 @@ func (e *Engine) registerGlobals() {
 		return "nodb"
 	})
 	_ = vm.Set("cls", func() {
-		fmt.Fprint(e.out, "\033[H\033[2J")
+		fmt.Fprint(e.baseOut, "\033[H\033[2J")
 	})
 	exitFn := func(call goja.FunctionCall) goja.Value {
 		e.exitReq = true
@@ -178,7 +198,18 @@ func (e *Engine) evalSingle(trimmed string) (bool, error) {
 		return false, nil
 	}
 
+	shouldTime := e.timing && !isTimingSkippedCommand(trimmed)
+	start := time.Now()
+	printTiming := func() {
+		if shouldTime {
+			fmt.Fprintf(e.baseOut, "Time: %s\n", formatDuration(time.Since(start)))
+		}
+	}
+
 	if handled, err := e.handleShellCommand(trimmed); handled {
+		if err == nil && !e.exitReq {
+			printTiming()
+		}
 		return e.exitReq, err
 	}
 
@@ -190,20 +221,27 @@ func (e *Engine) evalSingle(trimmed string) (bool, error) {
 		return true, nil
 	}
 	if val == nil || goja.IsUndefined(val) {
+		printTiming()
 		return false, nil
 	}
 
 	if d := extractDB(val); d != nil {
 		fmt.Fprintln(e.out, d.activeName())
+		printTiming()
 		return false, nil
 	}
 
 	if cur := extractCursor(val); cur != nil {
 		e.lastCursor = cur
-		return false, e.printCursorBatch(cur)
+		err = e.printCursorBatch(cur)
+		if err == nil {
+			printTiming()
+		}
+		return false, err
 	}
 
 	e.formatter.Print(bsonconv.JSToBSON(e.vm, val))
+	printTiming()
 	return false, nil
 }
 
@@ -269,6 +307,10 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 		return true, e.handleFormatCommand(fields[1:])
 	case "\\sql":
 		return true, e.handleSQLMetaCommand(fields[1:])
+	case "\\timing":
+		return true, e.handleTimingCommand(fields[1:])
+	case "\\out", "\\o":
+		return true, e.handleOutCommand(strings.TrimSpace(clean[len(fields[0]):]))
 	case "exit", "quit":
 		e.exitReq = true
 		if len(fields) >= 2 {
@@ -278,14 +320,14 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 		}
 		return true, nil
 	case "cls":
-		fmt.Fprint(e.out, "\033[H\033[2J")
+		fmt.Fprint(e.baseOut, "\033[H\033[2J")
 		return true, nil
 	case "help":
 		e.printHelp()
 		return true, nil
 	case "it":
 		if e.lastCursor == nil {
-			fmt.Fprintln(e.out, "no cursor")
+			fmt.Fprintln(e.baseOut, "no cursor")
 			return true, nil
 		}
 		return true, e.printCursorBatch(e.lastCursor)
@@ -296,7 +338,7 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 		dbName := fields[1]
 		e.session.UseDB(dbName)
 		e.invalidateCache()
-		fmt.Fprintf(e.out, "switched to db %s\n", dbName)
+		fmt.Fprintf(e.baseOut, "switched to db %s\n", dbName)
 		return true, nil
 	case "show":
 		if len(fields) < 2 {
@@ -522,13 +564,30 @@ func (e *Engine) handleSQL(query string) error {
 		return nil
 	}
 
-	fmt.Fprintln(e.out, output.FormatTable(docs, plan.Columns))
+	switch e.sqlFormat {
+	case "csv":
+		if s := output.FormatCSV(docs, plan.Columns); s != "" {
+			fmt.Fprintln(e.out, s)
+		}
+	case "tsv":
+		if s := output.FormatTSV(docs, plan.Columns); s != "" {
+			fmt.Fprintln(e.out, s)
+		}
+	case "markdown":
+		fmt.Fprintln(e.out, output.FormatMarkdown(docs, plan.Columns))
+	default:
+		fmt.Fprintln(e.out, output.FormatTable(docs, plan.Columns))
+	}
 	e.printPlanWarnings(plan.Warnings)
 	return nil
 }
 
 func (e *Engine) isSQLJSONMode() bool {
 	return e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical || e.sqlFormat == "json"
+}
+
+func (e *Engine) isStructuredSQLMode() bool {
+	return e.isSQLJSONMode() || e.sqlFormat == "csv" || e.sqlFormat == "tsv"
 }
 
 func (e *Engine) printSQLValue(v any) {
@@ -548,7 +607,7 @@ func (e *Engine) printPlanWarnings(warnings []string) {
 		return
 	}
 	w := e.out
-	if e.isSQLJSONMode() {
+	if e.isStructuredSQLMode() {
 		w = os.Stderr
 	}
 	for _, msg := range warnings {
@@ -558,30 +617,88 @@ func (e *Engine) printPlanWarnings(warnings []string) {
 
 func (e *Engine) handleFormatCommand(args []string) error {
 	if len(args) == 0 {
-		fmt.Fprintf(e.out, "SQL output format: %s\n", e.sqlFormat)
+		fmt.Fprintf(e.baseOut, "SQL output format: %s\n", e.sqlFormat)
 		return nil
 	}
 	mode := strings.ToLower(args[0])
+	if mode == "md" {
+		mode = "markdown"
+	}
 	switch mode {
-	case "table", "json":
+	case "table", "json", "csv", "tsv", "markdown":
 		e.sqlFormat = mode
-		fmt.Fprintf(e.out, "SQL output format set to %s\n", mode)
+		fmt.Fprintf(e.baseOut, "SQL output format set to %s\n", mode)
 		return nil
 	default:
-		return fmt.Errorf("invalid format %q: expected table or json", args[0])
+		return fmt.Errorf("invalid format %q: expected table, json, csv, tsv, or markdown", args[0])
 	}
+}
+
+func (e *Engine) handleTimingCommand(args []string) error {
+	if len(args) == 0 {
+		e.timing = !e.timing
+	} else {
+		switch strings.ToLower(args[0]) {
+		case "on", "true", "1":
+			e.timing = true
+		case "off", "false", "0":
+			e.timing = false
+		default:
+			return fmt.Errorf("invalid timing option %q: expected on or off", args[0])
+		}
+	}
+	if e.timing {
+		fmt.Fprintln(e.baseOut, "Timing is on.")
+	} else {
+		fmt.Fprintln(e.baseOut, "Timing is off.")
+	}
+	return nil
+}
+
+func (e *Engine) handleOutCommand(rawPath string) error {
+	path := strings.TrimSpace(rawPath)
+	if len(path) >= 2 && ((path[0] == '"' && path[len(path)-1] == '"') || (path[0] == '\'' && path[len(path)-1] == '\'')) {
+		path = path[1 : len(path)-1]
+	}
+	if path == "" {
+		if e.outFile == nil {
+			fmt.Fprintln(e.baseOut, "Output is already stdout")
+			return nil
+		}
+		err := e.Close()
+		fmt.Fprintln(e.baseOut, "Output restored to stdout")
+		return err
+	}
+	if strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			path = filepath.Join(home, path[2:])
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("open output file %q: %w", path, err)
+	}
+	if e.outFile != nil {
+		_ = e.outFile.Close()
+	}
+	e.outFile = f
+	e.out = f
+	e.formatter.Out = f
+	e.formatter.Color = false
+	fmt.Fprintf(e.baseOut, "Output redirected to %s\n", path)
+	return nil
 }
 
 func (e *Engine) handleSQLMetaCommand(args []string) error {
 	if len(args) > 0 {
 		return e.handleFormatCommand(args)
 	}
-	fmt.Fprintf(e.out, "SQL queries are active directly (format: %s). Run SELECT ..., EXPLAIN SELECT ..., or \\format table|json.\n", e.sqlFormat)
+	fmt.Fprintf(e.baseOut, "SQL queries are active directly (format: %s). Run SELECT ..., EXPLAIN SELECT ..., or \\format table|json|csv|tsv|markdown.\n", e.sqlFormat)
 	return nil
 }
 
 func (e *Engine) printHelp() {
-	fmt.Fprint(e.out, `Shell Help:
+	fmt.Fprint(e.baseOut, `Shell Help:
   show dbs / show databases    Show database names and sizes
   use <db>                     Switch current database
   show collections / tables    Show collections in current database
@@ -600,7 +717,9 @@ SQL Queries & DML:
   UPDATE <coll> SET ... WHERE  Update documents ($set / $inc; WHERE required by default)
   DELETE FROM <coll> WHERE ... Delete documents (WHERE required; use WHERE 1 = 1 for all)
   EXPLAIN <SQL>                Print the compiled MongoDB command / Aggregation Pipeline
-  \format [table|json]         Switch SQL output between Table and JSON view
+  \format [table|json|csv|tsv|markdown]  Switch SQL output format (alias: md)
+  \timing [on|off]             Toggle execution timing for queries and commands
+  \out [file] / \o [file]      Redirect query output to a file (omit file to restore stdout)
 
 Common DB / Collection / Cluster Methods:
   db / db.getName()            Current database name
@@ -813,10 +932,34 @@ func isShellCommand(stmt string) bool {
 		return false
 	}
 	switch strings.ToLower(fields[0]) {
-	case "show", "use", "it", "cls", "help", "exit", "quit", "\\format", "\\sql":
+	case "show", "use", "it", "cls", "help", "exit", "quit", "\\format", "\\sql", "\\timing", "\\out", "\\o":
 		return true
 	}
 	return false
+}
+
+func isTimingSkippedCommand(stmt string) bool {
+	clean := strings.TrimRight(strings.TrimSpace(stmt), "; ")
+	fields := strings.Fields(clean)
+	if len(fields) == 0 {
+		return true
+	}
+	switch strings.ToLower(fields[0]) {
+	case "\\timing", "\\format", "\\sql", "\\out", "\\o", "help", "cls", "exit", "quit":
+		return true
+	}
+	return false
+}
+
+func formatDuration(d time.Duration) string {
+	switch {
+	case d < time.Millisecond:
+		return fmt.Sprintf("%d µs", d.Microseconds())
+	case d < time.Second:
+		return fmt.Sprintf("%.2f ms", float64(d.Microseconds())/1000.0)
+	default:
+		return fmt.Sprintf("%.2f s", d.Seconds())
+	}
 }
 
 func containsShellCommand(stmts []string) bool {

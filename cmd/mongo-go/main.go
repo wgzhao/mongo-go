@@ -86,6 +86,7 @@ func run() int {
 	useColor := !opts.NoColor && isTerminal(os.Stdout)
 	formatter := output.New(os.Stdout, opts.JSON, useColor)
 	eng := engine.New(session, formatter)
+	defer eng.Close()
 
 	for _, expr := range opts.Eval {
 		exit, err := eng.Eval(expr)

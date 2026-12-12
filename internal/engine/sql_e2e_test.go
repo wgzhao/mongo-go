@@ -204,4 +204,31 @@ func TestIntegrationIssue4SQLE2E(t *testing.T) {
 	if !strings.Contains(buf.String(), "(1 row)") {
 		t.Fatalf("EvalFile(trailing.sql) expected (1 row), got:\n%s", buf.String())
 	}
+
+	// CLI polish: \format csv/tsv/markdown, \out <file>, and \timing on
+	csvExport := filepath.Join(t.TempDir(), "users.csv")
+	mustEval(t, eng, buf, `\timing on`)
+	mustEval(t, eng, buf, `\format csv`)
+	mustEval(t, eng, buf, `\out `+csvExport)
+	consoleOut := mustEval(t, eng, buf, `SELECT name, dept FROM users WHERE _id <= 2 ORDER BY _id ASC`)
+	mustEval(t, eng, buf, `\out`)
+	mustEval(t, eng, buf, `\timing off`)
+	if !strings.Contains(consoleOut, "Time: ") {
+		t.Fatalf("expected Time: on console during \\out export, got:\n%s", consoleOut)
+	}
+	exported, err := os.ReadFile(csvExport)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", csvExport, err)
+	}
+	wantCSV := "name,dept\nAlice,eng\nbob,eng"
+	if strings.TrimSpace(string(exported)) != wantCSV {
+		t.Fatalf("exported CSV mismatch:\ngot:\n%s\nwant:\n%s", string(exported), wantCSV)
+	}
+
+	mustEval(t, eng, buf, `\format markdown`)
+	mdOut := mustEval(t, eng, buf, `SELECT name, dept FROM users WHERE _id = 1`)
+	if !strings.Contains(mdOut, "| name | dept |\n| --- | --- |\n| Alice | eng |") {
+		t.Fatalf("unexpected markdown SQL output:\n%s", mdOut)
+	}
+	mustEval(t, eng, buf, `\format table`)
 }
