@@ -854,3 +854,142 @@ func parseISODate(s string) (time.Time, error) {
 	}
 	return time.Time{}, fmt.Errorf("unrecognized ISO-8601 date format")
 }
+
+// IsIncompleteSQL reports whether a SQL buffer needs more lines before execution.
+func IsIncompleteSQL(input string) bool {
+	if !IsSQLQuery(input) {
+		return false
+	}
+	tokens, err := tokenize(input)
+	if err != nil {
+		return strings.Contains(err.Error(), "unterminated")
+	}
+	// Find last non-EOF token.
+	lastIdx := len(tokens) - 2
+	if lastIdx >= 0 && tokens[lastIdx].kind == tokSemicolon {
+		return false
+	}
+	// Once a SQL statement spans multiple lines, wait for a terminating semicolon.
+	if strings.Contains(input, "\n") {
+		return true
+	}
+	if _, err := ParseStmt(input); err != nil {
+		return strings.Contains(err.Error(), `got ""`)
+	}
+	return false
+}
+
+// IsContinuationLine reports whether a line begins with a SQL clause keyword
+// that continues a preceding SQL statement (e.g. FROM, WHERE, ORDER BY).
+func IsContinuationLine(line string) bool {
+	s := strings.TrimSpace(line)
+	if s == "" {
+		return false
+	}
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return false
+	}
+	return reservedClauseKeywords[strings.ToUpper(fields[0])]
+}
+
+// SplitStatements splits a SQL script into individual semicolon-delimited statements,
+// ignoring semicolons inside quotes, comments, or parentheses.
+func SplitStatements(src string) []string {
+	var (
+		stmts          []string
+		start          int
+		paren          int
+		inSingle       bool
+		inDouble       bool
+		inBacktick     bool
+		inLineComment  bool
+		inBlockComment bool
+		escaped        bool
+	)
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		var next byte
+		if i+1 < len(src) {
+			next = src[i+1]
+		}
+		if inLineComment {
+			if c == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if inBlockComment {
+			if c == '*' && next == '/' {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if c == '\\' && inSingle {
+			escaped = true
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				if next == '\'' {
+					i++
+				} else {
+					inSingle = false
+				}
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if inBacktick {
+			if c == '`' {
+				inBacktick = false
+			}
+			continue
+		}
+		if c == '-' && next == '-' {
+			inLineComment = true
+			i++
+			continue
+		}
+		if c == '/' && next == '*' {
+			inBlockComment = true
+			i++
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '`':
+			inBacktick = true
+		case '(':
+			paren++
+		case ')':
+			if paren > 0 {
+				paren--
+			}
+		case ';':
+			if paren == 0 {
+				if part := strings.TrimSpace(src[start:i]); part != "" {
+					stmts = append(stmts, part)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if tail := strings.TrimSpace(src[start:]); tail != "" {
+		stmts = append(stmts, tail)
+	}
+	return stmts
+}

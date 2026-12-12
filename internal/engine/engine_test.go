@@ -3,6 +3,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,6 +24,10 @@ func TestIsIncomplete(t *testing.T) {
 		{`// comment with { open brace`, false},
 		{`/* block comment with ( */ db.stats()`, false},
 		{`/* unclosed block comment`, true},
+		{"SELECT name, age", true},
+		{"SELECT name, age\nFROM users", true},
+		{"SELECT name, age\nFROM users;", false},
+		{"SELECT name, age FROM users", false},
 	}
 	for _, tc := range cases {
 		if got := IsIncomplete(tc.code); got != tc.want {
@@ -134,5 +140,18 @@ func TestSQLExplainAndFormatInNoDB(t *testing.T) {
 
 	if _, err := eng.Eval(`DELETE FROM users`); err == nil || !strings.Contains(err.Error(), "WHERE 1 = 1") {
 		t.Fatalf("expected DELETE without WHERE to be rejected, got err=%v", err)
+	}
+
+	// EvalFile executes multi-line .sql scripts through the SQL engine.
+	sqlFile := filepath.Join(t.TempDir(), "query.sql")
+	if err := os.WriteFile(sqlFile, []byte("-- comment\nEXPLAIN SELECT name\nFROM users\nWHERE age > 25;\n"), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	buf.Reset()
+	if err := eng.EvalFile(sqlFile); err != nil {
+		t.Fatalf("EvalFile(.sql) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), `db.users.find({"age":{"$gt":25}}`) {
+		t.Fatalf("unexpected EvalFile(.sql) output:\n%s", buf.String())
 	}
 }

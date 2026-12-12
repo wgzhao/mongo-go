@@ -401,3 +401,169 @@ func TestCompileObjectIDAutoCoercion(t *testing.T) {
 		}
 	}
 }
+
+func TestIssue4Fixes(t *testing.T) {
+	// #1: EmptyAggregateRow populated for ungrouped aggregates without HAVING
+	stmt, err := ParseStmt(`SELECT COUNT(*) AS c, SUM(salary) AS s FROM users WHERE _id > 999`)
+	if err != nil {
+		t.Fatalf("ParseStmt #1 failed: %v", err)
+	}
+	plan, err := CompileStmt(stmt)
+	if err != nil {
+		t.Fatalf("CompileStmt #1 failed: %v", err)
+	}
+	if len(plan.EmptyAggregateRow) != 2 || plan.EmptyAggregateRow[0].Key != "c" || plan.EmptyAggregateRow[0].Value != int32(0) || plan.EmptyAggregateRow[1].Key != "s" || plan.EmptyAggregateRow[1].Value != nil {
+		t.Fatalf("unexpected EmptyAggregateRow: %#v", plan.EmptyAggregateRow)
+	}
+
+	// #2: LIMIT 0 sets plan.Limit == 0 and does not emit $limit: 0 in aggregate pipeline
+	limStmt, err := ParseStmt(`SELECT dept, COUNT(*) AS c FROM users GROUP BY dept LIMIT 0`)
+	if err != nil {
+		t.Fatalf("ParseStmt #2 failed: %v", err)
+	}
+	limPlan, err := CompileStmt(limStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt #2 failed: %v", err)
+	}
+	if limPlan.Limit == nil || *limPlan.Limit != 0 || strings.Contains(limPlan.FormatExplain(), `"$limit"`) {
+		t.Fatalf("unexpected LIMIT 0 aggregate plan: limit=%v explain=\n%s", limPlan.Limit, limPlan.FormatExplain())
+	}
+
+	// #3: ORDER BY projected-away aggregate / group key sorts BEFORE $project
+	ordStmt, err := ParseStmt(`SELECT d FROM aggx GROUP BY d ORDER BY COUNT(*) DESC, d ASC`)
+	if err != nil {
+		t.Fatalf("ParseStmt #3 failed: %v", err)
+	}
+	ordPlan, err := CompileStmt(ordStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt #3 failed: %v", err)
+	}
+	ordExplain := ordPlan.FormatExplain()
+	if strings.Index(ordExplain, `"$sort"`) > strings.Index(ordExplain, `"$project"`) {
+		t.Fatalf("expected $sort before $project:\n%s", ordExplain)
+	}
+	if !strings.Contains(ordExplain, `"count": -1`) || !strings.Contains(ordExplain, `"_id": 1`) {
+		t.Fatalf("unexpected $sort stage for #3:\n%s", ordExplain)
+	}
+
+	// #4: DISTINCT ORDER BY source column of aliased projection resolves to alias
+	distOrdStmt, err := ParseStmt(`SELECT DISTINCT dept AS d FROM users ORDER BY dept`)
+	if err != nil {
+		t.Fatalf("ParseStmt #4 failed: %v", err)
+	}
+	distOrdPlan, err := CompileStmt(distOrdStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt #4 failed: %v", err)
+	}
+	if !strings.Contains(distOrdPlan.FormatExplain(), `"d": 1`) {
+		t.Fatalf("expected $sort on alias 'd':\n%s", distOrdPlan.FormatExplain())
+	}
+
+	// #5: SUM/AVG/MIN/MAX(DISTINCT ...) use $addToSet + $filter + reduction
+	for _, tc := range []struct {
+		query string
+		op    string
+	}{
+		{`SELECT SUM(DISTINCT salary) AS s FROM users`, `"$sum"`},
+		{`SELECT AVG(DISTINCT salary) AS a FROM users`, `"$avg"`},
+		{`SELECT MIN(DISTINCT salary) AS mn FROM users`, `"$min"`},
+		{`SELECT MAX(DISTINCT salary) AS mx FROM users`, `"$max"`},
+	} {
+		s, err := ParseStmt(tc.query)
+		if err != nil {
+			t.Fatalf("ParseStmt(%q) failed: %v", tc.query, err)
+		}
+		p, err := CompileStmt(s)
+		if err != nil {
+			t.Fatalf("CompileStmt(%q) failed: %v", tc.query, err)
+		}
+		exp := p.FormatExplain()
+		if !strings.Contains(exp, `"$addToSet"`) || !strings.Contains(exp, tc.op) {
+			t.Fatalf("query %q: expected $addToSet and %s in:\n%s", tc.query, tc.op, exp)
+		}
+	}
+
+	// #6 & #7: IsIncompleteSQL, IsContinuationLine, SplitStatements
+	if !IsIncompleteSQL("SELECT name, age") {
+		t.Fatal("expected incomplete single-line SELECT without FROM")
+	}
+	if !IsIncompleteSQL("SELECT name, age\nFROM users") {
+		t.Fatal("expected multi-line SQL without semicolon to be incomplete")
+	}
+	if IsIncompleteSQL("SELECT name, age\nFROM users;") {
+		t.Fatal("expected semicolon-terminated multi-line SQL to be complete")
+	}
+	if IsIncompleteSQL("SELECT name, age FROM users") {
+		t.Fatal("expected valid single-line SQL to be complete")
+	}
+	if !IsContinuationLine("WHERE age > 25") || IsContinuationLine("SELECT * FROM users") {
+		t.Fatal("unexpected IsContinuationLine result")
+	}
+	stmts := SplitStatements("-- comment;\nSELECT a FROM t;\nSELECT 'a;b' FROM t2;")
+	if len(stmts) != 2 {
+		t.Fatalf("expected 2 split statements, got %d: %#v", len(stmts), stmts)
+	}
+
+	// #9: Constant predicates WHERE FALSE and WHERE 1 = 2
+	for _, q := range []string{
+		`SELECT d FROM aggx WHERE FALSE`,
+		`SELECT d FROM aggx WHERE 1 = 2`,
+		`SELECT d FROM aggx WHERE 2 > 5`,
+	} {
+		s, err := ParseStmt(q)
+		if err != nil {
+			t.Fatalf("ParseStmt(%q) failed: %v", q, err)
+		}
+		p, err := CompileStmt(s)
+		if err != nil {
+			t.Fatalf("CompileStmt(%q) failed: %v", q, err)
+		}
+		if !strings.Contains(p.FormatExplain(), `"$expr":false`) {
+			t.Fatalf("expected $expr:false for %q, got:\n%s", q, p.FormatExplain())
+		}
+	}
+
+	// #10: Unquoted non-ASCII identifiers
+	uniStmt, err := ParseStmt(`SELECT 姓名 FROM uni WHERE 部门 = '研发'`)
+	if err != nil {
+		t.Fatalf("ParseStmt Unicode ident failed: %v", err)
+	}
+	uniPlan, err := CompileStmt(uniStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt Unicode ident failed: %v", err)
+	}
+	if !strings.Contains(uniPlan.FormatExplain(), `"姓名":1`) || !strings.Contains(uniPlan.FormatExplain(), `"部门":"研发"`) {
+		t.Fatalf("unexpected Unicode explain:\n%s", uniPlan.FormatExplain())
+	}
+
+	// #11: Duplicate output aliases, INSERT columns, and UPDATE assignments rejected
+	for _, bad := range []string{
+		`SELECT dept AS x, role AS x FROM users`,
+		`SELECT dept, dept FROM users`,
+		`SELECT dept AS x, COUNT(*) AS x FROM users GROUP BY dept`,
+		`INSERT INTO t (a, a) VALUES (1, 2)`,
+		`UPDATE t SET age = 1, age = 2 WHERE _id = 1`,
+	} {
+		s, err := ParseStmt(bad)
+		if err == nil {
+			_, err = CompileStmt(s)
+		}
+		if err == nil {
+			t.Fatalf("expected duplicate validation error for %q", bad)
+		}
+	}
+
+	// #12: Bare 24-hex _id in INSERT auto-coerces to ObjectId with warning
+	insHex := "6b0e8c12dfabe30baed00c78"
+	insStmt, err := ParseStmt(`INSERT INTO t (_id, name) VALUES ('` + insHex + `', 'x')`)
+	if err != nil {
+		t.Fatalf("ParseStmt INSERT _id failed: %v", err)
+	}
+	insPlan, err := CompileStmt(insStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt INSERT _id failed: %v", err)
+	}
+	if !strings.Contains(insPlan.FormatExplain(), `{"$oid":"`+insHex+`"}`) || len(insPlan.Warnings) != 1 {
+		t.Fatalf("expected INSERT _id $oid + 1 warning, got explain=%s warnings=%#v", insPlan.FormatExplain(), insPlan.Warnings)
+	}
+}

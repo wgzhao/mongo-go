@@ -205,7 +205,20 @@ func (e *Engine) EvalFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("load %s: %w", path, err)
 	}
-	_, err = e.vm.RunString(string(data))
+	content := string(data)
+	if strings.HasSuffix(strings.ToLower(path), ".sql") || sql.IsSQLQuery(content) {
+		for _, stmt := range sql.SplitStatements(content) {
+			exit, err := e.Eval(stmt)
+			if err != nil {
+				return err
+			}
+			if exit {
+				return nil
+			}
+		}
+		return nil
+	}
+	_, err = e.vm.RunString(content)
 	return err
 }
 
@@ -393,35 +406,42 @@ func (e *Engine) handleSQL(query string) error {
 
 	switch plan.Kind {
 	case sql.PlanFind:
-		findOpts := options.Find()
-		if len(plan.Projection) > 0 {
-			findOpts.SetProjection(plan.Projection)
-		}
-		if len(plan.Sort) > 0 {
-			findOpts.SetSort(plan.Sort)
-		}
-		if plan.Skip != nil {
-			findOpts.SetSkip(*plan.Skip)
-		}
-		if plan.Limit != nil {
-			findOpts.SetLimit(*plan.Limit)
-		}
-		cur, err := coll.Find(ctx, plan.Filter, findOpts)
-		if err != nil {
-			return err
-		}
-		defer cur.Close(ctx)
-		if err := cur.All(ctx, &docs); err != nil {
-			return err
+		if plan.Limit == nil || *plan.Limit > 0 {
+			findOpts := options.Find()
+			if len(plan.Projection) > 0 {
+				findOpts.SetProjection(plan.Projection)
+			}
+			if len(plan.Sort) > 0 {
+				findOpts.SetSort(plan.Sort)
+			}
+			if plan.Skip != nil {
+				findOpts.SetSkip(*plan.Skip)
+			}
+			if plan.Limit != nil {
+				findOpts.SetLimit(*plan.Limit)
+			}
+			cur, err := coll.Find(ctx, plan.Filter, findOpts)
+			if err != nil {
+				return err
+			}
+			defer cur.Close(ctx)
+			if err := cur.All(ctx, &docs); err != nil {
+				return err
+			}
 		}
 	case sql.PlanAggregate:
-		cur, err := coll.Aggregate(ctx, plan.Pipeline)
-		if err != nil {
-			return err
-		}
-		defer cur.Close(ctx)
-		if err := cur.All(ctx, &docs); err != nil {
-			return err
+		if plan.Limit == nil || *plan.Limit > 0 {
+			cur, err := coll.Aggregate(ctx, plan.Pipeline)
+			if err != nil {
+				return err
+			}
+			defer cur.Close(ctx)
+			if err := cur.All(ctx, &docs); err != nil {
+				return err
+			}
+			if len(docs) == 0 && len(plan.EmptyAggregateRow) > 0 && (plan.Skip == nil || *plan.Skip == 0) {
+				docs = []bson.D{plan.EmptyAggregateRow}
+			}
 		}
 	case sql.PlanInsert:
 		if len(plan.Documents) == 1 {
@@ -429,10 +449,11 @@ func (e *Engine) handleSQL(query string) error {
 			if err != nil {
 				return err
 			}
-			e.formatter.Print(bson.D{
+			e.printSQLValue(bson.D{
 				{Key: "acknowledged", Value: res.Acknowledged},
 				{Key: "insertedId", Value: res.InsertedID},
 			})
+			e.printPlanWarnings(plan.Warnings)
 			return nil
 		}
 		inputs := make([]any, len(plan.Documents))
@@ -447,18 +468,19 @@ func (e *Engine) handleSQL(query string) error {
 		for i, id := range res.InsertedIDs {
 			ids = append(ids, bson.E{Key: strconv.Itoa(i), Value: id})
 		}
-		e.formatter.Print(bson.D{
+		e.printSQLValue(bson.D{
 			{Key: "acknowledged", Value: res.Acknowledged},
 			{Key: "insertedCount", Value: countVal(int64(len(res.InsertedIDs)))},
 			{Key: "insertedIds", Value: ids},
 		})
+		e.printPlanWarnings(plan.Warnings)
 		return nil
 	case sql.PlanUpdate:
 		res, err := coll.UpdateMany(ctx, plan.Filter, plan.Update)
 		if err != nil {
 			return err
 		}
-		e.formatter.Print(updateResultDoc(res))
+		e.printSQLValue(updateResultDoc(res))
 		e.printPlanWarnings(plan.Warnings)
 		return nil
 	case sql.PlanDelete:
@@ -466,7 +488,7 @@ func (e *Engine) handleSQL(query string) error {
 		if err != nil {
 			return err
 		}
-		e.formatter.Print(bson.D{
+		e.printSQLValue(bson.D{
 			{Key: "acknowledged", Value: res.Acknowledged},
 			{Key: "deletedCount", Value: countVal(res.DeletedCount)},
 		})
@@ -478,8 +500,8 @@ func (e *Engine) handleSQL(query string) error {
 		docs = []bson.D{}
 	}
 
-	if e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical || e.sqlFormat == "json" {
-		e.formatter.Print(docs)
+	if e.isSQLJSONMode() {
+		e.printSQLValue(docs)
 		e.printPlanWarnings(plan.Warnings)
 		return nil
 	}
@@ -489,12 +511,28 @@ func (e *Engine) handleSQL(query string) error {
 	return nil
 }
 
+func (e *Engine) isSQLJSONMode() bool {
+	return e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical || e.sqlFormat == "json"
+}
+
+func (e *Engine) printSQLValue(v any) {
+	if e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical {
+		e.formatter.Print(v)
+		return
+	}
+	if e.sqlFormat == "json" {
+		output.New(e.out, "relaxed", false).Print(v)
+		return
+	}
+	e.formatter.Print(v)
+}
+
 func (e *Engine) printPlanWarnings(warnings []string) {
 	if len(warnings) == 0 {
 		return
 	}
 	w := e.out
-	if e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical {
+	if e.isSQLJSONMode() {
 		w = os.Stderr
 	}
 	for _, msg := range warnings {
@@ -711,7 +749,19 @@ func IsIncomplete(code string) bool {
 			bracket--
 		}
 	}
-	return curly > 0 || paren > 0 || bracket > 0 || inSingle || inDouble || inBlockComment
+	if curly > 0 || paren > 0 || bracket > 0 || inSingle || inDouble || inBlockComment {
+		return true
+	}
+	return sql.IsIncompleteSQL(code)
+}
+
+// IsSQLContinuation reports whether nextLine continues an unterminated SQL statement in buf.
+func IsSQLContinuation(buf, nextLine string) bool {
+	trimmed := strings.TrimSpace(buf)
+	if !sql.IsSQLQuery(trimmed) || strings.HasSuffix(trimmed, ";") {
+		return false
+	}
+	return sql.IsContinuationLine(nextLine)
 }
 
 func isShellCommand(stmt string) bool {

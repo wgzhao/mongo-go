@@ -111,13 +111,20 @@ func run() int {
 
 	if !isTerminal(os.Stdin) {
 		scanner := bufio.NewScanner(os.Stdin)
-		var buf strings.Builder
+		var lines []string
 		for scanner.Scan() {
+			lines = append(lines, scanner.Text())
+		}
+		var buf strings.Builder
+		for i, line := range lines {
 			if buf.Len() > 0 {
 				buf.WriteByte('\n')
 			}
-			buf.WriteString(scanner.Text())
+			buf.WriteString(line)
 			if engine.IsIncomplete(buf.String()) {
+				continue
+			}
+			if i+1 < len(lines) && engine.IsSQLContinuation(buf.String(), lines[i+1]) {
 				continue
 			}
 			exit, err := eng.Eval(buf.String())
