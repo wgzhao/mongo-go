@@ -618,6 +618,18 @@ Common DB / Collection / Cluster Methods:
   db.<coll>.createIndex({...}) Create an index (getIndexes/dropIndex)
   rs.status() / rs.conf()      Replica set status and config
   sh.status()                  Sharded cluster status
+
+Line Editing Shortcuts (Readline):
+  Ctrl+A / Ctrl+E              Move cursor to start / end of line
+  Ctrl+B / Ctrl+F              Move cursor back / forward one character
+  Alt+B  / Alt+F               Move cursor back / forward one word
+  Ctrl+H / Backspace           Delete character before cursor
+  Ctrl+W / Alt+Backspace       Delete word before cursor (macOS: Option+H)
+  Alt+D                        Delete word after cursor
+  Ctrl+U / Ctrl+K              Kill to start / end of line
+  Ctrl+Y / Ctrl+_              Yank (paste) killed text / Undo
+  Ctrl+R / Ctrl+S              Reverse / forward history search (case-insensitive)
+  Ctrl+L / Tab                 Clear screen / Auto-complete (DBs, collections, SQL, methods)
 `)
 }
 

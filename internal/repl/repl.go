@@ -8,6 +8,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/ergochat/readline"
 
@@ -15,8 +16,13 @@ import (
 	"github.com/wgzhao/mongo-go/internal/engine"
 )
 
+type completionProvider interface {
+	DatabaseNames() []string
+	CollectionNames() []string
+}
+
 type completer struct {
-	eng *engine.Engine
+	provider completionProvider
 }
 
 var (
@@ -24,15 +30,34 @@ var (
 		"show dbs", "show databases", "show collections", "show tables",
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
-		"SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "EXPLAIN ",
 		"\\format table", "\\format json", "\\sql",
 		"db.", "rs.", "sh.",
+	}
+	sqlTopCommands = []string{
+		"SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "EXPLAIN ",
+	}
+	showTargets = []string{
+		"dbs", "databases", "collections", "tables", "users", "roles", "profile", "log",
+	}
+	formatTargets     = []string{"table", "json"}
+	sqlClauseKeywords = []string{
+		"FROM ", "WHERE ", "GROUP BY ", "ORDER BY ", "HAVING ", "LIMIT ", "OFFSET ",
+		"INNER JOIN ", "LEFT JOIN ", "LEFT OUTER JOIN ", "JOIN ", "ON ",
+		"SET ", "VALUES (", "DISTINCT ", "AND ", "OR ", "NOT ",
+		"IN (", "BETWEEN ", "LIKE ", "ILIKE ", "IS NULL", "IS NOT NULL", "ASC", "DESC", "AS ",
+	}
+	sqlContextStarters = map[string]bool{
+		"SELECT": true, "INSERT": true, "UPDATE": true, "DELETE": true, "EXPLAIN": true,
+		// Multi-line SQL continuation starters
+		"FROM": true, "WHERE": true, "JOIN": true, "INNER": true, "LEFT": true,
+		"RIGHT": true, "OUTER": true, "GROUP": true, "ORDER": true, "HAVING": true,
+		"LIMIT": true, "OFFSET": true, "SET": true, "VALUES": true, "AND": true, "OR": true,
 	}
 	dbMethods = []string{
 		"getName()", "getSiblingDB(", "getCollection(", "getCollectionNames()",
 		"getCollectionInfos()", "createCollection(", "dropDatabase()",
 		"runCommand(", "adminCommand(", "stats()", "version()",
-		"serverStatus()", "hostInfo()", "hello()", "currentOp()", "killOp(",
+		"serverStatus()", "hostInfo()", "hello()", "currentOp()", "killOp()",
 		"getProfilingStatus()", "setProfilingLevel(", "getUsers()", "createUser(", "dropUser(",
 	}
 	rsMethods   = []string{"status()", "conf()", "hello()", "isMaster()"}
@@ -50,41 +75,172 @@ var (
 )
 
 func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
+	if pos > len(line) {
+		pos = len(line)
+	}
 	prefix := string(line[:pos])
-	var candidates []string
-	var matchPrefix string
+	trimmedLeft := strings.TrimLeftFunc(prefix, unicode.IsSpace)
 
-	switch {
-	case strings.HasPrefix(prefix, "use "):
-		matchPrefix = strings.TrimPrefix(prefix, "use ")
-		candidates = c.eng.DatabaseNames()
-	case strings.HasPrefix(prefix, "rs."):
-		matchPrefix = strings.TrimPrefix(prefix, "rs.")
-		candidates = rsMethods
-	case strings.HasPrefix(prefix, "sh."):
-		matchPrefix = strings.TrimPrefix(prefix, "sh.")
-		candidates = shMethods
-	case strings.HasPrefix(prefix, "db."):
-		rest := strings.TrimPrefix(prefix, "db.")
-		if idx := strings.LastIndex(rest, "."); idx >= 0 {
-			matchPrefix = rest[idx+1:]
-			candidates = collMethods
-		} else {
-			matchPrefix = rest
-			candidates = append(append([]string{}, dbMethods...), c.eng.CollectionNames()...)
-		}
-	default:
-		matchPrefix = prefix
-		candidates = topCommands
+	// Case-insensitive "use <db>"
+	if rest, ok := trimKeywordPrefix(trimmedLeft, "use"); ok {
+		return matchCandidates(c.provider.DatabaseNames(), rest, false)
 	}
 
+	// Case-insensitive "show <target>"
+	if rest, ok := trimKeywordPrefix(trimmedLeft, "show"); ok {
+		return matchCandidates(showTargets, rest, true)
+	}
+
+	// Case-insensitive "\format <mode>"
+	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\format"); ok {
+		return matchCandidates(formatTargets, rest, true)
+	}
+
+	switch {
+	case strings.HasPrefix(trimmedLeft, "rs."):
+		return matchCandidates(rsMethods, strings.TrimPrefix(trimmedLeft, "rs."), false)
+	case strings.HasPrefix(trimmedLeft, "sh."):
+		return matchCandidates(shMethods, strings.TrimPrefix(trimmedLeft, "sh."), false)
+	case strings.HasPrefix(trimmedLeft, "db."):
+		rest := strings.TrimPrefix(trimmedLeft, "db.")
+		if idx := strings.LastIndex(rest, "."); idx >= 0 {
+			return matchCandidates(collMethods, rest[idx+1:], false)
+		}
+		candidates := append(append([]string{}, dbMethods...), c.provider.CollectionNames()...)
+		return matchCandidates(candidates, rest, false)
+	}
+
+	// SQL context completion (collections after FROM/JOIN/INTO/UPDATE and SQL clauses)
+	if results, length, handled := c.completeSQL(trimmedLeft); handled {
+		return results, length
+	}
+
+	// Top-level commands: exact prefix match for shell/JS commands + case-insensitive SQL verbs
+	results, _ := matchCandidates(topCommands, trimmedLeft, false)
+	sqlResults, _ := matchCandidates(sqlTopCommands, trimmedLeft, true)
+	results = append(results, sqlResults...)
+	return results, len([]rune(trimmedLeft))
+}
+
+func (c *completer) completeSQL(prefix string) ([][]rune, int, bool) {
+	if prefix == "" {
+		return nil, 0, false
+	}
+
+	endsWithSpace := unicode.IsSpace(rune(prefix[len(prefix)-1]))
+	fields := strings.Fields(prefix)
+	if len(fields) == 0 {
+		return nil, 0, false
+	}
+
+	firstUpper := strings.ToUpper(fields[0])
+	if !sqlContextStarters[firstUpper] {
+		return nil, 0, false
+	}
+
+	// Single incomplete token at start (e.g. "SELECT" without space yet): let top-level complete it.
+	if len(fields) == 1 && !endsWithSpace {
+		return nil, 0, false
+	}
+
+	var prevToken, curWord string
+	if endsWithSpace {
+		prevToken = fields[len(fields)-1]
+		curWord = ""
+	} else {
+		prevToken = fields[len(fields)-2]
+		curWord = fields[len(fields)-1]
+	}
+
+	switch strings.ToUpper(prevToken) {
+	case "FROM", "JOIN", "INTO", "UPDATE":
+		res, length := matchCandidates(c.provider.CollectionNames(), curWord, false)
+		return res, length, true
+	case "EXPLAIN":
+		res, length := matchCandidates(sqlTopCommands[:4], curWord, true)
+		return res, length, true
+	case "INSERT":
+		res, length := matchCandidates([]string{"INTO "}, curWord, true)
+		return res, length, true
+	case "DELETE":
+		res, length := matchCandidates([]string{"FROM "}, curWord, true)
+		return res, length, true
+	case "GROUP", "ORDER":
+		res, length := matchCandidates([]string{"BY "}, curWord, true)
+		return res, length, true
+	case "LEFT":
+		res, length := matchCandidates([]string{"JOIN ", "OUTER JOIN "}, curWord, true)
+		return res, length, true
+	case "INNER", "OUTER":
+		res, length := matchCandidates([]string{"JOIN "}, curWord, true)
+		return res, length, true
+	}
+
+	if curWord != "" {
+		res, length := matchCandidates(sqlClauseKeywords, curWord, true)
+		return res, length, true
+	}
+	return nil, 0, true
+}
+
+// trimKeywordPrefix matches "<kw><whitespace+><rest>" case-insensitively.
+func trimKeywordPrefix(s, kw string) (string, bool) {
+	if len(s) <= len(kw) {
+		return "", false
+	}
+	if !strings.EqualFold(s[:len(kw)], kw) {
+		return "", false
+	}
+	rest := s[len(kw):]
+	if len(rest) == 0 || !unicode.IsSpace(rune(rest[0])) {
+		return "", false
+	}
+	return strings.TrimLeftFunc(rest, unicode.IsSpace), true
+}
+
+// matchCandidates returns completion suffixes for readline.AutoCompleter.
+// When caseInsensitive is true, suffixes preserve the user's lowercase style if matchPrefix is lowercase.
+func matchCandidates(candidates []string, matchPrefix string, caseInsensitive bool) ([][]rune, int) {
 	var results [][]rune
+	lowerPrefix := strings.ToLower(matchPrefix)
+	preferLower := matchPrefix != "" && matchPrefix == lowerPrefix && matchPrefix != strings.ToUpper(matchPrefix)
+
 	for _, cand := range candidates {
-		if strings.HasPrefix(cand, matchPrefix) {
-			results = append(results, []rune(strings.TrimPrefix(cand, matchPrefix)))
+		if !caseInsensitive {
+			if strings.HasPrefix(cand, matchPrefix) {
+				results = append(results, []rune(strings.TrimPrefix(cand, matchPrefix)))
+			}
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(cand), lowerPrefix) {
+			suffix := cand[len(matchPrefix):]
+			if preferLower {
+				suffix = strings.ToLower(suffix)
+			}
+			results = append(results, []rune(suffix))
 		}
 	}
 	return results, len([]rune(matchPrefix))
+}
+
+// filterInputRune maps macOS Option-key composed characters to GNU Readline
+// Meta editing commands so Option+F/B/D/T/H work even when Terminal.app or
+// iTerm2 is not configured to send Esc+ for the Option key.
+func filterInputRune(r rune) (rune, bool) {
+	switch r {
+	case 'ƒ': // macOS Option+F -> forward-word
+		return readline.MetaForward, true
+	case '∫': // macOS Option+B -> backward-word
+		return readline.MetaBackward, true
+	case '∂': // macOS Option+D -> kill-word
+		return readline.MetaDelete, true
+	case '†': // macOS Option+T -> transpose-words
+		return readline.MetaTranspose, true
+	case '˙': // macOS Option+H -> backward-kill-word
+		return readline.MetaBackspace, true
+	default:
+		return r, true
+	}
 }
 
 func Run(session *client.Session, eng *engine.Engine) error {
@@ -94,12 +250,15 @@ func Run(session *client.Session, eng *engine.Engine) error {
 	}
 
 	rl, err := readline.NewFromConfig(&readline.Config{
-		Prompt:          session.Prompt(),
-		HistoryFile:     histFile,
-		HistoryLimit:    1000,
-		AutoComplete:    &completer{eng: eng},
-		InterruptPrompt: "^C",
-		EOFPrompt:       "exit",
+		Prompt:              session.Prompt(),
+		HistoryFile:         histFile,
+		HistoryLimit:        1000,
+		HistorySearchFold:   true,
+		AutoComplete:        &completer{provider: eng},
+		FuncFilterInputRune: filterInputRune,
+		Undo:                true,
+		InterruptPrompt:     "^C",
+		EOFPrompt:           "exit",
 	})
 	if err != nil {
 		return fmt.Errorf("init readline: %w", err)
