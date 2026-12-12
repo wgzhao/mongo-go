@@ -90,8 +90,8 @@ func TestIntegrationCLIEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stdin pipe failed: %v\n%s", err, string(out))
 	}
-	if !strings.Contains(string(out), "Long('2')") {
-		t.Fatalf("expected Long('2') from stdin pipe, got:\n%s", string(out))
+	if strings.TrimSpace(string(out)) != "2" {
+		t.Fatalf("expected 2 from stdin pipe, got:\n%s", string(out))
 	}
 }
 

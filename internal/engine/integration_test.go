@@ -104,13 +104,13 @@ func TestIntegrationCRUDAndBSONTypes(t *testing.T) {
 
 	// updateOne
 	out = mustEval(t, eng, buf, `db.users.updateOne({ name: "Bob" }, { $set: { age: 23 } })`)
-	if !strings.Contains(out, "matchedCount: Long('1')") || !strings.Contains(out, "modifiedCount: Long('1')") {
+	if !strings.Contains(out, "matchedCount: 1") || !strings.Contains(out, "modifiedCount: 1") {
 		t.Fatalf("unexpected updateOne output:\n%s", out)
 	}
 
 	// updateMany
 	out = mustEval(t, eng, buf, `db.users.updateMany({ age: { $gte: 28 } }, { $set: { senior: true } })`)
-	if !strings.Contains(out, "modifiedCount: Long('3')") {
+	if !strings.Contains(out, "modifiedCount: 3") {
 		t.Fatalf("unexpected updateMany output:\n%s", out)
 	}
 
@@ -122,7 +122,7 @@ func TestIntegrationCRUDAndBSONTypes(t *testing.T) {
 
 	// replaceOne
 	out = mustEval(t, eng, buf, `db.users.replaceOne({ name: "Bob" }, { name: "Bob", age: 24, replaced: true })`)
-	if !strings.Contains(out, "modifiedCount: Long('1')") {
+	if !strings.Contains(out, "modifiedCount: 1") {
 		t.Fatalf("unexpected replaceOne output:\n%s", out)
 	}
 
@@ -132,19 +132,19 @@ func TestIntegrationCRUDAndBSONTypes(t *testing.T) {
 		{ updateOne: { filter: { name: "Diana" }, update: { $set: { age: 41 } } } },
 		{ deleteOne: { filter: { name: "Bob" } } }
 	])`)
-	if !strings.Contains(out, "insertedCount: Long('1')") || !strings.Contains(out, "deletedCount: Long('1')") {
+	if !strings.Contains(out, "insertedCount: 1") || !strings.Contains(out, "deletedCount: 1") {
 		t.Fatalf("unexpected bulkWrite output:\n%s", out)
 	}
 
 	// deleteOne & countDocuments
 	out = mustEval(t, eng, buf, `db.users.deleteOne({ name: "Diana" })`)
-	if !strings.Contains(out, "deletedCount: Long('1')") {
+	if !strings.Contains(out, "deletedCount: 1") {
 		t.Fatalf("unexpected deleteOne output:\n%s", out)
 	}
 
 	out = mustEval(t, eng, buf, `db.users.countDocuments()`)
-	if strings.TrimSpace(out) != "Long('3')" {
-		t.Fatalf("expected countDocuments=Long('3'), got %q", strings.TrimSpace(out))
+	if strings.TrimSpace(out) != "3" {
+		t.Fatalf("expected countDocuments=3, got %q", strings.TrimSpace(out))
 	}
 }
 
