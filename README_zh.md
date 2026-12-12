@@ -2,6 +2,13 @@
 
 # mongo-go
 
+[![badge](https://github.com/wgzhao/mongo-go/actions/workflows/ci.yml/badge.svg)](https://github.com/wgzhao/mongo-go/actions/workflows/ci.yml)
+[![badge](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![badge](https://img.shields.io/badge/MongoDB-7%20%7C%208%20Tested-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
+[![badge](https://img.shields.io/badge/CGO-0%20Static%20Binary-2EA44F)](#安装)
+[![badge](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+
 **纯 Go、零 CGO 单二进制 MongoDB Shell —— 轻量替代 Node.js 版 `mongosh`，并计划叠加类 SQL 查询引擎。**
 
 [English](README.md) | [简体中文](README_zh.md)

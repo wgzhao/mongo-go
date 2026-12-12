@@ -2,6 +2,12 @@
 
 # mongo-go
 
+[![badge](https://github.com/wgzhao/mongo-go/actions/workflows/ci.yml/badge.svg)](https://github.com/wgzhao/mongo-go/actions/workflows/ci.yml)
+[![badge](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![badge](https://img.shields.io/badge/MongoDB-7%20%7C%208%20Tested-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
+[![badge](https://img.shields.io/badge/CGO-0%20Static%20Binary-2EA44F)](#installation)
+[![badge](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 **A pure Go, zero-CGO, single-binary MongoDB Shell — lightweight alternative to Node.js `mongosh`, with an upcoming SQL-like query engine.**
 
 [English](README.md) | [简体中文](README_zh.md)
