@@ -214,7 +214,9 @@ func (o *Options) RedactedURI() string {
 	}
 	if u.User != nil {
 		if _, hasPass := u.User.Password(); hasPass {
-			u.User = url.UserPassword(u.User.Username(), "****")
+			encodedUser := url.User(u.User.Username()).String()
+			u.User = nil
+			return strings.Replace(u.String(), "://", "://"+encodedUser+":****@", 1)
 		}
 	}
 	return u.String()

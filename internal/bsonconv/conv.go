@@ -16,6 +16,12 @@ import (
 // preserve exact BSON types (ObjectId, ISODate, NumberInt, NumberLong, Decimal128, etc.).
 const bsonMarkerKey = "__mongo_go_bson__"
 
+// bsonBox wraps Go scalar values (such as int32) in a struct so Goja preserves
+// their exact Go type instead of coercing them into JS number primitives.
+type bsonBox struct {
+	val any
+}
+
 // RegisterHelpers registers MongoDB Shell BSON helper constructors in the Goja runtime:
 // ObjectId, ISODate, NumberInt, NumberLong, NumberDecimal / Decimal128, UUID, BinData, Timestamp.
 func RegisterHelpers(vm *goja.Runtime) {
@@ -129,7 +135,7 @@ func RegisterHelpers(vm *goja.Runtime) {
 // WrapBSON wraps a native BSON scalar type into a Goja JS object with toString/valueOf helpers.
 func WrapBSON(vm *goja.Runtime, val any) goja.Value {
 	obj := vm.NewObject()
-	_ = obj.Set(bsonMarkerKey, val)
+	_ = obj.Set(bsonMarkerKey, bsonBox{val: val})
 	switch v := val.(type) {
 	case bson.ObjectID:
 		_ = obj.Set("toString", func() string { return fmt.Sprintf("ObjectId('%s')", v.Hex()) })
@@ -167,7 +173,11 @@ func JSToBSON(vm *goja.Runtime, v goja.Value) any {
 	if obj, ok := v.(*goja.Object); ok {
 		// Check wrapped BSON marker first.
 		if marker := obj.Get(bsonMarkerKey); marker != nil && !goja.IsUndefined(marker) {
-			return marker.Export()
+			exported := marker.Export()
+			if box, ok := exported.(bsonBox); ok {
+				return box.val
+			}
+			return exported
 		}
 
 		className := obj.ClassName()
