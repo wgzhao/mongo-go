@@ -104,12 +104,16 @@ func TestIntegrationCLIEndToEnd(t *testing.T) {
 }
 
 func withDatabase(uri, dbName string) string {
-	idx := strings.Index(uri, "?")
 	query := ""
 	base := uri
-	if idx >= 0 {
+	if idx := strings.Index(uri, "?"); idx >= 0 {
 		base = uri[:idx]
 		query = uri[idx:]
+	}
+	if schemeEnd := strings.Index(base, "://"); schemeEnd >= 0 {
+		if pathStart := strings.Index(base[schemeEnd+3:], "/"); pathStart >= 0 {
+			base = base[:schemeEnd+3+pathStart]
+		}
 	}
 	base = strings.TrimRight(base, "/")
 	return base + "/" + dbName + query

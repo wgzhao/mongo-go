@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -71,6 +72,28 @@ func (f *Formatter) Format(v any) string {
 	}
 }
 
+var relaxedDateRe = regexp.MustCompile(`("\$date":\s*"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d{1,2})?Z"`)
+
+func normalizeRelaxedExtJSONDates(s string) string {
+	return relaxedDateRe.ReplaceAllStringFunc(s, func(match string) string {
+		parts := relaxedDateRe.FindStringSubmatch(match)
+		if len(parts) < 3 {
+			return match
+		}
+		frac := parts[2]
+		switch len(frac) {
+		case 0:
+			return parts[1] + `.000Z"`
+		case 2: // .d
+			return parts[1] + frac + `00Z"`
+		case 3: // .dd
+			return parts[1] + frac + `0Z"`
+		default:
+			return match
+		}
+	})
+}
+
 func formatExtJSON(v any, canonical bool) string {
 	switch val := v.(type) {
 	case []bson.D:
@@ -85,7 +108,11 @@ func formatExtJSON(v any, canonical bool) string {
 				buf.WriteString("  " + fmt.Sprintf("%v", doc))
 			} else {
 				buf.WriteString("  ")
-				buf.Write(b)
+				if !canonical {
+					buf.WriteString(normalizeRelaxedExtJSONDates(string(b)))
+				} else {
+					buf.Write(b)
+				}
 			}
 			if i < len(val)-1 {
 				buf.WriteByte(',')
@@ -101,6 +128,9 @@ func formatExtJSON(v any, canonical bool) string {
 	}
 	b, err := bson.MarshalExtJSONIndent(v, canonical, false, "", "  ")
 	if err == nil {
+		if !canonical {
+			return normalizeRelaxedExtJSONDates(string(b))
+		}
 		return string(b)
 	}
 	if jb, jerr := json.MarshalIndent(v, "", "  "); jerr == nil {

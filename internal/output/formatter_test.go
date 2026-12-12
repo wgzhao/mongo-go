@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -35,5 +36,39 @@ func TestPrettyAndEJSONFormat(t *testing.T) {
 	arrJSON := ef.Format([]bson.D{doc})
 	if !strings.HasPrefix(arrJSON, "[\n") || !strings.Contains(arrJSON, `"$oid": "656565656565656565656565"`) {
 		t.Fatalf("expected JSON array in relaxed EJSON for []bson.D, got:\n%s", arrJSON)
+	}
+}
+
+func TestRelaxedEJSONDateMilliseconds(t *testing.T) {
+	tZero := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	tOne := time.Date(2026, 1, 2, 3, 4, 5, 100*int(time.Millisecond), time.UTC)
+	tFull := time.Date(2026, 1, 2, 3, 4, 5, 123*int(time.Millisecond), time.UTC)
+
+	doc := bson.D{
+		{Key: "zero", Value: bson.NewDateTimeFromTime(tZero)},
+		{Key: "one", Value: bson.NewDateTimeFromTime(tOne)},
+		{Key: "full", Value: bson.NewDateTimeFromTime(tFull)},
+	}
+
+	var buf bytes.Buffer
+	relaxed := New(&buf, "relaxed", false).Format(doc)
+	if !strings.Contains(relaxed, `"$date": "2026-01-02T03:04:05.000Z"`) {
+		t.Fatalf("expected .000Z in relaxed EJSON, got:\n%s", relaxed)
+	}
+	if !strings.Contains(relaxed, `"$date": "2026-01-02T03:04:05.100Z"`) {
+		t.Fatalf("expected .100Z in relaxed EJSON, got:\n%s", relaxed)
+	}
+	if !strings.Contains(relaxed, `"$date": "2026-01-02T03:04:05.123Z"`) {
+		t.Fatalf("expected .123Z in relaxed EJSON, got:\n%s", relaxed)
+	}
+
+	arrRelaxed := New(&buf, "relaxed", false).Format([]bson.D{doc})
+	if !strings.Contains(arrRelaxed, `"$date": "2026-01-02T03:04:05.000Z"`) {
+		t.Fatalf("expected .000Z in relaxed EJSON slice, got:\n%s", arrRelaxed)
+	}
+
+	canonical := New(&buf, "canonical", false).Format(doc)
+	if !strings.Contains(canonical, `"$numberLong"`) {
+		t.Fatalf("expected canonical $date with $numberLong, got:\n%s", canonical)
 	}
 }
