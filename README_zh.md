@@ -1,8 +1,32 @@
+<div align="center">
+
 # mongo-go
+
+**纯 Go、零 CGO 单二进制 MongoDB Shell —— 轻量替代 Node.js 版 `mongosh`，并计划叠加类 SQL 查询引擎。**
 
 [English](README.md) | [简体中文](README_zh.md)
 
-**mongo-go** 是一个纯 Go、零 CGO 的单二进制 MongoDB Shell，旨在轻量替代基于 Node.js 的 `mongosh`，并计划在其上叠加类 SQL 查询引擎。
+</div>
+
+## 为什么选择 mongo-go？
+
+官方 `mongosh` 内嵌了完整的 Node.js 运行时，在精简 Linux 容器、Kubernetes 调试 Pod、CI Runner 或离线堡垒机上不仅体积庞大、部署繁琐，冷启动也有明显延迟。
+
+**mongo-go** 基于 `mongo-driver/v2` 和纯 Go JS 引擎 `goja` 构建，编译为**单个约 17 MB 的零 CGO 静态二进制**。丢到任意 Linux、macOS 或 Windows 环境即可毫秒级启动，直接沿用熟悉的 `mongosh` 语法操作数据库；第二阶段还将原生支持类 SQL 查询（`SELECT` / `GROUP BY` / `JOIN`），自动编译为 MongoDB 聚合管道执行。
+
+| 对比维度 | `mongo-go` | 官方 `mongosh` |
+| --- | --- | --- |
+| **运行时与分发** | 单文件静态二进制（约 17 MB，零 CGO） | 内嵌 Node.js + V8 运行时 |
+| **冷启动速度** | 毫秒级即时启动 | 存在 Node.js 冷启动开销 |
+| **容器与堡垒机部署** | 复制单个文件即可运行（适配 `alpine`/`scratch`） | 镜像层大或需安装完整依赖包 |
+| **查询语言** | 兼容 `mongosh` JS 语法（`goja`）+ 类 SQL（规划中） | 完整 JavaScript / `mongosh` API |
+| **版本验证** | CI 已接入真实 MongoDB 7 & 8 副本集集成测试 | 官方全量特性矩阵 |
+
+## 典型适用场景
+
+- **运维与 SRE**：在精简容器、Kubernetes Pod 或内网跳板机中即拷即用，彻底告别 Node.js 体积和动态库依赖问题。
+- **后端开发与 DBA**：毫秒级启动、彩色格式化输出、Tab 自动补全、`rs0 [primary] db>` 拓扑提示符，以及即将到来的类 SQL 即席查询体验。
+- **CI/CD 与自动化脚本**：通过 `--eval`、`-f script.js` 或标准输入管道批处理数据，并输出标准 Extended JSON（`--json=relaxed` / `--json=canonical`）无缝衔接 `jq` 等下游工具。
 
 ## 核心特性
 

@@ -1,8 +1,32 @@
+<div align="center">
+
 # mongo-go
+
+**A pure Go, zero-CGO, single-binary MongoDB Shell — lightweight alternative to Node.js `mongosh`, with an upcoming SQL-like query engine.**
 
 [English](README.md) | [简体中文](README_zh.md)
 
-**mongo-go** is a pure Go, zero-CGO, single-binary MongoDB Shell designed as a lightweight alternative to the Node.js-based `mongosh`, with a SQL-like query engine planned on top.
+</div>
+
+## Why mongo-go?
+
+The official `mongosh` ships with an embedded Node.js runtime, making it heavy to install on minimal Linux containers, Kubernetes debug pods, CI runners, and air-gapped bastion hosts—and slow on cold start.
+
+**mongo-go** compiles into a **single ~17 MB static binary** (`CGO_ENABLED=0`) powered by `mongo-driver/v2` and the pure Go `goja` JavaScript engine. Drop it onto any Linux, macOS, or Windows machine and start querying MongoDB immediately with familiar `mongosh` syntax—and soon, standard SQL (`SELECT` / `GROUP BY` / `JOIN`) compiled straight into MongoDB Aggregation Pipelines.
+
+| Dimension | `mongo-go` | Official `mongosh` |
+| --- | --- | --- |
+| **Runtime & Distribution** | Single static Go binary (~17 MB, zero CGO) | Bundled Node.js + V8 runtime |
+| **Cold Start** | Instant (milliseconds) | Noticeable Node.js startup overhead |
+| **Containers & Bastion Hosts** | Copy one binary (`alpine` / `scratch` ready) | Heavy image layer or package install |
+| **Query Language** | `mongosh`-compatible JS (`goja`) + SQL engine (Phase 2) | Full JavaScript / `mongosh` API |
+| **Verified Compatibility** | Tested against MongoDB 7 & 8 (Replica Set) in CI | Full official MongoDB feature matrix |
+
+## Key Use Cases
+
+- **DevOps & SREs**: Drop a single binary into Alpine/Debian containers, Kubernetes pods, or air-gapped jump servers—no Node.js, no shared library issues.
+- **Backend Developers & DBAs**: Enjoy instant startup, colored pretty-printing, Tab completion, `rs0 [primary] db>` prompts, and upcoming SQL queries over MongoDB collections.
+- **CI/CD & Automation**: Run `--eval`, `-f script.js`, or stdin pipelines and emit valid Extended JSON (`--json=relaxed` / `--json=canonical`) for `jq` and downstream tooling.
 
 ## Features
 
