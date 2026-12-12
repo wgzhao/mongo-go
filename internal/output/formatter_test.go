@@ -31,4 +31,9 @@ func TestPrettyAndEJSONFormat(t *testing.T) {
 	if !strings.Contains(ejson, `"$oid": "656565656565656565656565"`) {
 		t.Fatalf("expected $oid in relaxed EJSON, got:\n%s", ejson)
 	}
+
+	arrJSON := ef.Format([]bson.D{doc})
+	if !strings.HasPrefix(arrJSON, "[\n") || !strings.Contains(arrJSON, `"$oid": "656565656565656565656565"`) {
+		t.Fatalf("expected JSON array in relaxed EJSON for []bson.D, got:\n%s", arrJSON)
+	}
 }

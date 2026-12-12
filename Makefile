@@ -8,7 +8,7 @@ LDFLAGS := -s -w \
 	-X main.commit=$(COMMIT) \
 	-X main.buildTime=$(BUILD_TIME)
 
-.PHONY: all tidy build install test lint clean
+.PHONY: all tidy build install test test-integration lint clean
 
 all: build
 
@@ -23,6 +23,9 @@ install:
 
 test:
 	go test -v -race ./...
+
+test-integration:
+	go test -v -race -tags=integration ./...
 
 clean:
 	rm -rf bin dist

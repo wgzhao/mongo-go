@@ -3,6 +3,7 @@ package output
 import (
 	"bytes"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"math"
@@ -71,11 +72,66 @@ func (f *Formatter) Format(v any) string {
 }
 
 func formatExtJSON(v any, canonical bool) string {
-	b, err := bson.MarshalExtJSONIndent(v, canonical, false, "", "  ")
-	if err != nil {
-		return fmt.Sprintf("%v", v)
+	switch val := v.(type) {
+	case []bson.D:
+		if len(val) == 0 {
+			return "[]"
+		}
+		var buf bytes.Buffer
+		buf.WriteString("[\n")
+		for i, doc := range val {
+			b, err := bson.MarshalExtJSONIndent(doc, canonical, false, "  ", "  ")
+			if err != nil {
+				buf.WriteString("  " + fmt.Sprintf("%v", doc))
+			} else {
+				buf.WriteString("  ")
+				buf.Write(b)
+			}
+			if i < len(val)-1 {
+				buf.WriteByte(',')
+			}
+			buf.WriteByte('\n')
+		}
+		buf.WriteByte(']')
+		return buf.String()
+	case bson.A:
+		return formatExtJSONSlice([]any(val), canonical)
+	case []any:
+		return formatExtJSONSlice(val, canonical)
 	}
-	return string(b)
+	b, err := bson.MarshalExtJSONIndent(v, canonical, false, "", "  ")
+	if err == nil {
+		return string(b)
+	}
+	if jb, jerr := json.MarshalIndent(v, "", "  "); jerr == nil {
+		return string(jb)
+	}
+	return fmt.Sprintf("%v", v)
+}
+
+func formatExtJSONSlice(items []any, canonical bool) string {
+	if len(items) == 0 {
+		return "[]"
+	}
+	var buf bytes.Buffer
+	buf.WriteString("[\n")
+	for i, item := range items {
+		elem := formatExtJSON(item, canonical)
+		lines := strings.Split(elem, "\n")
+		for j, line := range lines {
+			buf.WriteString("  ")
+			buf.WriteString(line)
+			if j < len(lines)-1 {
+				buf.WriteByte('\n')
+			}
+		}
+		if i < len(items)-1 {
+			buf.WriteByte(',')
+		}
+		buf.WriteByte('\n')
+	}
+	buf.WriteByte(']')
+	return buf.String()
 }
 
 const (

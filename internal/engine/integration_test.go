@@ -1,0 +1,281 @@
+//go:build integration
+
+package engine
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/wgzhao/mongo-go/internal/client"
+	"github.com/wgzhao/mongo-go/internal/config"
+	"github.com/wgzhao/mongo-go/internal/output"
+)
+
+func setupIntegrationEngine(t *testing.T) (*client.Session, *Engine, *bytes.Buffer, string) {
+	t.Helper()
+	uri := os.Getenv("MONGO_TEST_URI")
+	if uri == "" {
+		t.Skip("MONGO_TEST_URI not set; skipping integration test")
+	}
+
+	opts, _, err := config.Parse([]string{uri})
+	if err != nil {
+		t.Fatalf("config.Parse(%q): %v", uri, err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+
+	dbName := fmt.Sprintf("mongo_go_it_%d", time.Now().UnixNano())
+	sess.UseDB(dbName)
+
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		_ = sess.SiblingDB(dbName).Drop(cleanupCtx)
+		_ = sess.Close(cleanupCtx)
+	})
+
+	return sess, eng, &buf, dbName
+}
+
+func mustEval(t *testing.T, eng *Engine, buf *bytes.Buffer, code string) string {
+	t.Helper()
+	buf.Reset()
+	if _, err := eng.Eval(code); err != nil {
+		t.Fatalf("Eval(%q) failed: %v", code, err)
+	}
+	return buf.String()
+}
+
+func TestIntegrationCRUDAndBSONTypes(t *testing.T) {
+	_, eng, buf, _ := setupIntegrationEngine(t)
+
+	// insertOne with BSON helper types
+	out := mustEval(t, eng, buf, `db.users.insertOne({
+		_id: ObjectId("656565656565656565656565"),
+		name: "Alice",
+		age: NumberInt(28),
+		score: NumberLong(9000000000),
+		balance: Decimal128("19.99"),
+		createdAt: ISODate("2026-01-15T10:00:00Z")
+	})`)
+	if !strings.Contains(out, "acknowledged: true") || !strings.Contains(out, "ObjectId('656565656565656565656565')") {
+		t.Fatalf("unexpected insertOne output:\n%s", out)
+	}
+
+	// insertMany
+	out = mustEval(t, eng, buf, `db.users.insertMany([
+		{ name: "Bob", age: 22 },
+		{ name: "Albert", age: 35 },
+		{ name: "Charlie", age: 30 }
+	])`)
+	if !strings.Contains(out, "acknowledged: true") {
+		t.Fatalf("unexpected insertMany output:\n%s", out)
+	}
+
+	// findOne with regex literal and $gt
+	out = mustEval(t, eng, buf, `db.users.findOne({ name: /^ali/i, age: { $gt: 25 } })`)
+	for _, want := range []string{
+		"ObjectId('656565656565656565656565')",
+		"name: 'Alice'",
+		"age: 28",
+		"Long('9000000000')",
+		"Decimal128('19.99')",
+		"ISODate('2026-01-15T10:00:00Z')",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("findOne output missing %q:\n%s", want, out)
+		}
+	}
+
+	// updateOne
+	out = mustEval(t, eng, buf, `db.users.updateOne({ name: "Bob" }, { $set: { age: 23 } })`)
+	if !strings.Contains(out, "matchedCount: Long('1')") || !strings.Contains(out, "modifiedCount: Long('1')") {
+		t.Fatalf("unexpected updateOne output:\n%s", out)
+	}
+
+	// updateMany
+	out = mustEval(t, eng, buf, `db.users.updateMany({ age: { $gte: 28 } }, { $set: { senior: true } })`)
+	if !strings.Contains(out, "modifiedCount: Long('3')") {
+		t.Fatalf("unexpected updateMany output:\n%s", out)
+	}
+
+	// findOneAndUpdate with returnDocument: "after"
+	out = mustEval(t, eng, buf, `db.users.findOneAndUpdate({ name: "Charlie" }, { $inc: { age: 1 } }, { returnDocument: "after" })`)
+	if !strings.Contains(out, "age: 31") {
+		t.Fatalf("unexpected findOneAndUpdate output:\n%s", out)
+	}
+
+	// replaceOne
+	out = mustEval(t, eng, buf, `db.users.replaceOne({ name: "Bob" }, { name: "Bob", age: 24, replaced: true })`)
+	if !strings.Contains(out, "modifiedCount: Long('1')") {
+		t.Fatalf("unexpected replaceOne output:\n%s", out)
+	}
+
+	// bulkWrite
+	out = mustEval(t, eng, buf, `db.users.bulkWrite([
+		{ insertOne: { document: { name: "Diana", age: 40 } } },
+		{ updateOne: { filter: { name: "Diana" }, update: { $set: { age: 41 } } } },
+		{ deleteOne: { filter: { name: "Bob" } } }
+	])`)
+	if !strings.Contains(out, "insertedCount: Long('1')") || !strings.Contains(out, "deletedCount: Long('1')") {
+		t.Fatalf("unexpected bulkWrite output:\n%s", out)
+	}
+
+	// deleteOne & countDocuments
+	out = mustEval(t, eng, buf, `db.users.deleteOne({ name: "Diana" })`)
+	if !strings.Contains(out, "deletedCount: Long('1')") {
+		t.Fatalf("unexpected deleteOne output:\n%s", out)
+	}
+
+	out = mustEval(t, eng, buf, `db.users.countDocuments()`)
+	if strings.TrimSpace(out) != "Long('3')" {
+		t.Fatalf("expected countDocuments=Long('3'), got %q", strings.TrimSpace(out))
+	}
+}
+
+func TestIntegrationCursorsAndPagination(t *testing.T) {
+	_, eng, buf, _ := setupIntegrationEngine(t)
+
+	// Insert 25 documents using JS loop
+	mustEval(t, eng, buf, `
+		var docs = [];
+		for (var i = 1; i <= 25; i++) {
+			docs.push({ idx: i, group: i % 2 === 0 ? "even" : "odd" });
+		}
+		db.items.insertMany(docs);
+	`)
+
+	// Chained cursor: sort + skip + limit + projection + toArray
+	out := mustEval(t, eng, buf, `db.items.find({ group: "even" }, { _id: 0, idx: 1 }).sort({ idx: -1 }).skip(1).limit(2).toArray()`)
+	if !strings.Contains(out, "idx: 22") || !strings.Contains(out, "idx: 20") {
+		t.Fatalf("unexpected chained cursor output:\n%s", out)
+	}
+
+	// forEach & map
+	out = mustEval(t, eng, buf, `
+		var sum = 0;
+		db.items.find({ idx: { $lte: 5 } }).forEach(function(d) { sum += d.idx; });
+		sum
+	`)
+	if strings.TrimSpace(out) != "15" {
+		t.Fatalf("expected forEach sum=15, got %q", strings.TrimSpace(out))
+	}
+
+	out = mustEval(t, eng, buf, `db.items.find({ idx: { $lte: 3 } }).sort({ idx: 1 }).map(function(d) { return d.idx * 10; })`)
+	if !strings.Contains(out, "[ 10, 20, 30 ]") {
+		t.Fatalf("unexpected map output:\n%s", out)
+	}
+
+	// explain
+	out = mustEval(t, eng, buf, `db.items.find({ idx: 10 }).explain()`)
+	if !strings.Contains(out, "queryPlanner") {
+		t.Fatalf("expected queryPlanner in explain output:\n%s", out)
+	}
+
+	// Default 20-doc pagination + "it"
+	out = mustEval(t, eng, buf, `db.items.find().sort({ idx: 1 })`)
+	if !strings.Contains(out, `Type "it" for more`) || !strings.Contains(out, "idx: 20") || strings.Contains(out, "idx: 21") {
+		t.Fatalf("unexpected first cursor batch:\n%s", out)
+	}
+
+	out = mustEval(t, eng, buf, `it`)
+	if strings.Contains(out, `Type "it" for more`) || !strings.Contains(out, "idx: 21") || !strings.Contains(out, "idx: 25") {
+		t.Fatalf("unexpected second cursor batch via it:\n%s", out)
+	}
+}
+
+func TestIntegrationAggregationIndexesAndShellCommands(t *testing.T) {
+	sess, eng, buf, dbName := setupIntegrationEngine(t)
+
+	mustEval(t, eng, buf, `db.orders.insertMany([
+		{ customer: "A", amount: 100, status: "paid" },
+		{ customer: "A", amount: 50, status: "paid" },
+		{ customer: "B", amount: 200, status: "paid" },
+		{ customer: "C", amount: 80, status: "pending" }
+	])`)
+
+	// aggregate
+	out := mustEval(t, eng, buf, `db.orders.aggregate([
+		{ $match: { status: "paid" } },
+		{ $group: { _id: "$customer", total: { $sum: "$amount" } } },
+		{ $sort: { total: -1 } }
+	]).toArray()`)
+	if !strings.Contains(out, "_id: 'B'") || !strings.Contains(out, "total: 200") || !strings.Contains(out, "total: 150") {
+		t.Fatalf("unexpected aggregate output:\n%s", out)
+	}
+
+	// distinct
+	out = mustEval(t, eng, buf, `db.orders.distinct("status")`)
+	if !strings.Contains(out, "'paid'") || !strings.Contains(out, "'pending'") {
+		t.Fatalf("unexpected distinct output:\n%s", out)
+	}
+
+	// indexes: createIndex -> getIndexes -> dropIndex
+	out = mustEval(t, eng, buf, `db.orders.createIndex({ customer: 1 }, { name: "idx_customer" })`)
+	if !strings.Contains(out, "'idx_customer'") {
+		t.Fatalf("unexpected createIndex output:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `db.orders.getIndexes()`)
+	if !strings.Contains(out, "name: 'idx_customer'") {
+		t.Fatalf("expected idx_customer in getIndexes:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `db.orders.dropIndex("idx_customer")`)
+	if !strings.Contains(out, "ok: 1") {
+		t.Fatalf("unexpected dropIndex output:\n%s", out)
+	}
+
+	// shell commands: show collections, show dbs, db.stats(), db.version(), db.runCommand()
+	out = mustEval(t, eng, buf, `show collections`)
+	if !strings.Contains(out, "orders") {
+		t.Fatalf("expected orders in show collections:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `show dbs`)
+	if !strings.Contains(out, dbName) {
+		t.Fatalf("expected %s in show dbs:\n%s", dbName, out)
+	}
+	out = mustEval(t, eng, buf, `db.version()`)
+	if strings.TrimSpace(out) == "" {
+		t.Fatal("expected non-empty db.version()")
+	}
+	out = mustEval(t, eng, buf, `db.runCommand({ ping: 1 })`)
+	if !strings.Contains(out, "ok: 1") {
+		t.Fatalf("unexpected ping output:\n%s", out)
+	}
+
+	// Replica set helpers & prompt (when running against a replica set)
+	if info := sess.ServerInfo(); info.ReplicaSetName != "" {
+		wantPrompt := fmt.Sprintf("%s [%s] %s> ", info.ReplicaSetName, info.Role, dbName)
+		if got := sess.Prompt(); got != wantPrompt {
+			t.Fatalf("unexpected RS prompt: got %q, want %q", got, wantPrompt)
+		}
+		out = mustEval(t, eng, buf, `rs.status()`)
+		if !strings.Contains(out, "set: '"+info.ReplicaSetName+"'") {
+			t.Fatalf("unexpected rs.status() output:\n%s", out)
+		}
+		out = mustEval(t, eng, buf, `rs.conf()`)
+		if !strings.Contains(out, "_id: '"+info.ReplicaSetName+"'") {
+			t.Fatalf("unexpected rs.conf() output:\n%s", out)
+		}
+	}
+
+	// drop collection
+	out = mustEval(t, eng, buf, `db.orders.drop()`)
+	if strings.TrimSpace(out) != "true" {
+		t.Fatalf("expected drop()=true, got %q", strings.TrimSpace(out))
+	}
+}
