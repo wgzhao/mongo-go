@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-12
+
+### Fixed
+
+- **Empty-Input Aggregates & `HAVING`**: Ungrouped aggregate queries (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`) on empty collections or non-matching `WHERE` filters now return a single synthesized row (with `COUNT = 0`, others `null`) and properly evaluate `HAVING` predicates (e.g., `HAVING COUNT(*) = 0`).
+- **`LIMIT 0` Short-Circuiting**: `SELECT ... LIMIT 0` now returns `(0 rows)` instead of all rows on both Find and Aggregate paths, with consistent `EXPLAIN` output.
+- **`ORDER BY` on Projected-Away & Aliased Columns**: Fixed `ORDER BY` referencing unprojected aggregates/group keys (e.g., `SELECT d FROM aggx GROUP BY d ORDER BY COUNT(*) DESC, d ASC`) and source columns of aliased `DISTINCT` projections.
+- **`DISTINCT` Aggregates**: Added proper deduplication support for `SUM(DISTINCT ...)`, `AVG(DISTINCT ...)`, `MIN(DISTINCT ...)`, and `MAX(DISTINCT ...)`.
+- **Multi-Line SQL in `stdin` & Script Files**:
+  - Restored incremental streaming execution for `stdin` pipes while supporting multi-line SQL with intervening blank lines and `--` comments.
+  - Added multi-statement `.sql` file execution with leading/trailing comment handling, while ensuring `.js` files starting with SQL-keyword variable assignments (e.g., `select = 1;`) always execute as JavaScript.
+- **Machine-Readable `\format json` Output**: `\format json` now emits valid JSON for both `SELECT` and DML statements, routing warnings (such as `_id` `ObjectId` auto-coercion notices) to `stderr`.
+- **Constant Predicates & Precision**: Fixed `WHERE FALSE`, `WHERE 1 = 2`, SQL three-valued `NULL` comparisons (`WHERE NULL = NULL` returns 0 rows), and exact `int64` comparison without `float64` precision loss.
+- **Unicode Identifiers & Duplicate Checks**: Allowed unquoted non-ASCII identifiers (e.g., CJK column names) in SQL queries, and added compile-time errors for duplicate `SELECT` aliases, duplicate `INSERT` columns, and duplicate `UPDATE SET` targets.
+- **`INSERT` `_id` `ObjectId` Auto-Coercion**: Bare 24-hex `_id` strings in `INSERT INTO ... VALUES (...)` now auto-coerce to `ObjectId` (with a warning), matching `WHERE _id` behavior.
+
+### Testing
+
+- Added end-to-end integration test suite (`internal/engine/sql_e2e_test.go`) covering all Issue #4 scenarios against MongoDB 7 and 8, plus `cmd/mongo-go` stdin streaming and comment-handling unit tests.
+
 ## [0.3.0] - 2026-12-12
 
 ### Highlights
