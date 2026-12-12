@@ -185,3 +185,81 @@ func TestSQLExplainAndFormatInNoDB(t *testing.T) {
 		t.Fatalf("EvalFile(comments.sql) failed: %v", err)
 	}
 }
+
+func TestTimingFormatsAndOutRedirect(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	session, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	eng := New(session, output.New(&buf, "", false))
+	defer eng.Close()
+
+	// Format switching (csv, tsv, markdown, md alias, invalid)
+	for _, tc := range []struct {
+		cmd  string
+		want string
+	}{
+		{`\format csv`, "SQL output format set to csv"},
+		{`\format tsv`, "SQL output format set to tsv"},
+		{`\format md`, "SQL output format set to markdown"},
+		{`\format table`, "SQL output format set to table"},
+	} {
+		buf.Reset()
+		if _, err := eng.Eval(tc.cmd); err != nil {
+			t.Fatalf("Eval(%q) failed: %v", tc.cmd, err)
+		}
+		if !strings.Contains(buf.String(), tc.want) {
+			t.Fatalf("Eval(%q) = %q, want %q", tc.cmd, buf.String(), tc.want)
+		}
+	}
+	if _, err := eng.Eval(`\format xml`); err == nil {
+		t.Fatal("expected error for unsupported format xml")
+	}
+
+	// Timing toggle & output
+	buf.Reset()
+	if _, err := eng.Eval(`\timing`); err != nil {
+		t.Fatalf("Eval(\\timing) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Timing is on.") {
+		t.Fatalf("expected Timing is on., got %q", buf.String())
+	}
+	buf.Reset()
+	if _, err := eng.Eval(`print("hello")`); err != nil {
+		t.Fatalf("Eval(print) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "hello") || !strings.Contains(buf.String(), "Time: ") {
+		t.Fatalf("expected hello + Time:, got %q", buf.String())
+	}
+
+	// \out file redirection: query output goes to file, while status & timing stay on console
+	outPath := filepath.Join(t.TempDir(), "export.txt")
+	buf.Reset()
+	if _, err := eng.Eval(`\out ` + outPath + `; print("exported_line"); \out`); err != nil {
+		t.Fatalf("Eval(\\out pipeline) failed: %v", err)
+	}
+	consoleOut := buf.String()
+	if !strings.Contains(consoleOut, "Output redirected to") || !strings.Contains(consoleOut, "Time: ") || !strings.Contains(consoleOut, "Output restored to stdout") {
+		t.Fatalf("expected status + timing on console, got:\n%s", consoleOut)
+	}
+	data, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("ReadFile(%s): %v", outPath, err)
+	}
+	if strings.TrimSpace(string(data)) != "exported_line" {
+		t.Fatalf("expected clean exported_line in file without status/timing, got %q", string(data))
+	}
+
+	buf.Reset()
+	if _, err := eng.Eval(`\timing off`); err != nil {
+		t.Fatalf("Eval(\\timing off) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "Timing is off.") {
+		t.Fatalf("expected Timing is off., got %q", buf.String())
+	}
+}

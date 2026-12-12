@@ -142,6 +142,18 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 			wantLength: 1,
 		},
 		{
+			name:       "format csv completion",
+			line:       "\\format c",
+			want:       []string{"sv"},
+			wantLength: 1,
+		},
+		{
+			name:       "timing on/off completion",
+			line:       "\\timing o",
+			want:       []string{"ff", "n"},
+			wantLength: 1,
+		},
+		{
 			name:       "top-level lowercase select verb",
 			line:       "sel",
 			want:       []string{"ect "},
