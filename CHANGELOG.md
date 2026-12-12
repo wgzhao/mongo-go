@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-12
+
+### Highlights
+
+- **Built-in SQL-Like Query Engine (`internal/sql/`)**: Query MongoDB collections directly with standard SQL (`SELECT` / `EXPLAIN SELECT`) right inside the shell—zero external parser dependencies, still a single zero-CGO static binary.
+
+### Added
+
+- **SQL Lexer, Parser & Compiler (`internal/sql/`)**:
+  - Supports `SELECT [DISTINCT]`, `FROM <coll> [[AS] alias]`, `WHERE` (`AND` / `OR` / `NOT`, parentheses, `=` / `!=` / `<>` / `<` / `<=` / `>` / `>=`, `[NOT] IN`, `[NOT] BETWEEN`, `[NOT] LIKE` / `ILIKE`, `IS [NOT] NULL`), `ORDER BY [ASC|DESC]`, `LIMIT` / `OFFSET` (including `LIMIT offset, count`).
+  - Compiles simple queries directly to MongoDB `Find` (`Filter`, `Projection`, `Sort`, `Skip`, `Limit`).
+  - Compiles `GROUP BY`, `HAVING`, and aggregate functions (`COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `AVG`, `MIN`, `MAX`) into Aggregation Pipelines.
+  - Compiles `INNER JOIN` and `LEFT [OUTER] JOIN ... ON` into `$lookup` + `$unwind`.
+  - Supports `EXPLAIN SELECT ...` to print copy-pasteable `db.<coll>.find(...)` / `db.<coll>.aggregate([...])` commands (also works offline in `--nodb` mode).
+- **Table & JSON Result Views (`internal/output/table.go`)**:
+  - Aligned ASCII table view with CJK display-width calculation, nested dotted field path lookup, BSON scalar formatting, and `(N rows)` footer.
+  - Switch views interactively with `\format table` / `\format json` (or `\sql table|json`); automatically emits Extended JSON when `--json=relaxed` or `--json=canonical` is enabled.
+- **REPL & Docs**:
+  - Direct `SELECT ...` / `EXPLAIN SELECT ...` execution in interactive, `--eval`, stdin pipe, and multi-statement lines, plus updated `help` and Tab completion.
+  - Added prebuilt binary download & SHA-256 verification instructions and SQL query examples to `README.md` and `README_zh.md`.
+  - Automated GitHub Release notes extraction from `CHANGELOG.md`.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added
