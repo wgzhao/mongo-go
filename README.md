@@ -166,6 +166,17 @@ ORDER BY o.amount DESC;
 -- Preview the compiled MongoDB Find / Aggregation Pipeline (works in --nodb too)
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 
+-- DML: INSERT (single/multi-row, nested paths, ObjectId/ISODate), UPDATE ($set/$inc), DELETE
+INSERT INTO users (name, age, profile.city, createdAt)
+VALUES ('Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')),
+       ('Bob', 24, 'Shanghai', ISODate());
+
+UPDATE users SET profile.city = 'Shenzhen', age = age + 1 WHERE name = 'Alice';
+
+-- Safety guard: UPDATE and DELETE without WHERE are blocked by default (use WHERE 1 = 1 to match all)
+DELETE FROM users WHERE age < 18;
+EXPLAIN DELETE FROM users WHERE 1 = 1;
+
 -- Switch SQL result output between Table (default) and JSON view
 \format json
 \format table

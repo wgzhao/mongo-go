@@ -199,14 +199,120 @@ func TestParseErrors(t *testing.T) {
 		"SELECT * FROM users WHERE age >",
 		"SELECT * FROM users LIMIT -1",
 		"SELECT * FROM users GROUP BY dept",
+		"UPDATE users SET age = 1",
+		"DELETE FROM users",
+		"INSERT INTO users (a, b) VALUES (1)",
+		"UPDATE users SET a = b + 1 WHERE _id = 1",
 	}
 	for _, q := range bad {
-		stmt, err := Parse(q)
+		stmt, err := ParseStmt(q)
 		if err == nil {
-			_, err = Compile(stmt)
+			_, err = CompileStmt(stmt)
 		}
 		if err == nil {
 			t.Fatalf("expected error for invalid SQL %q", q)
 		}
+	}
+}
+
+func TestCompileDMLAndSafetyGuards(t *testing.T) {
+	// IsSQLQuery recognizes DML and ignores JS delete/update calls.
+	for _, q := range []string{
+		"INSERT INTO users (name) VALUES ('Alice')",
+		"UPDATE users SET age = 30 WHERE name = 'Alice'",
+		"DELETE FROM users WHERE age < 18",
+		"EXPLAIN DELETE FROM users WHERE 1 = 1",
+	} {
+		if !IsSQLQuery(q) {
+			t.Fatalf("expected IsSQLQuery(%q) == true", q)
+		}
+	}
+	for _, q := range []string{
+		"delete obj.prop",
+		"update()",
+		"insert()",
+	} {
+		if IsSQLQuery(q) {
+			t.Fatalf("expected IsSQLQuery(%q) == false", q)
+		}
+	}
+
+	// Single-row INSERT with ObjectId, ISODate, and nested field
+	insStmt, err := ParseStmt(`EXPLAIN INSERT INTO logs (_id, msg, profile.city, createdAt) VALUES (ObjectId('656565656565656565656565'), 'hi', 'BJ', ISODate('2026-01-02T03:04:05Z'))`)
+	if err != nil {
+		t.Fatalf("ParseStmt insert failed: %v", err)
+	}
+	insPlan, err := CompileStmt(insStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt insert failed: %v", err)
+	}
+	if insPlan.Kind != PlanInsert || len(insPlan.Documents) != 1 {
+		t.Fatalf("unexpected insert plan: %#v", insPlan)
+	}
+	insExplain := insPlan.FormatExplain()
+	for _, want := range []string{
+		"db.logs.insertOne(",
+		`"656565656565656565656565"`,
+		`"profile":{"city":"BJ"}`,
+		`"$date":"2026-01-02T03:04:05Z"`,
+	} {
+		if !strings.Contains(insExplain, want) {
+			t.Fatalf("expected %q in insert explain:\n%s", want, insExplain)
+		}
+	}
+
+	// Multi-row INSERT
+	multiStmt, err := ParseStmt(`INSERT INTO items (name, qty) VALUES ('a', 1), ('b', -2)`)
+	if err != nil {
+		t.Fatalf("ParseStmt multi-insert failed: %v", err)
+	}
+	multiPlan, err := CompileStmt(multiStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt multi-insert failed: %v", err)
+	}
+	if len(multiPlan.Documents) != 2 || !strings.Contains(multiPlan.FormatExplain(), "db.items.insertMany([") {
+		t.Fatalf("unexpected multi-insert explain:\n%s", multiPlan.FormatExplain())
+	}
+
+	// UPDATE with $set and $inc (both + and -)
+	updStmt, err := ParseStmt(`EXPLAIN UPDATE users SET role = 'senior', age = age + 1, credits = credits - 5 WHERE name = 'Alice'`)
+	if err != nil {
+		t.Fatalf("ParseStmt update failed: %v", err)
+	}
+	updPlan, err := CompileStmt(updStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt update failed: %v", err)
+	}
+	updExplain := updPlan.FormatExplain()
+	for _, want := range []string{
+		`db.users.updateMany({"name":"Alice"}`,
+		`"$set":{"role":"senior"}`,
+		`"$inc":{"age":1,"credits":-5}`,
+	} {
+		if !strings.Contains(updExplain, want) {
+			t.Fatalf("expected %q in update explain:\n%s", want, updExplain)
+		}
+	}
+
+	// DELETE without WHERE is blocked by default
+	noWhereDel, err := ParseStmt(`DELETE FROM users`)
+	if err != nil {
+		t.Fatalf("ParseStmt delete failed: %v", err)
+	}
+	if _, err := CompileStmt(noWhereDel); err == nil || !strings.Contains(err.Error(), "WHERE 1 = 1") {
+		t.Fatalf("expected no-WHERE guard error, got: %v", err)
+	}
+
+	// DELETE with WHERE 1 = 1 compiles to empty filter {}
+	allDel, err := ParseStmt(`DELETE FROM users WHERE 1 = 1`)
+	if err != nil {
+		t.Fatalf("ParseStmt delete all failed: %v", err)
+	}
+	allDelPlan, err := CompileStmt(allDel)
+	if err != nil {
+		t.Fatalf("CompileStmt delete all failed: %v", err)
+	}
+	if allDelPlan.FormatExplain() != "db.users.deleteMany({})" {
+		t.Fatalf("unexpected delete all explain: %s", allDelPlan.FormatExplain())
 	}
 }

@@ -167,6 +167,17 @@ ORDER BY o.amount DESC;
 -- 预览生成的 MongoDB Find / Pipeline（在 --nodb 离线模式下也可用）
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 
+-- DML 写入与修改：INSERT（单/多行、嵌套字段、ObjectId/ISODate）、UPDATE（$set/$inc）、DELETE
+INSERT INTO users (name, age, profile.city, createdAt)
+VALUES ('Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')),
+       ('Bob', 24, 'Shanghai', ISODate());
+
+UPDATE users SET profile.city = 'Shenzhen', age = age + 1 WHERE name = 'Alice';
+
+-- 安全保护：不带 WHERE 的 UPDATE / DELETE 默认拦截，全表操作需显式指定 WHERE 1 = 1
+DELETE FROM users WHERE age < 18;
+EXPLAIN DELETE FROM users WHERE 1 = 1;
+
 -- 在表格（默认）与 JSON 视图间切换
 \format json
 \format table

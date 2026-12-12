@@ -24,6 +24,8 @@ const (
 	tokLte       // <=
 	tokGt        // >
 	tokGte       // >=
+	tokPlus      // +
+	tokMinus     // -
 )
 
 type token struct {
@@ -33,8 +35,9 @@ type token struct {
 }
 
 type lexer struct {
-	src string
-	pos int
+	src      string
+	pos      int
+	lastKind tokenKind
 }
 
 func tokenize(src string) ([]token, error) {
@@ -45,6 +48,7 @@ func tokenize(src string) ([]token, error) {
 		if err != nil {
 			return nil, err
 		}
+		l.lastKind = tok.kind
 		tokens = append(tokens, tok)
 		if tok.kind == tokEOF {
 			break
@@ -108,6 +112,9 @@ func (l *lexer) next() (token, error) {
 	case ';':
 		l.pos++
 		return token{kind: tokSemicolon, lit: ";", pos: start}, nil
+	case '+':
+		l.pos++
+		return token{kind: tokPlus, lit: "+", pos: start}, nil
 	case '=':
 		l.pos++
 		return token{kind: tokEq, lit: "=", pos: start}, nil
@@ -143,8 +150,17 @@ func (l *lexer) next() (token, error) {
 		return l.readQuotedIdent(c)
 	}
 
-	// Signed or unsigned number literal.
-	if isDigit(c) || (c == '-' && l.pos+1 < len(l.src) && isDigit(l.src[l.pos+1])) {
+	// Distinguish binary minus (after ident/number/rparen) from negative number literal.
+	if c == '-' {
+		isBinary := l.lastKind == tokIdent || l.lastKind == tokNumber || l.lastKind == tokRParen
+		if !isBinary && l.pos+1 < len(l.src) && isDigit(l.src[l.pos+1]) {
+			return l.readNumber(), nil
+		}
+		l.pos++
+		return token{kind: tokMinus, lit: "-", pos: start}, nil
+	}
+
+	if isDigit(c) {
 		return l.readNumber(), nil
 	}
 
@@ -157,7 +173,7 @@ func (l *lexer) next() (token, error) {
 
 func (l *lexer) readString(quote byte) (token, error) {
 	start := l.pos
-	l.pos++ // skip opening quote
+	l.pos++
 	var sb strings.Builder
 	for l.pos < len(l.src) {
 		c := l.src[l.pos]
@@ -179,7 +195,6 @@ func (l *lexer) readString(quote byte) (token, error) {
 			continue
 		}
 		if c == quote {
-			// SQL standard escaped quote: ''
 			if l.pos+1 < len(l.src) && l.src[l.pos+1] == quote {
 				sb.WriteByte(quote)
 				l.pos += 2

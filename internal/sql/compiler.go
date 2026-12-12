@@ -8,20 +8,23 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// PlanKind indicates whether a SQL statement compiles to a Find query or an Aggregation Pipeline.
+// PlanKind indicates the compiled MongoDB operation for a SQL statement.
 type PlanKind string
 
 const (
 	PlanFind      PlanKind = "find"
 	PlanAggregate PlanKind = "aggregate"
+	PlanInsert    PlanKind = "insert"
+	PlanUpdate    PlanKind = "update"
+	PlanDelete    PlanKind = "delete"
 )
 
-// Plan is the compiled MongoDB execution plan for a SQL SELECT statement.
+// Plan is the compiled MongoDB execution plan for a SQL statement.
 type Plan struct {
 	Kind       PlanKind
 	Collection string
 
-	// Find fields (when Kind == PlanFind).
+	// Find / Update / Delete filter.
 	Filter     bson.D
 	Projection bson.D
 	Sort       bson.D
@@ -31,8 +34,28 @@ type Plan struct {
 	// Aggregate fields (when Kind == PlanAggregate).
 	Pipeline []bson.D
 
+	// DML fields (when Kind == PlanInsert or PlanUpdate).
+	Documents []bson.D
+	Update    bson.D
+
 	// Columns holds the preferred column order for table rendering (empty for SELECT *).
 	Columns []string
+}
+
+// CompileStmt compiles any parsed SQL Statement (SELECT, INSERT, UPDATE, DELETE) into a Plan.
+func CompileStmt(stmt Statement) (*Plan, error) {
+	switch s := stmt.(type) {
+	case *SelectStmt:
+		return Compile(s)
+	case *InsertStmt:
+		return compileInsert(s)
+	case *UpdateStmt:
+		return compileUpdate(s)
+	case *DeleteStmt:
+		return compileDelete(s)
+	default:
+		return nil, fmt.Errorf("unsupported SQL statement type %T", stmt)
+	}
 }
 
 // Compile compiles a parsed SelectStmt into a MongoDB execution Plan.
@@ -57,9 +80,139 @@ func Compile(stmt *SelectStmt) (*Plan, error) {
 	return c.compileFind()
 }
 
+func compileInsert(stmt *InsertStmt) (*Plan, error) {
+	if len(stmt.Rows) == 0 {
+		return nil, fmt.Errorf("INSERT requires at least one row")
+	}
+	docs := make([]bson.D, 0, len(stmt.Rows))
+	for _, row := range stmt.Rows {
+		doc := bson.D{}
+		for i, col := range stmt.Columns {
+			lit, ok := row[i].(*LiteralExpr)
+			if !ok {
+				return nil, fmt.Errorf("INSERT value for column %q must be a literal", col)
+			}
+			doc = setNestedField(doc, col, lit.Value)
+		}
+		docs = append(docs, doc)
+	}
+	return &Plan{
+		Kind:       PlanInsert,
+		Collection: stmt.Collection,
+		Documents:  docs,
+	}, nil
+}
+
+func setNestedField(doc bson.D, path string, val any) bson.D {
+	parts := strings.Split(path, ".")
+	if len(parts) == 1 {
+		for i := range doc {
+			if doc[i].Key == path {
+				doc[i].Value = val
+				return doc
+			}
+		}
+		return append(doc, bson.E{Key: path, Value: val})
+	}
+	head, rest := parts[0], strings.Join(parts[1:], ".")
+	for i := range doc {
+		if doc[i].Key == head {
+			sub, _ := doc[i].Value.(bson.D)
+			doc[i].Value = setNestedField(sub, rest, val)
+			return doc
+		}
+	}
+	return append(doc, bson.E{Key: head, Value: setNestedField(bson.D{}, rest, val)})
+}
+
+func compileUpdate(stmt *UpdateStmt) (*Plan, error) {
+	if stmt.Where == nil {
+		return nil, fmt.Errorf("refusing to execute UPDATE without WHERE clause (add WHERE 1 = 1 to update all documents)")
+	}
+	c := &compiler{baseAliases: map[string]bool{stmt.Collection: true}}
+	filter, err := c.compileFilter(stmt.Where, c.resolveField)
+	if err != nil {
+		return nil, err
+	}
+
+	var setDoc, incDoc bson.D
+	for _, a := range stmt.Assignments {
+		field := c.resolveField(a.Field)
+		switch val := a.Value.(type) {
+		case *LiteralExpr:
+			setDoc = append(setDoc, bson.E{Key: field, Value: val.Value})
+		case *ArithExpr:
+			lhs, ok1 := val.Left.(*IdentExpr)
+			rhs, ok2 := val.Right.(*LiteralExpr)
+			if !ok1 || !ok2 || c.resolveField(lhs.Name) != field {
+				return nil, fmt.Errorf("UPDATE arithmetic for %q only supports '%s = %s +/- <number>'", field, field, field)
+			}
+			delta, err := signedNumber(rhs.Value, val.Op == "-")
+			if err != nil {
+				return nil, fmt.Errorf("UPDATE %q: %w", field, err)
+			}
+			incDoc = append(incDoc, bson.E{Key: field, Value: delta})
+		default:
+			return nil, fmt.Errorf("unsupported UPDATE SET expression for %q", field)
+		}
+	}
+
+	updateDoc := bson.D{}
+	if len(setDoc) > 0 {
+		updateDoc = append(updateDoc, bson.E{Key: "$set", Value: setDoc})
+	}
+	if len(incDoc) > 0 {
+		updateDoc = append(updateDoc, bson.E{Key: "$inc", Value: incDoc})
+	}
+	if len(updateDoc) == 0 {
+		return nil, fmt.Errorf("UPDATE requires at least one SET assignment")
+	}
+
+	return &Plan{
+		Kind:       PlanUpdate,
+		Collection: stmt.Collection,
+		Filter:     filter,
+		Update:     updateDoc,
+	}, nil
+}
+
+func signedNumber(v any, negate bool) (any, error) {
+	switch n := v.(type) {
+	case int64:
+		if negate {
+			return -n, nil
+		}
+		return n, nil
+	case float64:
+		if negate {
+			return -n, nil
+		}
+		return n, nil
+	default:
+		return nil, fmt.Errorf("increment operand must be a number")
+	}
+}
+
+func compileDelete(stmt *DeleteStmt) (*Plan, error) {
+	if stmt.Where == nil {
+		return nil, fmt.Errorf("refusing to execute DELETE without WHERE clause (add WHERE 1 = 1 to delete all documents)")
+	}
+	c := &compiler{baseAliases: map[string]bool{stmt.Collection: true}}
+	filter, err := c.compileFilter(stmt.Where, c.resolveField)
+	if err != nil {
+		return nil, err
+	}
+	return &Plan{
+		Kind:       PlanDelete,
+		Collection: stmt.Collection,
+		Filter:     filter,
+	}, nil
+}
+
 // FormatExplain renders the compiled plan as a copy-pasteable mongosh command.
 func (p *Plan) FormatExplain() string {
-	if p.Kind == PlanFind {
+	switch p.Kind {
+	case PlanFind:
 		var sb strings.Builder
 		filterJSON := mustExtJSON(p.Filter)
 		sb.WriteString(fmt.Sprintf("db.%s.find(%s", p.Collection, filterJSON))
@@ -77,25 +230,48 @@ func (p *Plan) FormatExplain() string {
 			sb.WriteString(fmt.Sprintf(".limit(%d)", *p.Limit))
 		}
 		return sb.String()
-	}
 
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("db.%s.aggregate([\n", p.Collection))
-	for i, stage := range p.Pipeline {
-		b, err := bson.MarshalExtJSONIndent(stage, false, false, "  ", "  ")
-		if err != nil {
-			sb.WriteString("  " + fmt.Sprintf("%v", stage))
-		} else {
-			sb.WriteString("  ")
-			sb.Write(b)
+	case PlanInsert:
+		if len(p.Documents) == 1 {
+			return fmt.Sprintf("db.%s.insertOne(%s)", p.Collection, mustExtJSON(p.Documents[0]))
 		}
-		if i < len(p.Pipeline)-1 {
-			sb.WriteByte(',')
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("db.%s.insertMany([\n", p.Collection))
+		for i, doc := range p.Documents {
+			sb.WriteString("  " + mustExtJSON(doc))
+			if i < len(p.Documents)-1 {
+				sb.WriteByte(',')
+			}
+			sb.WriteByte('\n')
 		}
-		sb.WriteByte('\n')
+		sb.WriteString("])")
+		return sb.String()
+
+	case PlanUpdate:
+		return fmt.Sprintf("db.%s.updateMany(%s, %s)", p.Collection, mustExtJSON(p.Filter), mustExtJSON(p.Update))
+
+	case PlanDelete:
+		return fmt.Sprintf("db.%s.deleteMany(%s)", p.Collection, mustExtJSON(p.Filter))
+
+	default:
+		var sb strings.Builder
+		sb.WriteString(fmt.Sprintf("db.%s.aggregate([\n", p.Collection))
+		for i, stage := range p.Pipeline {
+			b, err := bson.MarshalExtJSONIndent(stage, false, false, "  ", "  ")
+			if err != nil {
+				sb.WriteString("  " + fmt.Sprintf("%v", stage))
+			} else {
+				sb.WriteString("  ")
+				sb.Write(b)
+			}
+			if i < len(p.Pipeline)-1 {
+				sb.WriteByte(',')
+			}
+			sb.WriteByte('\n')
+		}
+		sb.WriteString("])")
+		return sb.String()
 	}
-	sb.WriteString("])")
-	return sb.String()
 }
 
 func mustExtJSON(doc bson.D) string {
@@ -753,6 +929,12 @@ func (c *compiler) compileHavingFilter(expr Expr, resolve func(string) string, a
 			}
 			return bson.D{{Key: "$or", Value: bson.A{l, r}}}, nil
 		case "=", "!=", "<", "<=", ">", ">=":
+			// Allow explicit match-all predicates such as WHERE 1 = 1.
+			if lLit, okL := node.Left.(*LiteralExpr); okL {
+				if rLit, okR := node.Right.(*LiteralExpr); okR && node.Op == "=" && lLit.Value == rLit.Value {
+					return bson.D{}, nil
+				}
+			}
 			field, err := resolveLHS(node.Left)
 			if err != nil {
 				return nil, err
@@ -854,6 +1036,11 @@ func (c *compiler) compileHavingFilter(expr Expr, resolve func(string) string, a
 			return bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: nil}}}}, nil
 		}
 		return bson.D{{Key: field, Value: nil}}, nil
+
+	case *LiteralExpr:
+		if b, ok := node.Value.(bool); ok && b {
+			return bson.D{}, nil
+		}
 	}
 
 	return nil, fmt.Errorf("unsupported filter expression")

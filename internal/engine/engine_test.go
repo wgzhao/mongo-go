@@ -123,4 +123,16 @@ func TestSQLExplainAndFormatInNoDB(t *testing.T) {
 	if !strings.Contains(buf.String(), "SQL output format set to table") {
 		t.Fatalf("unexpected \\format table output:\n%s", buf.String())
 	}
+
+	buf.Reset()
+	if _, err := eng.Eval(`EXPLAIN UPDATE users SET age = age + 1 WHERE name = 'Alice'`); err != nil {
+		t.Fatalf("EXPLAIN UPDATE failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), `db.users.updateMany({"name":"Alice"}, {"$inc":{"age":1}})`) {
+		t.Fatalf("unexpected EXPLAIN UPDATE output:\n%s", buf.String())
+	}
+
+	if _, err := eng.Eval(`DELETE FROM users`); err == nil || !strings.Contains(err.Error(), "WHERE 1 = 1") {
+		t.Fatalf("expected DELETE without WHERE to be rejected, got err=%v", err)
+	}
 }

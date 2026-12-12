@@ -354,3 +354,43 @@ func TestIntegrationSQLQueries(t *testing.T) {
 	}
 	mustEval(t, eng, buf, `\format table`)
 }
+
+func TestIntegrationSQLDML(t *testing.T) {
+	_, eng, buf, _ := setupIntegrationEngine(t)
+
+	// 1. Multi-row INSERT with nested field and ISODate
+	out := mustEval(t, eng, buf, `INSERT INTO dml_users (_id, name, age, profile.city, createdAt) VALUES (1, 'Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')), (2, 'Bob', 22, 'Shanghai', ISODate('2026-01-03T00:00:00Z'))`)
+	if !strings.Contains(out, "insertedCount: 2") {
+		t.Fatalf("expected insertedCount: 2, got:\n%s", out)
+	}
+
+	// 2. UPDATE with $set and $inc
+	out = mustEval(t, eng, buf, `UPDATE dml_users SET profile.city = 'Shenzhen', age = age + 2 WHERE name = 'Alice'`)
+	if !strings.Contains(out, "modifiedCount: 1") {
+		t.Fatalf("expected modifiedCount: 1, got:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `SELECT name, age, profile.city FROM dml_users WHERE _id = 1`)
+	if !strings.Contains(out, "| 30") || !strings.Contains(out, "| Shenzhen") {
+		t.Fatalf("unexpected updated row:\n%s", out)
+	}
+
+	// 3. UPDATE / DELETE without WHERE is blocked by default
+	if _, err := eng.Eval(`UPDATE dml_users SET age = 99`); err == nil {
+		t.Fatal("expected UPDATE without WHERE to fail")
+	}
+	if _, err := eng.Eval(`DELETE FROM dml_users`); err == nil {
+		t.Fatal("expected DELETE without WHERE to fail")
+	}
+
+	// 4. Targeted DELETE
+	out = mustEval(t, eng, buf, `DELETE FROM dml_users WHERE age < 25`)
+	if !strings.Contains(out, "deletedCount: 1") {
+		t.Fatalf("expected deletedCount: 1, got:\n%s", out)
+	}
+
+	// 5. Explicit full-collection DELETE with WHERE 1 = 1
+	out = mustEval(t, eng, buf, `DELETE FROM dml_users WHERE 1 = 1`)
+	if !strings.Contains(out, "deletedCount: 1") {
+		t.Fatalf("expected deletedCount: 1 on remaining row, got:\n%s", out)
+	}
+}

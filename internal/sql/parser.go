@@ -4,9 +4,13 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
-// IsSQLQuery reports whether input looks like a SELECT or EXPLAIN SELECT statement.
+// IsSQLQuery reports whether input looks like a supported SQL statement
+// (SELECT, INSERT, UPDATE, DELETE, or EXPLAIN followed by one of them).
 func IsSQLQuery(input string) bool {
 	s := strings.TrimSpace(input)
 	for {
@@ -30,27 +34,73 @@ func IsSQLQuery(input string) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	first := strings.ToUpper(fields[0])
-	if first == "SELECT" {
+	isVerb := func(w string) bool {
+		switch strings.ToUpper(w) {
+		case "SELECT", "INSERT", "UPDATE", "DELETE":
+			return true
+		}
+		return false
+	}
+	if isVerb(fields[0]) {
+		// Guard against JS expressions like `delete obj.x` vs `DELETE FROM coll`.
+		if strings.EqualFold(fields[0], "DELETE") {
+			return len(fields) >= 2 && strings.EqualFold(fields[1], "FROM")
+		}
+		// Guard against JS identifiers like `update(...)` vs `UPDATE coll SET ...`.
+		if strings.EqualFold(fields[0], "UPDATE") {
+			return len(fields) >= 3 && !strings.Contains(fields[0], "(") && !strings.HasPrefix(fields[1], "(")
+		}
+		// Guard against `insert(...)` vs `INSERT INTO coll ...`.
+		if strings.EqualFold(fields[0], "INSERT") {
+			return len(fields) >= 2 && strings.EqualFold(fields[1], "INTO")
+		}
 		return true
 	}
-	if first == "EXPLAIN" && len(fields) >= 2 && strings.ToUpper(fields[1]) == "SELECT" {
+	if strings.EqualFold(fields[0], "EXPLAIN") && len(fields) >= 2 && isVerb(fields[1]) {
 		return true
 	}
 	return false
 }
 
-// Parse parses a SQL SELECT (or EXPLAIN SELECT) query into a SelectStmt AST.
-func Parse(input string) (*SelectStmt, error) {
+// ParseStmt parses a SQL SELECT, INSERT, UPDATE, or DELETE statement (with optional EXPLAIN).
+func ParseStmt(input string) (Statement, error) {
 	tokens, err := tokenize(input)
 	if err != nil {
 		return nil, err
 	}
 	p := &parser{tokens: tokens}
-	stmt, err := p.parseSelectStmt()
-	if err != nil {
-		return nil, err
+	explain := p.matchKeyword("EXPLAIN")
+
+	var stmt Statement
+	switch {
+	case p.isKeyword("SELECT"):
+		s, err := p.parseSelectStmt(explain)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
+	case p.isKeyword("INSERT"):
+		s, err := p.parseInsertStmt(explain)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
+	case p.isKeyword("UPDATE"):
+		s, err := p.parseUpdateStmt(explain)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
+	case p.isKeyword("DELETE"):
+		s, err := p.parseDeleteStmt(explain)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
+	default:
+		return nil, fmt.Errorf("expected SELECT, INSERT, UPDATE, or DELETE, got %q at position %d", p.cur().lit, p.cur().pos)
 	}
+
 	for p.cur().kind == tokSemicolon {
 		p.advance()
 	}
@@ -58,6 +108,19 @@ func Parse(input string) (*SelectStmt, error) {
 		return nil, fmt.Errorf("unexpected token %q at position %d", p.cur().lit, p.cur().pos)
 	}
 	return stmt, nil
+}
+
+// Parse parses a SQL SELECT (or EXPLAIN SELECT) query into a SelectStmt AST.
+func Parse(input string) (*SelectStmt, error) {
+	stmt, err := ParseStmt(input)
+	if err != nil {
+		return nil, err
+	}
+	sel, ok := stmt.(*SelectStmt)
+	if !ok {
+		return nil, fmt.Errorf("expected SELECT statement")
+	}
+	return sel, nil
 }
 
 type parser struct {
@@ -112,13 +175,11 @@ var reservedClauseKeywords = map[string]bool{
 	"ORDER": true, "LIMIT": true, "OFFSET": true,
 	"JOIN": true, "INNER": true, "LEFT": true, "RIGHT": true, "OUTER": true, "ON": true,
 	"AND": true, "OR": true, "ASC": true, "DESC": true,
+	"SET": true, "VALUES": true, "INTO": true,
 }
 
-func (p *parser) parseSelectStmt() (*SelectStmt, error) {
-	stmt := &SelectStmt{}
-	if p.matchKeyword("EXPLAIN") {
-		stmt.Explain = true
-	}
+func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
+	stmt := &SelectStmt{Explain: explain}
 	if err := p.expectKeyword("SELECT"); err != nil {
 		return nil, err
 	}
@@ -234,6 +295,163 @@ func (p *parser) parseSelectStmt() (*SelectStmt, error) {
 	}
 
 	return stmt, nil
+}
+
+func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
+	stmt := &InsertStmt{Explain: explain}
+	if err := p.expectKeyword("INSERT"); err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword("INTO"); err != nil {
+		return nil, err
+	}
+	if p.cur().kind != tokIdent {
+		return nil, fmt.Errorf("expected collection name after INSERT INTO, got %q", p.cur().lit)
+	}
+	stmt.Collection = p.advance().lit
+
+	if p.cur().kind != tokLParen {
+		return nil, fmt.Errorf("expected '(' for column list in INSERT INTO %s, got %q", stmt.Collection, p.cur().lit)
+	}
+	p.advance()
+	for {
+		if p.cur().kind != tokIdent {
+			return nil, fmt.Errorf("expected column name in INSERT column list, got %q", p.cur().lit)
+		}
+		stmt.Columns = append(stmt.Columns, p.advance().lit)
+		if p.cur().kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	if p.cur().kind != tokRParen {
+		return nil, fmt.Errorf("expected ')' after INSERT column list, got %q", p.cur().lit)
+	}
+	p.advance()
+
+	if err := p.expectKeyword("VALUES"); err != nil {
+		return nil, err
+	}
+
+	for {
+		if p.cur().kind != tokLParen {
+			return nil, fmt.Errorf("expected '(' for VALUES tuple, got %q", p.cur().lit)
+		}
+		p.advance()
+		var row []Expr
+		for {
+			val, err := p.parsePrimaryExpr()
+			if err != nil {
+				return nil, err
+			}
+			row = append(row, val)
+			if p.cur().kind != tokComma {
+				break
+			}
+			p.advance()
+		}
+		if p.cur().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')' after VALUES tuple, got %q", p.cur().lit)
+		}
+		p.advance()
+
+		if len(row) != len(stmt.Columns) {
+			return nil, fmt.Errorf("INSERT column count (%d) does not match value count (%d)", len(stmt.Columns), len(row))
+		}
+		stmt.Rows = append(stmt.Rows, row)
+
+		if p.cur().kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+
+	return stmt, nil
+}
+
+func (p *parser) parseUpdateStmt(explain bool) (*UpdateStmt, error) {
+	stmt := &UpdateStmt{Explain: explain}
+	if err := p.expectKeyword("UPDATE"); err != nil {
+		return nil, err
+	}
+	if p.cur().kind != tokIdent {
+		return nil, fmt.Errorf("expected collection name after UPDATE, got %q", p.cur().lit)
+	}
+	stmt.Collection = p.advance().lit
+
+	if err := p.expectKeyword("SET"); err != nil {
+		return nil, err
+	}
+
+	for {
+		if p.cur().kind != tokIdent {
+			return nil, fmt.Errorf("expected field name in UPDATE SET, got %q", p.cur().lit)
+		}
+		field := p.advance().lit
+		if p.cur().kind != tokEq {
+			return nil, fmt.Errorf("expected '=' after field %q in UPDATE SET, got %q", field, p.cur().lit)
+		}
+		p.advance()
+		val, err := p.parseValueExpr()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Assignments = append(stmt.Assignments, Assignment{Field: field, Value: val})
+		if p.cur().kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+
+	if p.matchKeyword("WHERE") {
+		whereExpr, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Where = whereExpr
+	}
+
+	return stmt, nil
+}
+
+func (p *parser) parseDeleteStmt(explain bool) (*DeleteStmt, error) {
+	stmt := &DeleteStmt{Explain: explain}
+	if err := p.expectKeyword("DELETE"); err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword("FROM"); err != nil {
+		return nil, err
+	}
+	if p.cur().kind != tokIdent {
+		return nil, fmt.Errorf("expected collection name after DELETE FROM, got %q", p.cur().lit)
+	}
+	stmt.Collection = p.advance().lit
+
+	if p.matchKeyword("WHERE") {
+		whereExpr, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		stmt.Where = whereExpr
+	}
+
+	return stmt, nil
+}
+
+func (p *parser) parseValueExpr() (Expr, error) {
+	left, err := p.parsePrimaryExpr()
+	if err != nil {
+		return nil, err
+	}
+	if p.cur().kind == tokPlus || p.cur().kind == tokMinus {
+		op := p.advance().lit
+		right, err := p.parsePrimaryExpr()
+		if err != nil {
+			return nil, err
+		}
+		return &ArithExpr{Op: op, Left: left, Right: right}, nil
+	}
+	return left, nil
 }
 
 func (p *parser) parseNonNegInt(label string) (int64, error) {
@@ -554,6 +772,47 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 		if p.peek(1).kind == tokLParen {
 			fnName := strings.ToUpper(p.advance().lit)
 			p.advance() // consume '('
+
+			// BSON helper literal constructors: ObjectId(...) and ISODate(...)
+			if fnName == "OBJECTID" {
+				if p.cur().kind == tokRParen {
+					p.advance()
+					return &LiteralExpr{Value: bson.NewObjectID()}, nil
+				}
+				if p.cur().kind != tokString {
+					return nil, fmt.Errorf("ObjectId() requires a hex string literal")
+				}
+				hexStr := p.advance().lit
+				if p.cur().kind != tokRParen {
+					return nil, fmt.Errorf("expected ')' in ObjectId(), got %q", p.cur().lit)
+				}
+				p.advance()
+				oid, err := bson.ObjectIDFromHex(hexStr)
+				if err != nil {
+					return nil, fmt.Errorf("invalid ObjectId %q: %w", hexStr, err)
+				}
+				return &LiteralExpr{Value: oid}, nil
+			}
+			if fnName == "ISODATE" {
+				if p.cur().kind == tokRParen {
+					p.advance()
+					return &LiteralExpr{Value: bson.NewDateTimeFromTime(time.Now().UTC())}, nil
+				}
+				if p.cur().kind != tokString {
+					return nil, fmt.Errorf("ISODate() requires an ISO-8601 string literal")
+				}
+				raw := p.advance().lit
+				if p.cur().kind != tokRParen {
+					return nil, fmt.Errorf("expected ')' in ISODate(), got %q", p.cur().lit)
+				}
+				p.advance()
+				t, err := parseISODate(raw)
+				if err != nil {
+					return nil, fmt.Errorf("invalid ISODate %q: %w", raw, err)
+				}
+				return &LiteralExpr{Value: bson.NewDateTimeFromTime(t)}, nil
+			}
+
 			fn := &FuncExpr{Name: fnName}
 			if p.cur().kind == tokStar {
 				p.advance()
@@ -579,4 +838,19 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 	default:
 		return nil, fmt.Errorf("unexpected token %q at position %d", tok.lit, tok.pos)
 	}
+}
+
+func parseISODate(s string) (time.Time, error) {
+	for _, layout := range []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02",
+	} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognized ISO-8601 date format")
 }
