@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
+### Highlights
+
+- **SQL DML Support (`INSERT`, `UPDATE`, `DELETE`)**: Write, modify, and delete MongoDB documents using familiar SQL statements directly in the shell, protected by a default no-`WHERE` safety guard and smart `_id` `ObjectId` auto-coercion.
+
+### Added
+
+- **SQL DML Statements (`internal/sql/`, `internal/engine/`)**:
+  - `INSERT INTO <coll> (col1, ...) VALUES (...), (...)`: Supports single-row (`insertOne`) and multi-row (`insertMany`) inserts, nested dotted paths (e.g. `profile.city`), and `ObjectId()` / `ISODate()` literal constructors.
+  - `UPDATE <coll> SET col = val, count = count + 1 WHERE ...`: Compiles literal assignments to `$set` and `col = col +/- <number>` arithmetic to `$inc` via `updateMany`.
+  - `DELETE FROM <coll> WHERE ...`: Compiles filtered deletes to `deleteMany`.
+  - `EXPLAIN INSERT / UPDATE / DELETE`: Prints copy-pasteable `mongosh` write commands (`insertOne`, `insertMany`, `updateMany`, `deleteMany`) without executing them (also works offline in `--nodb` mode).
+- **Default No-`WHERE` Safety Guard**:
+  - Blocks `UPDATE` and `DELETE` statements without a `WHERE` clause by default to prevent accidental full-collection modifications or deletions.
+  - Explicit full-collection operations remain possible with `WHERE 1 = 1` or `WHERE true`.
+- **Smart `WHERE _id` `ObjectId` Auto-Coercion & Warning**:
+  - Automatically converts bare 24-character hex strings in `WHERE _id` (and `._id`) predicates (`=`, `!=`, `IN`, `NOT IN`) to `bson.ObjectID`, printing a warning after the query result (or to `stderr` in `--json=relaxed|canonical` mode) reminding users to wrap with `ObjectId('...')`.
+  - Leaves non-24-hex strings, numeric `_id`s, non-`_id` fields, and explicit `ObjectId('...')` untouched with zero warnings.
+- **REPL & Docs**:
+  - Updated `help`, Tab completion (`INSERT`, `UPDATE`, `DELETE`), and SQL DML / `ObjectId` examples in `README.md` and `README_zh.md`.
+
 ## [0.2.0] - 2026-12-12
 
 ### Highlights
