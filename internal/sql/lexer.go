@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 type tokenKind int
@@ -164,11 +165,12 @@ func (l *lexer) next() (token, error) {
 		return l.readNumber(), nil
 	}
 
-	if isIdentStart(c) {
+	r, _ := utf8.DecodeRuneInString(l.src[l.pos:])
+	if isIdentStart(r) {
 		return l.readIdent(), nil
 	}
 
-	return token{}, fmt.Errorf("unexpected character %q at position %d", c, start)
+	return token{}, fmt.Errorf("unexpected character %q at position %d", r, start)
 }
 
 func (l *lexer) readString(quote byte) (token, error) {
@@ -248,9 +250,9 @@ func (l *lexer) readNumber() token {
 func (l *lexer) readIdent() token {
 	start := l.pos
 	for l.pos < len(l.src) {
-		c := l.src[l.pos]
-		if isIdentPart(c) || c == '.' {
-			l.pos++
+		r, size := utf8.DecodeRuneInString(l.src[l.pos:])
+		if isIdentPart(r) || r == '.' {
+			l.pos += size
 		} else {
 			break
 		}
@@ -262,10 +264,10 @@ func isDigit(c byte) bool {
 	return c >= '0' && c <= '9'
 }
 
-func isIdentStart(c byte) bool {
-	return c == '_' || c == '$' || unicode.IsLetter(rune(c))
+func isIdentStart(r rune) bool {
+	return r == '_' || r == '$' || unicode.IsLetter(r)
 }
 
-func isIdentPart(c byte) bool {
-	return isIdentStart(c) || isDigit(c)
+func isIdentPart(r rune) bool {
+	return isIdentStart(r) || unicode.IsDigit(r)
 }

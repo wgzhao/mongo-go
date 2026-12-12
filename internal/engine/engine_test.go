@@ -3,6 +3,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,6 +24,10 @@ func TestIsIncomplete(t *testing.T) {
 		{`// comment with { open brace`, false},
 		{`/* block comment with ( */ db.stats()`, false},
 		{`/* unclosed block comment`, true},
+		{"SELECT name, age", true},
+		{"SELECT name, age\nFROM users", true},
+		{"SELECT name, age\nFROM users;", false},
+		{"SELECT name, age FROM users", false},
 	}
 	for _, tc := range cases {
 		if got := IsIncomplete(tc.code); got != tc.want {
@@ -134,5 +140,48 @@ func TestSQLExplainAndFormatInNoDB(t *testing.T) {
 
 	if _, err := eng.Eval(`DELETE FROM users`); err == nil || !strings.Contains(err.Error(), "WHERE 1 = 1") {
 		t.Fatalf("expected DELETE without WHERE to be rejected, got err=%v", err)
+	}
+
+	// EvalFile executes multi-line .sql scripts through the SQL engine.
+	sqlFile := filepath.Join(t.TempDir(), "query.sql")
+	if err := os.WriteFile(sqlFile, []byte("-- comment\nEXPLAIN SELECT name\nFROM users\nWHERE age > 25;\n"), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	buf.Reset()
+	if err := eng.EvalFile(sqlFile); err != nil {
+		t.Fatalf("EvalFile(.sql) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), `db.users.find({"age":{"$gt":25}}`) {
+		t.Fatalf("unexpected EvalFile(.sql) output:\n%s", buf.String())
+	}
+
+	// EvalFile on .js starting with bare `select = 1;` must execute as JS.
+	jsFile := filepath.Join(t.TempDir(), "leading-select.js")
+	if err := os.WriteFile(jsFile, []byte("select = 1;\nprint(\"JS_OK=\" + select);\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(.js): %v", err)
+	}
+	buf.Reset()
+	if err := eng.EvalFile(jsFile); err != nil {
+		t.Fatalf("EvalFile(.js) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "JS_OK=1") {
+		t.Fatalf("expected JS_OK=1, got:\n%s", buf.String())
+	}
+
+	// EvalFile on .sql with trailing comment and comment-only .sql must succeed cleanly.
+	trailingSQL := filepath.Join(t.TempDir(), "trailing.sql")
+	if err := os.WriteFile(trailingSQL, []byte("EXPLAIN SELECT name FROM users WHERE _id = 1; -- trailing note\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(trailing.sql): %v", err)
+	}
+	buf.Reset()
+	if err := eng.EvalFile(trailingSQL); err != nil {
+		t.Fatalf("EvalFile(trailing.sql) failed: %v", err)
+	}
+	commentOnlySQL := filepath.Join(t.TempDir(), "comments.sql")
+	if err := os.WriteFile(commentOnlySQL, []byte("-- just a comment\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(comments.sql): %v", err)
+	}
+	if err := eng.EvalFile(commentOnlySQL); err != nil {
+		t.Fatalf("EvalFile(comments.sql) failed: %v", err)
 	}
 }

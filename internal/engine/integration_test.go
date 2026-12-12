@@ -346,11 +346,11 @@ func TestIntegrationSQLQueries(t *testing.T) {
 		t.Fatalf("unexpected EXPLAIN SQL output:\n%s", out)
 	}
 
-	// 6. Toggle JSON format
+	// 6. Toggle JSON format (strict Extended JSON)
 	mustEval(t, eng, buf, `\format json`)
 	out = mustEval(t, eng, buf, `SELECT name FROM sql_users WHERE _id = 1`)
-	if !strings.Contains(out, "name: 'Alice'") {
-		t.Fatalf("expected JSON/pretty output after \\format json, got:\n%s", out)
+	if !strings.Contains(out, `"name": "Alice"`) {
+		t.Fatalf("expected strict JSON output after \\format json, got:\n%s", out)
 	}
 	mustEval(t, eng, buf, `\format table`)
 }
