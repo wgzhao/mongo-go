@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,7 +17,9 @@ import (
 // preserve exact BSON types (ObjectId, ISODate, NumberInt, NumberLong, Decimal128, etc.).
 const bsonMarkerKey = "__mongo_go_bson__"
 
-// bsonBox wraps Go scalar values (such as int32) in a struct so Goja preserves
+const maxSafeJSInt = int64(9007199254740991)
+
+// bsonBox wraps Go scalar values (such as int32 and int64) in a struct so Goja preserves
 // their exact Go type instead of coercing them into JS number primitives.
 type bsonBox struct {
 	val any
@@ -25,8 +28,8 @@ type bsonBox struct {
 // RegisterHelpers registers MongoDB Shell BSON helper constructors in the Goja runtime:
 // ObjectId, ISODate, NumberInt, NumberLong, NumberDecimal / Decimal128, UUID, BinData, Timestamp.
 func RegisterHelpers(vm *goja.Runtime) {
-	// ObjectId([hex])
-	_ = vm.Set("ObjectId", func(call goja.FunctionCall) goja.Value {
+	// ObjectId([hex]) with static ObjectId.isValid(val)
+	oidFn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) == 0 || goja.IsUndefined(call.Arguments[0]) {
 			return WrapBSON(vm, bson.NewObjectID())
 		}
@@ -36,7 +39,22 @@ func RegisterHelpers(vm *goja.Runtime) {
 			panic(vm.NewTypeError("invalid ObjectId hex %q: %v", hexStr, err))
 		}
 		return WrapBSON(vm, oid)
+	}).(*goja.Object)
+	_ = oidFn.Set("isValid", func(call goja.FunctionCall) goja.Value {
+		if len(call.Arguments) == 0 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
+			return vm.ToValue(false)
+		}
+		switch v := JSToBSON(vm, call.Arguments[0]).(type) {
+		case bson.ObjectID:
+			return vm.ToValue(true)
+		case string:
+			_, err := bson.ObjectIDFromHex(v)
+			return vm.ToValue(err == nil)
+		default:
+			return vm.ToValue(false)
+		}
 	})
+	_ = vm.Set("ObjectId", oidFn)
 
 	// ISODate([isoString])
 	_ = vm.Set("ISODate", func(call goja.FunctionCall) goja.Value {
@@ -61,10 +79,18 @@ func RegisterHelpers(vm *goja.Runtime) {
 
 	// NumberLong(val) / Long(val)
 	longFn := func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 {
+		if len(call.Arguments) == 0 || goja.IsUndefined(call.Arguments[0]) {
 			return WrapBSON(vm, int64(0))
 		}
-		return WrapBSON(vm, call.Arguments[0].ToInteger())
+		arg := call.Arguments[0]
+		if s, ok := arg.Export().(string); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+			if err != nil {
+				panic(vm.NewTypeError("invalid NumberLong %q: %v", s, err))
+			}
+			return WrapBSON(vm, n)
+		}
+		return WrapBSON(vm, arg.ToInteger())
 	}
 	_ = vm.Set("NumberLong", longFn)
 	_ = vm.Set("Long", longFn)
@@ -132,34 +158,55 @@ func RegisterHelpers(vm *goja.Runtime) {
 	})
 }
 
-// WrapBSON wraps a native BSON scalar type into a Goja JS object with toString/valueOf helpers.
+// WrapBSON wraps a native BSON scalar type into a Goja JS object with toString/valueOf/toJSON helpers.
 func WrapBSON(vm *goja.Runtime, val any) goja.Value {
 	obj := vm.NewObject()
-	_ = obj.Set(bsonMarkerKey, bsonBox{val: val})
+	// Store marker as a non-enumerable property so JSON.stringify / Object.keys never leak it.
+	_ = obj.DefineDataProperty(bsonMarkerKey, vm.ToValue(bsonBox{val: val}), goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_FALSE)
+
 	switch v := val.(type) {
 	case bson.ObjectID:
-		_ = obj.Set("toString", func() string { return fmt.Sprintf("ObjectId('%s')", v.Hex()) })
-		_ = obj.Set("str", v.Hex())
-		_ = obj.Set("valueOf", func() string { return v.Hex() })
+		hexStr := v.Hex()
+		_ = obj.Set("str", hexStr)
+		_ = obj.Set("toString", func() string { return hexStr })
+		_ = obj.Set("toHexString", func() string { return hexStr })
+		_ = obj.Set("valueOf", func() string { return hexStr })
+		_ = obj.Set("toJSON", func() string { return hexStr })
 		_ = obj.Set("getTimestamp", func() goja.Value { return WrapBSON(vm, bson.NewDateTimeFromTime(v.Timestamp())) })
 	case bson.DateTime:
-		_ = obj.Set("toString", func() string { return fmt.Sprintf("ISODate('%s')", v.Time().UTC().Format(time.RFC3339Nano)) })
-		_ = obj.Set("toISOString", func() string { return v.Time().UTC().Format(time.RFC3339Nano) })
+		iso := v.Time().UTC().Format(time.RFC3339Nano)
+		_ = obj.Set("toString", func() string { return fmt.Sprintf("ISODate('%s')", iso) })
+		_ = obj.Set("toISOString", func() string { return iso })
+		_ = obj.Set("toJSON", func() string { return iso })
 		_ = obj.Set("getTime", func() int64 { return int64(v) })
 	case int32:
 		_ = obj.Set("valueOf", func() int32 { return v })
-		_ = obj.Set("toString", func() string { return fmt.Sprintf("%d", v) })
+		_ = obj.Set("toString", func() string { return strconv.FormatInt(int64(v), 10) })
+		_ = obj.Set("toJSON", func() int32 { return v })
 	case int64:
+		s := strconv.FormatInt(v, 10)
 		_ = obj.Set("valueOf", func() int64 { return v })
-		_ = obj.Set("toString", func() string { return fmt.Sprintf("%d", v) })
+		_ = obj.Set("toNumber", func() float64 { return float64(v) })
+		_ = obj.Set("toString", func() string { return s })
+		_ = obj.Set("toJSON", func() any {
+			if v > maxSafeJSInt || v < -maxSafeJSInt {
+				return s
+			}
+			return v
+		})
 	case bson.Decimal128:
-		_ = obj.Set("toString", func() string { return v.String() })
+		s := v.String()
+		_ = obj.Set("toString", func() string { return s })
+		_ = obj.Set("toJSON", func() string { return s })
 	case bson.Binary:
-		_ = obj.Set("toString", func() string { return base64.StdEncoding.EncodeToString(v.Data) })
+		b64 := base64.StdEncoding.EncodeToString(v.Data)
+		_ = obj.Set("toString", func() string { return b64 })
+		_ = obj.Set("toJSON", func() string { return b64 })
 	case bson.Timestamp:
 		_ = obj.Set("t", v.T)
 		_ = obj.Set("i", v.I)
 		_ = obj.Set("toString", func() string { return fmt.Sprintf("Timestamp({ t: %d, i: %d })", v.T, v.I) })
+		_ = obj.Set("toJSON", func() map[string]uint32 { return map[string]uint32{"t": v.T, "i": v.I} })
 	}
 	return obj
 }
@@ -249,7 +296,7 @@ func BSONToJS(vm *goja.Runtime, v any) goja.Value {
 		return goja.Null()
 	}
 	switch val := v.(type) {
-	case bson.ObjectID, bson.DateTime, bson.Decimal128, bson.Binary, bson.Timestamp:
+	case bson.ObjectID, bson.DateTime, bson.Decimal128, bson.Binary, bson.Timestamp, int64:
 		return WrapBSON(vm, val)
 	case bson.Regex:
 		re, err := vm.RunString(fmt.Sprintf("/%s/%s", strings.ReplaceAll(val.Pattern, "/", `\/`), val.Options))

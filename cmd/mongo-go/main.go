@@ -23,22 +23,26 @@ var (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	opts, fs, err := config.Parse(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(2)
+		return 2
 	}
 
 	if opts.Help {
 		fmt.Println("Usage: mongo-go [options] [connection string or db] [file.js ...]")
 		fmt.Println("\nOptions:")
 		fs.PrintDefaults()
-		return
+		return 0
 	}
 
 	if opts.Version {
 		fmt.Printf("mongo-go %s (commit %s, built %s)\n", version, commit, buildTime)
-		return
+		return 0
 	}
 
 	if !opts.NoDB && opts.PromptPassword && isTerminal(os.Stdin) {
@@ -48,7 +52,7 @@ func main() {
 			_ = rl.Close()
 			if perr != nil {
 				fmt.Fprintf(os.Stderr, "Error reading password: %v\n", perr)
-				os.Exit(1)
+				return 1
 			}
 			opts.Password = string(pw)
 		}
@@ -60,7 +64,7 @@ func main() {
 	session, err := client.Connect(ctx, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer session.Close(context.Background())
 
@@ -82,20 +86,27 @@ func main() {
 	eng := engine.New(session, formatter)
 
 	for _, expr := range opts.Eval {
-		if _, err := eng.Eval(expr); err != nil {
+		exit, err := eng.Eval(expr)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return 1
+		}
+		if exit {
+			return eng.ExitCode()
 		}
 	}
 
 	for _, path := range opts.Files {
 		if err := eng.EvalFile(path); err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			os.Exit(1)
+			return 1
+		}
+		if eng.ExitCode() != 0 {
+			return eng.ExitCode()
 		}
 	}
 	if len(opts.Eval) > 0 || len(opts.Files) > 0 {
-		return
+		return eng.ExitCode()
 	}
 
 	if !isTerminal(os.Stdin) {
@@ -113,25 +124,30 @@ func main() {
 			buf.Reset()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
+				return 1
 			}
 			if exit {
-				return
+				return eng.ExitCode()
 			}
 		}
 		if buf.Len() > 0 {
-			if _, err := eng.Eval(buf.String()); err != nil {
+			exit, err := eng.Eval(buf.String())
+			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				os.Exit(1)
+				return 1
+			}
+			if exit {
+				return eng.ExitCode()
 			}
 		}
-		return
+		return eng.ExitCode()
 	}
 
 	if err := repl.Run(session, eng); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return eng.ExitCode()
 }
 
 func isTerminal(f *os.File) bool {

@@ -146,6 +146,13 @@ func TestIntegrationCRUDAndBSONTypes(t *testing.T) {
 	if strings.TrimSpace(out) != "3" {
 		t.Fatalf("expected countDocuments=3, got %q", strings.TrimSpace(out))
 	}
+
+	// Regression: int64 max/min precision round-trip & ObjectId.toString()
+	mustEval(t, eng, buf, `db.longs.insertOne({ max: NumberLong("9223372036854775807"), min: NumberLong("-9223372036854775808") })`)
+	out = mustEval(t, eng, buf, `var d = db.longs.findOne({}); d.max.toString() + "|" + d.min.toString() + "|" + ObjectId.isValid(d._id.toString())`)
+	if !strings.Contains(out, "9223372036854775807|-9223372036854775808|true") {
+		t.Fatalf("int64/ObjectId regression failed:\n%s", out)
+	}
 }
 
 func TestIntegrationCursorsAndPagination(t *testing.T) {
@@ -181,10 +188,22 @@ func TestIntegrationCursorsAndPagination(t *testing.T) {
 		t.Fatalf("unexpected map output:\n%s", out)
 	}
 
-	// explain
-	out = mustEval(t, eng, buf, `db.items.find({ idx: 10 }).explain()`)
-	if !strings.Contains(out, "queryPlanner") {
-		t.Fatalf("expected queryPlanner in explain output:\n%s", out)
+	// Regression: forEach / map respect cursor offset after next()
+	out = mustEval(t, eng, buf, `
+		var c = db.items.find().sort({ idx: 1 }).limit(5);
+		c.next();
+		var n = 0;
+		c.forEach(function() { n++; });
+		n
+	`)
+	if strings.TrimSpace(out) != "4" {
+		t.Fatalf("expected forEach after next() to visit 4 docs, got %q", strings.TrimSpace(out))
+	}
+
+	// explain with hint()
+	out = mustEval(t, eng, buf, `db.items.find({ idx: 10 }).hint({ _id: 1 }).explain("queryPlanner")`)
+	if !strings.Contains(out, "queryPlanner") || !strings.Contains(out, "_id_") {
+		t.Fatalf("expected queryPlanner and _id_ hint in explain output:\n%s", out)
 	}
 
 	// Default 20-doc pagination + "it"

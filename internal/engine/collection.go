@@ -3,6 +3,7 @@ package engine
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/dop251/goja"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -293,7 +294,7 @@ func (e *Engine) newCollectionObject(dbName, collName string) *goja.Object {
 		}
 		return bsonconv.BSONToJS(vm, bson.D{
 			{Key: "acknowledged", Value: res.Acknowledged},
-			{Key: "deletedCount", Value: res.DeletedCount},
+			{Key: "deletedCount", Value: countVal(res.DeletedCount)},
 		})
 	})
 
@@ -315,7 +316,7 @@ func (e *Engine) newCollectionObject(dbName, collName string) *goja.Object {
 		}
 		return bsonconv.BSONToJS(vm, bson.D{
 			{Key: "acknowledged", Value: res.Acknowledged},
-			{Key: "deletedCount", Value: res.DeletedCount},
+			{Key: "deletedCount", Value: countVal(res.DeletedCount)},
 		})
 	}
 	_ = obj.Set("deleteMany", deleteManyFn)
@@ -506,11 +507,11 @@ func (e *Engine) newCollectionObject(dbName, collName string) *goja.Object {
 		}
 		return bsonconv.BSONToJS(vm, bson.D{
 			{Key: "acknowledged", Value: res.Acknowledged},
-			{Key: "insertedCount", Value: res.InsertedCount},
-			{Key: "matchedCount", Value: res.MatchedCount},
-			{Key: "modifiedCount", Value: res.ModifiedCount},
-			{Key: "deletedCount", Value: res.DeletedCount},
-			{Key: "upsertedCount", Value: res.UpsertedCount},
+			{Key: "insertedCount", Value: countVal(res.InsertedCount)},
+			{Key: "matchedCount", Value: countVal(res.MatchedCount)},
+			{Key: "modifiedCount", Value: countVal(res.ModifiedCount)},
+			{Key: "deletedCount", Value: countVal(res.DeletedCount)},
+			{Key: "upsertedCount", Value: countVal(res.UpsertedCount)},
 		})
 	})
 
@@ -796,12 +797,19 @@ func toInt64(v any) int64 {
 	}
 }
 
+func countVal(n int64) any {
+	if n >= math.MinInt32 && n <= math.MaxInt32 {
+		return int32(n)
+	}
+	return n
+}
+
 func updateResultDoc(res *mongo.UpdateResult) bson.D {
 	return bson.D{
 		{Key: "acknowledged", Value: res.Acknowledged},
-		{Key: "matchedCount", Value: res.MatchedCount},
-		{Key: "modifiedCount", Value: res.ModifiedCount},
-		{Key: "upsertedCount", Value: res.UpsertedCount},
+		{Key: "matchedCount", Value: countVal(res.MatchedCount)},
+		{Key: "modifiedCount", Value: countVal(res.ModifiedCount)},
+		{Key: "upsertedCount", Value: countVal(res.UpsertedCount)},
 		{Key: "upsertedId", Value: res.UpsertedID},
 	}
 }

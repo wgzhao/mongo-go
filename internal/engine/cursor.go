@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -118,12 +119,18 @@ func (c *ShellCursor) execute() error {
 		mc, err = coll.Find(ctx, c.filter, findOpts)
 	}
 	if err != nil {
+		if c.maxTimeMS != nil && *c.maxTimeMS > 0 && errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("operation exceeded time limit (%dms)", *c.maxTimeMS)
+		}
 		return err
 	}
 	defer mc.Close(ctx)
 
 	var docs []bson.D
 	if err := mc.All(ctx, &docs); err != nil {
+		if c.maxTimeMS != nil && *c.maxTimeMS > 0 && errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("operation exceeded time limit (%dms)", *c.maxTimeMS)
+		}
 		return err
 	}
 	if docs == nil {
@@ -223,8 +230,9 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		if err := c.execute(); err != nil {
 			panic(vm.NewGoError(err))
 		}
+		rem := c.docs[c.offset:]
 		c.offset = len(c.docs)
-		return bsonconv.BSONToJS(vm, c.docs)
+		return bsonconv.BSONToJS(vm, rem)
 	})
 	_ = obj.Set("count", func(call goja.FunctionCall) goja.Value {
 		if err := c.execute(); err != nil {
@@ -260,12 +268,13 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		if err := c.execute(); err != nil {
 			panic(vm.NewGoError(err))
 		}
-		for _, doc := range c.docs {
+		for c.offset < len(c.docs) {
+			doc := c.docs[c.offset]
+			c.offset++
 			if _, err := fn(goja.Undefined(), bsonconv.BSONToJS(vm, doc)); err != nil {
 				panic(err)
 			}
 		}
-		c.offset = len(c.docs)
 		return goja.Undefined()
 	})
 	_ = obj.Set("map", func(call goja.FunctionCall) goja.Value {
@@ -279,15 +288,20 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		if err := c.execute(); err != nil {
 			panic(vm.NewGoError(err))
 		}
-		results := make([]any, 0, len(c.docs))
-		for _, doc := range c.docs {
+		rem := len(c.docs) - c.offset
+		if rem < 0 {
+			rem = 0
+		}
+		results := make([]any, 0, rem)
+		for c.offset < len(c.docs) {
+			doc := c.docs[c.offset]
+			c.offset++
 			res, err := fn(goja.Undefined(), bsonconv.BSONToJS(vm, doc))
 			if err != nil {
 				panic(err)
 			}
 			results = append(results, res)
 		}
-		c.offset = len(c.docs)
 		return vm.ToValue(results)
 	})
 	_ = obj.Set("explain", func(call goja.FunctionCall) goja.Value {
@@ -297,7 +311,11 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		}
 		innerCmd := bson.D{{Key: "find", Value: c.collName}, {Key: "filter", Value: c.filter}}
 		if c.isAgg {
-			innerCmd = bson.D{{Key: "aggregate", Value: c.collName}, {Key: "pipeline", Value: c.pipeline}, {Key: "cursor", Value: bson.D{}}}
+			cursorDoc := bson.D{}
+			if c.batchSize != nil {
+				cursorDoc = append(cursorDoc, bson.E{Key: "batchSize", Value: *c.batchSize})
+			}
+			innerCmd = bson.D{{Key: "aggregate", Value: c.collName}, {Key: "pipeline", Value: c.pipeline}, {Key: "cursor", Value: cursorDoc}}
 		} else {
 			if len(c.sortSpec) > 0 {
 				innerCmd = append(innerCmd, bson.E{Key: "sort", Value: c.sortSpec})
@@ -311,6 +329,18 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 			if c.skipVal != nil {
 				innerCmd = append(innerCmd, bson.E{Key: "skip", Value: *c.skipVal})
 			}
+			if c.batchSize != nil {
+				innerCmd = append(innerCmd, bson.E{Key: "batchSize", Value: *c.batchSize})
+			}
+		}
+		if c.hintVal != nil {
+			innerCmd = append(innerCmd, bson.E{Key: "hint", Value: c.hintVal})
+		}
+		if c.maxTimeMS != nil && *c.maxTimeMS > 0 {
+			innerCmd = append(innerCmd, bson.E{Key: "maxTimeMS", Value: *c.maxTimeMS})
+		}
+		if c.commentVal != "" {
+			innerCmd = append(innerCmd, bson.E{Key: "comment", Value: c.commentVal})
 		}
 		explainCmd := bson.D{
 			{Key: "explain", Value: innerCmd},

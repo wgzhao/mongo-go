@@ -93,6 +93,14 @@ func TestIntegrationCLIEndToEnd(t *testing.T) {
 	if strings.TrimSpace(string(out)) != "2" {
 		t.Fatalf("expected 2 from stdin pipe, got:\n%s", string(out))
 	}
+
+	// 6. quit(3) propagates exit code 3
+	quitCmd := exec.Command(binPath, targetURI, "--quiet", "--eval", "quit(3)")
+	err = quitCmd.Run()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 3 {
+		t.Fatalf("expected exit code 3 from quit(3), got err=%v", err)
+	}
 }
 
 func withDatabase(uri, dbName string) string {

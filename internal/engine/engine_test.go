@@ -62,3 +62,28 @@ func TestNoDBEvalAndUseCommand(t *testing.T) {
 		t.Fatalf("expected exit=true, err=nil; got exit=%v, err=%v", exit, err)
 	}
 }
+
+func TestQuitExitCodeAndMultiCommandLine(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+
+	if _, err := eng.Eval(`use analytics; print("db=" + db.getName())`); err != nil {
+		t.Fatalf("multi-command eval failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "switched to db analytics") || !strings.Contains(buf.String(), "db=analytics") {
+		t.Fatalf("unexpected multi-command output:\n%s", buf.String())
+	}
+
+	exit, err := eng.Eval("quit(3)")
+	if err != nil || !exit || eng.ExitCode() != 3 {
+		t.Fatalf("expected exit=true, code=3, err=nil; got exit=%v, code=%d, err=%v", exit, eng.ExitCode(), err)
+	}
+}

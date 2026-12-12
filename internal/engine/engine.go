@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ type Engine struct {
 	out        io.Writer
 	lastCursor *ShellCursor
 	exitReq    bool
+	exitCode   int
 
 	cacheMu       sync.Mutex
 	cachedDB      string
@@ -123,13 +125,45 @@ func (e *Engine) registerGlobals() {
 	_ = vm.Set("cls", func() {
 		fmt.Fprint(e.out, "\033[H\033[2J")
 	})
-	exitFn := func() { e.exitReq = true }
+	exitFn := func(call goja.FunctionCall) goja.Value {
+		e.exitReq = true
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			e.exitCode = int(call.Arguments[0].ToInteger())
+		}
+		return goja.Undefined()
+	}
 	_ = vm.Set("quit", exitFn)
 	_ = vm.Set("exit", exitFn)
 }
 
+// ExitCode returns the exit code requested by quit(n) / exit(n).
+func (e *Engine) ExitCode() int {
+	return e.exitCode
+}
+
 func (e *Engine) Eval(input string) (bool, error) {
 	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
+		return false, nil
+	}
+
+	// Support multiple semicolon-separated statements on one line when a shell
+	// command (e.g. `show dbs; print("after")` or `use db; db.getName()`) is present.
+	if stmts := splitTopLevelStatements(trimmed); len(stmts) > 1 && containsShellCommand(stmts) {
+		for _, stmt := range stmts {
+			exit, err := e.evalSingle(stmt)
+			if err != nil || exit {
+				return exit, err
+			}
+		}
+		return false, nil
+	}
+
+	return e.evalSingle(trimmed)
+}
+
+func (e *Engine) evalSingle(trimmed string) (bool, error) {
+	trimmed = strings.TrimSpace(trimmed)
 	if trimmed == "" {
 		return false, nil
 	}
@@ -198,6 +232,11 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 	switch cmd {
 	case "exit", "quit":
 		e.exitReq = true
+		if len(fields) >= 2 {
+			if code, err := strconv.Atoi(fields[1]); err == nil {
+				e.exitCode = code
+			}
+		}
 		return true, nil
 	case "cls":
 		fmt.Fprint(e.out, "\033[H\033[2J")
@@ -494,6 +533,120 @@ func IsIncomplete(code string) bool {
 		}
 	}
 	return curly > 0 || paren > 0 || bracket > 0 || inSingle || inDouble || inBlockComment
+}
+
+func isShellCommand(stmt string) bool {
+	clean := strings.TrimRight(strings.TrimSpace(stmt), "; ")
+	fields := strings.Fields(clean)
+	if len(fields) == 0 {
+		return false
+	}
+	switch strings.ToLower(fields[0]) {
+	case "show", "use", "it", "cls", "help", "exit", "quit":
+		return true
+	}
+	return false
+}
+
+func containsShellCommand(stmts []string) bool {
+	for _, s := range stmts {
+		if isShellCommand(s) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitTopLevelStatements(code string) []string {
+	var (
+		stmts                 []string
+		start                 int
+		curly, paren, bracket int
+		inSingle, inDouble    bool
+		inLineComment         bool
+		inBlockComment        bool
+		escaped               bool
+	)
+	runes := []rune(code)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		next := rune(0)
+		if i+1 < len(runes) {
+			next = runes[i+1]
+		}
+		if inLineComment {
+			if r == '\n' {
+				inLineComment = false
+			}
+			continue
+		}
+		if inBlockComment {
+			if r == '*' && next == '/' {
+				inBlockComment = false
+				i++
+			}
+			continue
+		}
+		if escaped {
+			escaped = false
+			continue
+		}
+		if r == '\\' && (inSingle || inDouble) {
+			escaped = true
+			continue
+		}
+		if inSingle {
+			if r == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if r == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if r == '/' && next == '/' {
+			inLineComment = true
+			i++
+			continue
+		}
+		if r == '/' && next == '*' {
+			inBlockComment = true
+			i++
+			continue
+		}
+		switch r {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case '{':
+			curly++
+		case '}':
+			curly--
+		case '(':
+			paren++
+		case ')':
+			paren--
+		case '[':
+			bracket++
+		case ']':
+			bracket--
+		case ';':
+			if curly == 0 && paren == 0 && bracket == 0 {
+				if part := strings.TrimSpace(string(runes[start:i])); part != "" {
+					stmts = append(stmts, part)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if tail := strings.TrimSpace(string(runes[start:])); tail != "" {
+		stmts = append(stmts, tail)
+	}
+	return stmts
 }
 
 func humanBytes(b int64) string {
