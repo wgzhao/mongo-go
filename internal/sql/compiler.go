@@ -250,8 +250,11 @@ func (p *Plan) FormatExplain() string {
 		if p.Skip != nil {
 			sb.WriteString(fmt.Sprintf(".skip(%d)", *p.Skip))
 		}
-		if p.Limit != nil {
+		if p.Limit != nil && *p.Limit > 0 {
 			sb.WriteString(fmt.Sprintf(".limit(%d)", *p.Limit))
+		}
+		if p.Limit != nil && *p.Limit == 0 {
+			sb.WriteString(" // LIMIT 0: short-circuited to 0 rows")
 		}
 		return sb.String()
 
@@ -294,6 +297,9 @@ func (p *Plan) FormatExplain() string {
 			sb.WriteByte('\n')
 		}
 		sb.WriteString("])")
+		if p.Limit != nil && *p.Limit == 0 {
+			sb.WriteString(" // LIMIT 0: short-circuited to 0 rows")
+		}
 		return sb.String()
 	}
 }
@@ -741,7 +747,28 @@ func (c *compiler) appendGroupStages(plan *Plan) error {
 	projectDoc := bson.D{}
 	explicitID := false
 	seenOut := make(map[string]bool, len(c.stmt.Columns))
-	synthesizeEmpty := len(c.stmt.GroupBy) == 0 && c.stmt.Having == nil
+	synthesizeEmpty := len(c.stmt.GroupBy) == 0
+	if synthesizeEmpty && c.stmt.Having != nil {
+		emptyVals := make(map[string]any, len(aggList))
+		for _, spec := range aggList {
+			if spec.fn.Name == "COUNT" {
+				emptyVals[spec.field] = int64(0)
+			} else {
+				emptyVals[spec.field] = nil
+			}
+		}
+		resolveHaving := func(name string) string {
+			if mapped, ok := aliasToGroupField[name]; ok {
+				return mapped
+			}
+			f := c.resolveField(name)
+			if path, ok := groupKeyPath[f]; ok {
+				return path
+			}
+			return name
+		}
+		synthesizeEmpty = c.evalEmptyHaving(c.stmt.Having, resolveHaving, aggBySig, emptyVals)
+	}
 	var emptyRow bson.D
 	for _, col := range c.stmt.Columns {
 		if col.Star {
@@ -1174,8 +1201,122 @@ func (c *compiler) compileHavingFilter(expr Expr, resolve func(string) string, a
 	return nil, fmt.Errorf("unsupported filter expression")
 }
 
+func (c *compiler) evalEmptyHaving(expr Expr, resolve func(string) string, aggBySig map[string]*aggSpec, vals map[string]any) bool {
+	resolveVal := func(e Expr) (any, bool) {
+		switch node := e.(type) {
+		case *LiteralExpr:
+			return node.Value, true
+		case *FuncExpr:
+			if spec, ok := aggBySig[c.funcSignature(node)]; ok {
+				v, exists := vals[spec.field]
+				return v, exists
+			}
+			return nil, false
+		case *IdentExpr:
+			v, exists := vals[resolve(node.Name)]
+			return v, exists
+		}
+		return nil, false
+	}
+
+	switch node := expr.(type) {
+	case *BinaryExpr:
+		switch node.Op {
+		case "AND":
+			return c.evalEmptyHaving(node.Left, resolve, aggBySig, vals) && c.evalEmptyHaving(node.Right, resolve, aggBySig, vals)
+		case "OR":
+			return c.evalEmptyHaving(node.Left, resolve, aggBySig, vals) || c.evalEmptyHaving(node.Right, resolve, aggBySig, vals)
+		case "=", "!=", "<", "<=", ">", ">=":
+			lv, okL := resolveVal(node.Left)
+			rv, okR := resolveVal(node.Right)
+			if !okL || !okR {
+				return false
+			}
+			m, ok := evalConstCompare(node.Op, lv, rv)
+			return ok && m
+		}
+	case *UnaryExpr:
+		if node.Op == "NOT" {
+			return !c.evalEmptyHaving(node.Expr, resolve, aggBySig, vals)
+		}
+	case *IsNullExpr:
+		v, ok := resolveVal(node.Expr)
+		if !ok {
+			return !node.Not
+		}
+		if node.Not {
+			return v != nil
+		}
+		return v == nil
+	case *InExpr:
+		lv, ok := resolveVal(node.Expr)
+		if !ok || lv == nil {
+			return false
+		}
+		found := false
+		for _, ve := range node.Values {
+			rv, okR := resolveVal(ve)
+			if okR {
+				if m, cmpOK := evalConstCompare("=", lv, rv); cmpOK && m {
+					found = true
+					break
+				}
+			}
+		}
+		if node.Not {
+			return !found
+		}
+		return found
+	case *BetweenExpr:
+		lv, okL := resolveVal(node.Expr)
+		lo, ok1 := resolveVal(node.Low)
+		hi, ok2 := resolveVal(node.High)
+		if !okL || !ok1 || !ok2 || lv == nil || lo == nil || hi == nil {
+			return false
+		}
+		gte, okA := evalConstCompare(">=", lv, lo)
+		lte, okB := evalConstCompare("<=", lv, hi)
+		if !okA || !okB {
+			return false
+		}
+		inRange := gte && lte
+		if node.Not {
+			return !inRange
+		}
+		return inRange
+	case *LiteralExpr:
+		if b, ok := node.Value.(bool); ok {
+			return b
+		}
+	}
+	return false
+}
+
 func evalConstCompare(op string, a, b any) (bool, bool) {
-	// Numeric comparison (int64 / float64).
+	// SQL three-valued logic: comparisons with NULL evaluate to UNKNOWN (falsy in WHERE/HAVING).
+	if a == nil || b == nil {
+		return false, true
+	}
+	// Exact int64 comparison (avoids float64 precision loss for large 64-bit integers).
+	ai, okAI := toInt64(a)
+	bi, okBI := toInt64(b)
+	if okAI && okBI {
+		switch op {
+		case "=":
+			return ai == bi, true
+		case "!=":
+			return ai != bi, true
+		case "<":
+			return ai < bi, true
+		case "<=":
+			return ai <= bi, true
+		case ">":
+			return ai > bi, true
+		case ">=":
+			return ai >= bi, true
+		}
+	}
+	// Floating-point comparison when at least one side is float64.
 	af, okA := toFloat64(a)
 	bf, okB := toFloat64(b)
 	if okA && okB {
@@ -1221,6 +1362,19 @@ func evalConstCompare(op string, a, b any) (bool, bool) {
 		return a != b, true
 	}
 	return false, false
+}
+
+func toInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case int64:
+		return n, true
+	case int32:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	default:
+		return 0, false
+	}
 }
 
 func toFloat64(v any) (float64, bool) {

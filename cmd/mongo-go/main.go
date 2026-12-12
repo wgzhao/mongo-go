@@ -4,8 +4,10 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/ergochat/readline"
 
@@ -110,44 +112,7 @@ func run() int {
 	}
 
 	if !isTerminal(os.Stdin) {
-		scanner := bufio.NewScanner(os.Stdin)
-		var lines []string
-		for scanner.Scan() {
-			lines = append(lines, scanner.Text())
-		}
-		var buf strings.Builder
-		for i, line := range lines {
-			if buf.Len() > 0 {
-				buf.WriteByte('\n')
-			}
-			buf.WriteString(line)
-			if engine.IsIncomplete(buf.String()) {
-				continue
-			}
-			if i+1 < len(lines) && engine.IsSQLContinuation(buf.String(), lines[i+1]) {
-				continue
-			}
-			exit, err := eng.Eval(buf.String())
-			buf.Reset()
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				return 1
-			}
-			if exit {
-				return eng.ExitCode()
-			}
-		}
-		if buf.Len() > 0 {
-			exit, err := eng.Eval(buf.String())
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-				return 1
-			}
-			if exit {
-				return eng.ExitCode()
-			}
-		}
-		return eng.ExitCode()
+		return evalStdin(os.Stdin, eng)
 	}
 
 	if err := repl.Run(session, eng); err != nil {
@@ -163,4 +128,122 @@ func isTerminal(f *os.File) bool {
 		return false
 	}
 	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func evalStdin(r io.Reader, eng *engine.Engine) int {
+	const sqlLookaheadTimeout = 20 * time.Millisecond
+
+	lineCh := make(chan string, 16)
+	go func() {
+		scanner := bufio.NewScanner(r)
+		for scanner.Scan() {
+			lineCh <- scanner.Text()
+		}
+		close(lineCh)
+	}()
+
+	var pending []string
+	nextLine := func() (string, bool) {
+		if len(pending) > 0 {
+			l := pending[0]
+			pending = pending[1:]
+			return l, true
+		}
+		l, ok := <-lineCh
+		return l, ok
+	}
+
+	peekLine := func(timeout time.Duration) (string, bool, bool) {
+		if len(pending) > 0 {
+			l := pending[0]
+			pending = pending[1:]
+			return l, true, true
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case l, ok := <-lineCh:
+			return l, ok, true
+		case <-timer.C:
+			return "", false, false
+		}
+	}
+
+	var buf strings.Builder
+	for {
+		line, ok := nextLine()
+		if !ok {
+			break
+		}
+		if buf.Len() == 0 && engine.IsSQLCommentOrBlank(line) {
+			continue
+		}
+		if buf.Len() > 0 {
+			buf.WriteByte('\n')
+		}
+		buf.WriteString(line)
+
+		if engine.IsIncomplete(buf.String()) {
+			continue
+		}
+
+		if engine.NeedsSQLLookahead(buf.String()) {
+			var skipped []string
+			continued := false
+			for {
+				next, hasNext, ready := peekLine(sqlLookaheadTimeout)
+				if !ready || !hasNext {
+					break
+				}
+				if engine.IsSQLCommentOrBlank(next) {
+					skipped = append(skipped, next)
+					continue
+				}
+				if engine.IsSQLContinuation(buf.String(), next) {
+					for _, s := range skipped {
+						buf.WriteByte('\n')
+						buf.WriteString(s)
+					}
+					buf.WriteByte('\n')
+					buf.WriteString(next)
+					continued = true
+				} else {
+					pending = append([]string{next}, pending...)
+				}
+				break
+			}
+			if continued && (engine.IsIncomplete(buf.String()) || engine.NeedsSQLLookahead(buf.String())) {
+				continue
+			}
+		}
+
+		stmt := buf.String()
+		buf.Reset()
+		if engine.IsSQLCommentOrBlank(stmt) {
+			continue
+		}
+		exit, err := eng.Eval(stmt)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			return 1
+		}
+		if exit {
+			return eng.ExitCode()
+		}
+	}
+
+	if buf.Len() > 0 {
+		stmt := buf.String()
+		if !engine.IsSQLCommentOrBlank(stmt) {
+			exit, err := eng.Eval(stmt)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				return 1
+			}
+			if exit {
+				return eng.ExitCode()
+			}
+		}
+	}
+	return eng.ExitCode()
 }

@@ -42,13 +42,20 @@ func IsSQLQuery(input string) bool {
 		return false
 	}
 	if isVerb(fields[0]) {
+		// Guard against JS assignments/calls like `select = 1`, `select()`, `update = 2`.
+		if strings.ContainsAny(fields[0], "(=;") {
+			return false
+		}
+		if len(fields) >= 2 && (strings.HasPrefix(fields[1], "=") || strings.HasPrefix(fields[1], "(")) {
+			return false
+		}
 		// Guard against JS expressions like `delete obj.x` vs `DELETE FROM coll`.
 		if strings.EqualFold(fields[0], "DELETE") {
 			return len(fields) >= 2 && strings.EqualFold(fields[1], "FROM")
 		}
 		// Guard against JS identifiers like `update(...)` vs `UPDATE coll SET ...`.
 		if strings.EqualFold(fields[0], "UPDATE") {
-			return len(fields) >= 3 && !strings.Contains(fields[0], "(") && !strings.HasPrefix(fields[1], "(")
+			return len(fields) >= 3
 		}
 		// Guard against `insert(...)` vs `INSERT INTO coll ...`.
 		if strings.EqualFold(fields[0], "INSERT") {
@@ -882,7 +889,7 @@ func IsIncompleteSQL(input string) bool {
 // IsContinuationLine reports whether a line begins with a SQL clause keyword
 // that continues a preceding SQL statement (e.g. FROM, WHERE, ORDER BY).
 func IsContinuationLine(line string) bool {
-	s := strings.TrimSpace(line)
+	s := stripLeadingSQLComments(line)
 	if s == "" {
 		return false
 	}
@@ -891,6 +898,33 @@ func IsContinuationLine(line string) bool {
 		return false
 	}
 	return reservedClauseKeywords[strings.ToUpper(fields[0])]
+}
+
+// IsSQLCommentOrBlank reports whether a line contains only whitespace and/or SQL comments.
+func IsSQLCommentOrBlank(line string) bool {
+	return stripLeadingSQLComments(line) == ""
+}
+
+func stripLeadingSQLComments(input string) string {
+	s := strings.TrimSpace(input)
+	for {
+		if strings.HasPrefix(s, "--") {
+			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+				s = strings.TrimSpace(s[idx+1:])
+				continue
+			}
+			return ""
+		}
+		if strings.HasPrefix(s, "/*") {
+			if idx := strings.Index(s, "*/"); idx >= 0 {
+				s = strings.TrimSpace(s[idx+2:])
+				continue
+			}
+			return ""
+		}
+		break
+	}
+	return s
 }
 
 // SplitStatements splits a SQL script into individual semicolon-delimited statements,
@@ -981,14 +1015,14 @@ func SplitStatements(src string) []string {
 			}
 		case ';':
 			if paren == 0 {
-				if part := strings.TrimSpace(src[start:i]); part != "" {
+				if part := strings.TrimSpace(src[start:i]); stripLeadingSQLComments(part) != "" {
 					stmts = append(stmts, part)
 				}
 				start = i + 1
 			}
 		}
 	}
-	if tail := strings.TrimSpace(src[start:]); tail != "" {
+	if tail := strings.TrimSpace(src[start:]); stripLeadingSQLComments(tail) != "" {
 		stmts = append(stmts, tail)
 	}
 	return stmts

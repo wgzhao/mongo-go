@@ -158,4 +158,50 @@ func TestIntegrationIssue4SQLE2E(t *testing.T) {
 	if !strings.Contains(out, "| x") || !strings.Contains(out, "(1 row)") || strings.Contains(out, "Warning:") {
 		t.Fatalf("#12 SELECT by ObjectId() expected 1 row without warning, got:\n%s", out)
 	}
+
+	// PR #5 review edge cases:
+	// Empty ungrouped aggregate with HAVING
+	out = mustEval(t, eng, buf, `SELECT COUNT(*) AS c FROM empty_coll HAVING COUNT(*) = 0`)
+	if !strings.Contains(out, "| 0") || !strings.Contains(out, "(1 row)") {
+		t.Fatalf("empty_coll HAVING COUNT(*) = 0 expected 1 row with 0, got:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `SELECT COUNT(*) AS c FROM empty_coll HAVING COUNT(*) > 0`)
+	if strings.TrimSpace(out) != "(0 rows)" {
+		t.Fatalf("empty_coll HAVING COUNT(*) > 0 expected (0 rows), got:\n%s", out)
+	}
+
+	// Constant predicates: SQL 3-valued NULL logic and exact int64 comparison
+	out = mustEval(t, eng, buf, `SELECT name FROM users WHERE NULL = NULL`)
+	if strings.TrimSpace(out) != "(0 rows)" {
+		t.Fatalf("WHERE NULL = NULL expected (0 rows), got:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `SELECT name FROM users WHERE 9223372036854775807 = 9223372036854775806`)
+	if strings.TrimSpace(out) != "(0 rows)" {
+		t.Fatalf("WHERE int64 max = max-1 expected (0 rows), got:\n%s", out)
+	}
+
+	// EvalFile: .js starting with SQL keyword assignment and .sql with trailing comment
+	jsFile := filepath.Join(t.TempDir(), "leading-select.js")
+	if err := os.WriteFile(jsFile, []byte("select = 1;\nprint(\"JS_OK=\" + select);\n"), 0600); err != nil {
+		t.Fatalf("WriteFile js: %v", err)
+	}
+	buf.Reset()
+	if err := eng.EvalFile(jsFile); err != nil {
+		t.Fatalf("EvalFile(leading-select.js) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "JS_OK=1") {
+		t.Fatalf("EvalFile(leading-select.js) expected JS_OK=1, got:\n%s", buf.String())
+	}
+
+	trailingSQL := filepath.Join(t.TempDir(), "trailing.sql")
+	if err := os.WriteFile(trailingSQL, []byte("SELECT COUNT(*) AS c FROM users;\n-- trailing comment\n"), 0600); err != nil {
+		t.Fatalf("WriteFile trailing.sql: %v", err)
+	}
+	buf.Reset()
+	if err := eng.EvalFile(trailingSQL); err != nil {
+		t.Fatalf("EvalFile(trailing.sql) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "(1 row)") {
+		t.Fatalf("EvalFile(trailing.sql) expected (1 row), got:\n%s", buf.String())
+	}
 }

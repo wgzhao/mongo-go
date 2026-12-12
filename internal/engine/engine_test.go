@@ -154,4 +154,34 @@ func TestSQLExplainAndFormatInNoDB(t *testing.T) {
 	if !strings.Contains(buf.String(), `db.users.find({"age":{"$gt":25}}`) {
 		t.Fatalf("unexpected EvalFile(.sql) output:\n%s", buf.String())
 	}
+
+	// EvalFile on .js starting with bare `select = 1;` must execute as JS.
+	jsFile := filepath.Join(t.TempDir(), "leading-select.js")
+	if err := os.WriteFile(jsFile, []byte("select = 1;\nprint(\"JS_OK=\" + select);\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(.js): %v", err)
+	}
+	buf.Reset()
+	if err := eng.EvalFile(jsFile); err != nil {
+		t.Fatalf("EvalFile(.js) failed: %v", err)
+	}
+	if !strings.Contains(buf.String(), "JS_OK=1") {
+		t.Fatalf("expected JS_OK=1, got:\n%s", buf.String())
+	}
+
+	// EvalFile on .sql with trailing comment and comment-only .sql must succeed cleanly.
+	trailingSQL := filepath.Join(t.TempDir(), "trailing.sql")
+	if err := os.WriteFile(trailingSQL, []byte("EXPLAIN SELECT name FROM users WHERE _id = 1; -- trailing note\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(trailing.sql): %v", err)
+	}
+	buf.Reset()
+	if err := eng.EvalFile(trailingSQL); err != nil {
+		t.Fatalf("EvalFile(trailing.sql) failed: %v", err)
+	}
+	commentOnlySQL := filepath.Join(t.TempDir(), "comments.sql")
+	if err := os.WriteFile(commentOnlySQL, []byte("-- just a comment\n"), 0600); err != nil {
+		t.Fatalf("WriteFile(comments.sql): %v", err)
+	}
+	if err := eng.EvalFile(commentOnlySQL); err != nil {
+		t.Fatalf("EvalFile(comments.sql) failed: %v", err)
+	}
 }

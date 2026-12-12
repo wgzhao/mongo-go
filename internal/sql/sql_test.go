@@ -567,3 +567,76 @@ func TestIssue4Fixes(t *testing.T) {
 		t.Fatalf("expected INSERT _id $oid + 1 warning, got explain=%s warnings=%#v", insPlan.FormatExplain(), insPlan.Warnings)
 	}
 }
+
+func TestPR5ReviewEdgeCases(t *testing.T) {
+	// JS bare SQL-verb assignment must not be classified as SQL.
+	for _, js := range []string{"select = 1;", "update = 2;", "select(1)"} {
+		if IsSQLQuery(js) {
+			t.Fatalf("expected IsSQLQuery(%q) == false", js)
+		}
+	}
+
+	// SplitStatements drops trailing comments and comment-only scripts.
+	if got := SplitStatements("SELECT name FROM users WHERE _id = 1; -- trailing note\n"); len(got) != 1 {
+		t.Fatalf("expected 1 statement, got %d: %#v", len(got), got)
+	}
+	if got := SplitStatements("-- only a comment\n/* block */\n"); len(got) != 0 {
+		t.Fatalf("expected 0 statements for comment-only script, got %#v", got)
+	}
+
+	// Empty ungrouped aggregate with HAVING evaluates against synthesized row.
+	havTrue, err := ParseStmt(`SELECT COUNT(*) AS c FROM empty_coll HAVING COUNT(*) = 0`)
+	if err != nil {
+		t.Fatalf("ParseStmt HAVING = 0 failed: %v", err)
+	}
+	havTruePlan, err := CompileStmt(havTrue)
+	if err != nil {
+		t.Fatalf("CompileStmt HAVING = 0 failed: %v", err)
+	}
+	if len(havTruePlan.EmptyAggregateRow) != 1 || havTruePlan.EmptyAggregateRow[0].Value != int32(0) {
+		t.Fatalf("expected EmptyAggregateRow for HAVING COUNT(*) = 0, got %#v", havTruePlan.EmptyAggregateRow)
+	}
+
+	havFalse, err := ParseStmt(`SELECT COUNT(*) AS c FROM empty_coll HAVING COUNT(*) > 0`)
+	if err != nil {
+		t.Fatalf("ParseStmt HAVING > 0 failed: %v", err)
+	}
+	havFalsePlan, err := CompileStmt(havFalse)
+	if err != nil {
+		t.Fatalf("CompileStmt HAVING > 0 failed: %v", err)
+	}
+	if len(havFalsePlan.EmptyAggregateRow) != 0 {
+		t.Fatalf("expected no EmptyAggregateRow for HAVING COUNT(*) > 0, got %#v", havFalsePlan.EmptyAggregateRow)
+	}
+
+	// SQL three-valued NULL logic and exact int64 constant comparison.
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM users WHERE NULL = NULL`,
+		`SELECT COUNT(*) FROM users WHERE 9223372036854775807 = 9223372036854775806`,
+	} {
+		s, err := ParseStmt(q)
+		if err != nil {
+			t.Fatalf("ParseStmt(%q) failed: %v", q, err)
+		}
+		p, err := CompileStmt(s)
+		if err != nil {
+			t.Fatalf("CompileStmt(%q) failed: %v", q, err)
+		}
+		if !strings.Contains(p.FormatExplain(), `"$expr": false`) {
+			t.Fatalf("expected $expr: false for %q, got:\n%s", q, p.FormatExplain())
+		}
+	}
+
+	// EXPLAIN Find LIMIT 0 omits misleading .limit(0) and notes short-circuit.
+	lim0, err := ParseStmt(`EXPLAIN SELECT name FROM users LIMIT 0`)
+	if err != nil {
+		t.Fatalf("ParseStmt LIMIT 0 failed: %v", err)
+	}
+	lim0Plan, err := CompileStmt(lim0)
+	if err != nil {
+		t.Fatalf("CompileStmt LIMIT 0 failed: %v", err)
+	}
+	if strings.Contains(lim0Plan.FormatExplain(), ".limit(0)") || !strings.Contains(lim0Plan.FormatExplain(), "LIMIT 0") {
+		t.Fatalf("unexpected EXPLAIN LIMIT 0 output: %s", lim0Plan.FormatExplain())
+	}
+}

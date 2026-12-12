@@ -206,7 +206,16 @@ func (e *Engine) EvalFile(path string) error {
 		return fmt.Errorf("load %s: %w", path, err)
 	}
 	content := string(data)
-	if strings.HasSuffix(strings.ToLower(path), ".sql") || sql.IsSQLQuery(content) {
+	lowerPath := strings.ToLower(path)
+	isSQLFile := strings.HasSuffix(lowerPath, ".sql")
+	if !isSQLFile && !strings.HasSuffix(lowerPath, ".js") && sql.IsSQLQuery(content) {
+		if stmts := sql.SplitStatements(content); len(stmts) > 0 {
+			if _, perr := sql.ParseStmt(stmts[0]); perr == nil {
+				isSQLFile = true
+			}
+		}
+	}
+	if isSQLFile {
 		for _, stmt := range sql.SplitStatements(content) {
 			exit, err := e.Eval(stmt)
 			if err != nil {
@@ -755,13 +764,24 @@ func IsIncomplete(code string) bool {
 	return sql.IsIncompleteSQL(code)
 }
 
+// NeedsSQLLookahead reports whether buf is a complete-looking SQL statement without
+// a terminating semicolon that might be continued on a following line.
+func NeedsSQLLookahead(buf string) bool {
+	trimmed := strings.TrimSpace(buf)
+	return sql.IsSQLQuery(trimmed) && !strings.HasSuffix(trimmed, ";")
+}
+
 // IsSQLContinuation reports whether nextLine continues an unterminated SQL statement in buf.
 func IsSQLContinuation(buf, nextLine string) bool {
-	trimmed := strings.TrimSpace(buf)
-	if !sql.IsSQLQuery(trimmed) || strings.HasSuffix(trimmed, ";") {
+	if !NeedsSQLLookahead(buf) {
 		return false
 	}
 	return sql.IsContinuationLine(nextLine)
+}
+
+// IsSQLCommentOrBlank reports whether a line contains only whitespace and/or SQL comments.
+func IsSQLCommentOrBlank(line string) bool {
+	return sql.IsSQLCommentOrBlank(line)
 }
 
 func isShellCommand(stmt string) bool {
