@@ -7,8 +7,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/ergochat/readline"
 
@@ -50,7 +52,7 @@ var (
 		"SELECT": true, "INSERT": true, "UPDATE": true, "DELETE": true, "EXPLAIN": true,
 		// Multi-line SQL continuation starters
 		"FROM": true, "WHERE": true, "JOIN": true, "INNER": true, "LEFT": true,
-		"RIGHT": true, "OUTER": true, "GROUP": true, "ORDER": true, "HAVING": true,
+		"OUTER": true, "GROUP": true, "ORDER": true, "HAVING": true,
 		"LIMIT": true, "OFFSET": true, "SET": true, "VALUES": true, "AND": true, "OR": true,
 	}
 	dbMethods = []string{
@@ -78,7 +80,7 @@ func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
 	if pos > len(line) {
 		pos = len(line)
 	}
-	prefix := string(line[:pos])
+	prefix := currentStatementPrefix(string(line[:pos]))
 	trimmedLeft := strings.TrimLeftFunc(prefix, unicode.IsSpace)
 
 	// Case-insensitive "use <db>"
@@ -122,12 +124,48 @@ func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
 	return results, len([]rune(trimmedLeft))
 }
 
+// currentStatementPrefix returns the substring after the last unquoted semicolon
+// so multi-statement lines (e.g. "use test; select * from us") complete the active statement.
+func currentStatementPrefix(s string) string {
+	var inSingle, inDouble, escaped bool
+	lastSemi := -1
+	for i, r := range s {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if r == '\\' && (inSingle || inDouble) {
+			escaped = true
+			continue
+		}
+		switch r {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case ';':
+			if !inSingle && !inDouble {
+				lastSemi = i
+			}
+		}
+	}
+	if lastSemi >= 0 {
+		return s[lastSemi+1:]
+	}
+	return s
+}
+
 func (c *completer) completeSQL(prefix string) ([][]rune, int, bool) {
 	if prefix == "" {
 		return nil, 0, false
 	}
 
-	endsWithSpace := unicode.IsSpace(rune(prefix[len(prefix)-1]))
+	lastRune, _ := utf8.DecodeLastRuneInString(prefix)
+	endsWithSpace := unicode.IsSpace(lastRune)
 	fields := strings.Fields(prefix)
 	if len(fields) == 0 {
 		return nil, 0, false
@@ -192,7 +230,8 @@ func trimKeywordPrefix(s, kw string) (string, bool) {
 		return "", false
 	}
 	rest := s[len(kw):]
-	if len(rest) == 0 || !unicode.IsSpace(rune(rest[0])) {
+	r, size := utf8.DecodeRuneInString(rest)
+	if size == 0 || !unicode.IsSpace(r) {
 		return "", false
 	}
 	return strings.TrimLeftFunc(rest, unicode.IsSpace), true
@@ -202,6 +241,7 @@ func trimKeywordPrefix(s, kw string) (string, bool) {
 // When caseInsensitive is true, suffixes preserve the user's lowercase style if matchPrefix is lowercase.
 func matchCandidates(candidates []string, matchPrefix string, caseInsensitive bool) ([][]rune, int) {
 	var results [][]rune
+	prefixRunes := []rune(matchPrefix)
 	lowerPrefix := strings.ToLower(matchPrefix)
 	preferLower := matchPrefix != "" && matchPrefix == lowerPrefix && matchPrefix != strings.ToUpper(matchPrefix)
 
@@ -213,18 +253,19 @@ func matchCandidates(candidates []string, matchPrefix string, caseInsensitive bo
 			continue
 		}
 		if strings.HasPrefix(strings.ToLower(cand), lowerPrefix) {
-			suffix := cand[len(matchPrefix):]
+			candRunes := []rune(cand)
+			suffix := string(candRunes[len(prefixRunes):])
 			if preferLower {
 				suffix = strings.ToLower(suffix)
 			}
 			results = append(results, []rune(suffix))
 		}
 	}
-	return results, len([]rune(matchPrefix))
+	return results, len(prefixRunes)
 }
 
 // filterInputRune maps macOS Option-key composed characters to GNU Readline
-// Meta editing commands so Option+F/B/D/T/H work even when Terminal.app or
+// Meta editing commands so Option+F/B/D/H work even when Terminal.app or
 // iTerm2 is not configured to send Esc+ for the Option key.
 func filterInputRune(r rune) (rune, bool) {
 	switch r {
@@ -234,8 +275,6 @@ func filterInputRune(r rune) (rune, bool) {
 		return readline.MetaBackward, true
 	case '∂': // macOS Option+D -> kill-word
 		return readline.MetaDelete, true
-	case '†': // macOS Option+T -> transpose-words
-		return readline.MetaTranspose, true
 	case '˙': // macOS Option+H -> backward-kill-word
 		return readline.MetaBackspace, true
 	default:
@@ -249,17 +288,21 @@ func Run(session *client.Session, eng *engine.Engine) error {
 		histFile = filepath.Join(home, ".mongo_go_history")
 	}
 
-	rl, err := readline.NewFromConfig(&readline.Config{
-		Prompt:              session.Prompt(),
-		HistoryFile:         histFile,
-		HistoryLimit:        1000,
-		HistorySearchFold:   true,
-		AutoComplete:        &completer{provider: eng},
-		FuncFilterInputRune: filterInputRune,
-		Undo:                true,
-		InterruptPrompt:     "^C",
-		EOFPrompt:           "exit",
-	})
+	cfg := &readline.Config{
+		Prompt:            session.Prompt(),
+		HistoryFile:       histFile,
+		HistoryLimit:      1000,
+		HistorySearchFold: true,
+		AutoComplete:      &completer{provider: eng},
+		Undo:              true,
+		InterruptPrompt:   "^C",
+		EOFPrompt:         "exit",
+	}
+	if runtime.GOOS == "darwin" {
+		cfg.FuncFilterInputRune = filterInputRune
+	}
+
+	rl, err := readline.NewFromConfig(cfg)
 	if err != nil {
 		return fmt.Errorf("init readline: %w", err)
 	}

@@ -2,6 +2,7 @@ package repl
 
 import (
 	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/ergochat/readline"
@@ -15,11 +16,12 @@ type mockProvider struct {
 func (m mockProvider) DatabaseNames() []string   { return m.dbs }
 func (m mockProvider) CollectionNames() []string { return m.colls }
 
-func toStrings(rs [][]rune) []string {
+func toSortedStrings(rs [][]rune) []string {
 	out := make([]string, len(rs))
 	for i, r := range rs {
 		out[i] = string(r)
 	}
+	sort.Strings(out)
 	return out
 }
 
@@ -92,6 +94,24 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 			wantLength: 2,
 		},
 		{
+			name:       "multi-statement line after semicolon",
+			line:       "use app_prod; select * from us",
+			want:       []string{"er_logs", "ers"},
+			wantLength: 2,
+		},
+		{
+			name:       "multi-statement SQL after semicolon",
+			line:       "select 1; select * from o",
+			want:       []string{"rders"},
+			wantLength: 1,
+		},
+		{
+			name:       "multi-byte UTF-8 whitespace after FROM",
+			line:       "select * from\u3000",
+			want:       []string{"orders", "products", "user_logs", "users"},
+			wantLength: 0,
+		},
+		{
 			name:       "SQL clause keyword completion lowercase",
 			line:       "select * from users wh",
 			want:       []string{"ere "},
@@ -110,6 +130,18 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 			wantLength: 1,
 		},
 		{
+			name:       "show target completion",
+			line:       "SHOW d",
+			want:       []string{"atabases", "bs"},
+			wantLength: 1,
+		},
+		{
+			name:       "format target completion",
+			line:       "\\format j",
+			want:       []string{"son"},
+			wantLength: 1,
+		},
+		{
 			name:       "top-level lowercase select verb",
 			line:       "sel",
 			want:       []string{"ect "},
@@ -124,7 +156,7 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 		{
 			name:       "db collection method completion preserved",
 			line:       "db.users.findO",
-			want:       []string{"ne(", "neAndUpdate(", "neAndReplace(", "neAndDelete("},
+			want:       []string{"ne(", "neAndDelete(", "neAndReplace(", "neAndUpdate("},
 			wantLength: 5,
 		},
 	}
@@ -135,9 +167,11 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 			if gotLen != tc.wantLength {
 				t.Fatalf("Do(%q) length = %d, want %d", tc.line, gotLen, tc.wantLength)
 			}
-			gotStr := toStrings(got)
-			if !reflect.DeepEqual(gotStr, tc.want) {
-				t.Fatalf("Do(%q) = %v, want %v", tc.line, gotStr, tc.want)
+			gotSorted := toSortedStrings(got)
+			wantSorted := append([]string(nil), tc.want...)
+			sort.Strings(wantSorted)
+			if !reflect.DeepEqual(gotSorted, wantSorted) {
+				t.Fatalf("Do(%q) = %v, want %v", tc.line, gotSorted, wantSorted)
 			}
 		})
 	}
@@ -151,8 +185,8 @@ func TestFilterInputRuneMacOSOptionKeys(t *testing.T) {
 		{'ƒ', readline.MetaForward},
 		{'∫', readline.MetaBackward},
 		{'∂', readline.MetaDelete},
-		{'†', readline.MetaTranspose},
 		{'˙', readline.MetaBackspace},
+		{'†', '†'}, // MetaTranspose is not implemented in ergochat/readline v0.1.3
 		{'a', 'a'},
 	}
 	for _, tc := range tests {
