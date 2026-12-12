@@ -174,6 +174,10 @@ VALUES ('Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')),
 
 UPDATE users SET profile.city = 'Shenzhen', age = age + 1 WHERE name = 'Alice';
 
+-- 按 ObjectId 类型的 _id 查询/更新（WHERE _id 中直接写 24 位十六进制字符串也会自动转换并在结果后给出告警提示）
+SELECT * FROM users WHERE _id = ObjectId('656565656565656565656565');
+UPDATE users SET role = 'admin' WHERE _id = ObjectId('656565656565656565656565');
+
 -- 安全保护：不带 WHERE 的 UPDATE / DELETE 默认拦截，全表操作需显式指定 WHERE 1 = 1
 DELETE FROM users WHERE age < 18;
 EXPLAIN DELETE FROM users WHERE 1 = 1;

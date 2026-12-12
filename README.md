@@ -173,6 +173,10 @@ VALUES ('Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')),
 
 UPDATE users SET profile.city = 'Shenzhen', age = age + 1 WHERE name = 'Alice';
 
+-- Match ObjectId _id explicitly (bare 24-char hex strings in WHERE _id are also auto-converted with a warning)
+SELECT * FROM users WHERE _id = ObjectId('656565656565656565656565');
+UPDATE users SET role = 'admin' WHERE _id = ObjectId('656565656565656565656565');
+
 -- Safety guard: UPDATE and DELETE without WHERE are blocked by default (use WHERE 1 = 1 to match all)
 DELETE FROM users WHERE age < 18;
 EXPLAIN DELETE FROM users WHERE 1 = 1;

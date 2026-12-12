@@ -393,4 +393,26 @@ func TestIntegrationSQLDML(t *testing.T) {
 	if !strings.Contains(out, "deletedCount: 1") {
 		t.Fatalf("expected deletedCount: 1 on remaining row, got:\n%s", out)
 	}
+
+	// 6. ObjectId _id auto-coercion with post-result warning vs explicit ObjectId()
+	oidHex := "6b0e8c12dfabe30baed00c78"
+	out = mustEval(t, eng, buf, `INSERT INTO dml_users (_id, name, age) VALUES (ObjectId('`+oidHex+`'), 'Carol', 33)`)
+	if !strings.Contains(out, "acknowledged: true") {
+		t.Fatalf("expected acknowledged insert, got:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `SELECT name, age FROM dml_users WHERE _id = '`+oidHex+`'`)
+	if !strings.Contains(out, "| Carol") || !strings.Contains(out, "(1 row)") || !strings.Contains(out, "Warning: auto-converted 24-char hex string") {
+		t.Fatalf("expected matched row + post-result warning, got:\n%s", out)
+	}
+	if strings.Index(out, "(1 row)") > strings.Index(out, "Warning:") {
+		t.Fatalf("expected warning after (1 row), got:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `UPDATE dml_users SET age = 34 WHERE _id = '`+oidHex+`'`)
+	if !strings.Contains(out, "modifiedCount: 1") || !strings.Contains(out, "Warning: auto-converted 24-char hex string") {
+		t.Fatalf("expected UPDATE _id auto-coercion + warning, got:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `SELECT name, age FROM dml_users WHERE _id = ObjectId('`+oidHex+`')`)
+	if !strings.Contains(out, "| 34") || strings.Contains(out, "Warning:") {
+		t.Fatalf("expected matched row without warning for explicit ObjectId(), got:\n%s", out)
+	}
 }

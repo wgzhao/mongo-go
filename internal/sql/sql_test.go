@@ -316,3 +316,88 @@ func TestCompileDMLAndSafetyGuards(t *testing.T) {
 		t.Fatalf("unexpected delete all explain: %s", allDelPlan.FormatExplain())
 	}
 }
+
+func TestCompileObjectIDAutoCoercion(t *testing.T) {
+	hexID := "6b0e8c12dfabe30baed00c78"
+	hexID2 := "6b0e8c12dfabe30baed00c79"
+
+	// 1. Bare 24-char hex string on _id in SELECT auto-coerces to ObjectId and emits a warning.
+	stmt, err := ParseStmt(`SELECT * FROM orders WHERE _id = '` + hexID + `'`)
+	if err != nil {
+		t.Fatalf("ParseStmt failed: %v", err)
+	}
+	plan, err := CompileStmt(stmt)
+	if err != nil {
+		t.Fatalf("CompileStmt failed: %v", err)
+	}
+	if !strings.Contains(plan.FormatExplain(), `{"$oid":"`+hexID+`"}`) {
+		t.Fatalf("expected $oid in explain, got: %s", plan.FormatExplain())
+	}
+	if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "ObjectId('"+hexID+"')") {
+		t.Fatalf("expected 1 auto-conversion warning, got: %#v", plan.Warnings)
+	}
+
+	// 2. Bare 24-char hex string on _id in UPDATE auto-coerces and warns.
+	updStmt, err := ParseStmt(`UPDATE orders SET status = 'done' WHERE _id = '` + hexID + `'`)
+	if err != nil {
+		t.Fatalf("ParseStmt update failed: %v", err)
+	}
+	updPlan, err := CompileStmt(updStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt update failed: %v", err)
+	}
+	if !strings.Contains(updPlan.FormatExplain(), `{"$oid":"`+hexID+`"}`) || len(updPlan.Warnings) != 1 {
+		t.Fatalf("expected update _id coercion + 1 warning, got explain=%s warnings=%#v", updPlan.FormatExplain(), updPlan.Warnings)
+	}
+
+	// 3. Bare 24-char hex strings in _id IN (...) auto-coerce and warn for each distinct ID.
+	inStmt, err := ParseStmt(`DELETE FROM orders WHERE _id IN ('` + hexID + `', '` + hexID2 + `')`)
+	if err != nil {
+		t.Fatalf("ParseStmt IN failed: %v", err)
+	}
+	inPlan, err := CompileStmt(inStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt IN failed: %v", err)
+	}
+	if !strings.Contains(inPlan.FormatExplain(), `{"$oid":"`+hexID+`"}`) || !strings.Contains(inPlan.FormatExplain(), `{"$oid":"`+hexID2+`"}`) {
+		t.Fatalf("expected $oid list in IN explain, got: %s", inPlan.FormatExplain())
+	}
+	if len(inPlan.Warnings) != 2 {
+		t.Fatalf("expected 2 warnings for IN list, got: %#v", inPlan.Warnings)
+	}
+
+	// 4. Explicit ObjectId('...') produces zero warnings.
+	expStmt, err := ParseStmt(`SELECT * FROM orders WHERE _id = ObjectId('` + hexID + `')`)
+	if err != nil {
+		t.Fatalf("ParseStmt explicit ObjectId failed: %v", err)
+	}
+	expPlan, err := CompileStmt(expStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt explicit ObjectId failed: %v", err)
+	}
+	if !strings.Contains(expPlan.FormatExplain(), `{"$oid":"`+hexID+`"}`) || len(expPlan.Warnings) != 0 {
+		t.Fatalf("expected $oid with 0 warnings, got explain=%s warnings=%#v", expPlan.FormatExplain(), expPlan.Warnings)
+	}
+
+	// 5. Non-24-hex strings, numeric _id, and non-_id fields are left untouched with zero warnings.
+	for _, tc := range []struct {
+		query string
+		want  string
+	}{
+		{`SELECT * FROM orders WHERE _id = 'user_1001'`, `{"_id":"user_1001"}`},
+		{`SELECT * FROM orders WHERE _id = 42`, `{"_id":42}`},
+		{`SELECT * FROM orders WHERE ref = '` + hexID + `'`, `{"ref":"` + hexID + `"}`},
+	} {
+		s, err := ParseStmt(tc.query)
+		if err != nil {
+			t.Fatalf("ParseStmt(%q) failed: %v", tc.query, err)
+		}
+		p, err := CompileStmt(s)
+		if err != nil {
+			t.Fatalf("CompileStmt(%q) failed: %v", tc.query, err)
+		}
+		if !strings.Contains(p.FormatExplain(), tc.want) || len(p.Warnings) != 0 {
+			t.Fatalf("query %q: expected %q with 0 warnings, got explain=%s warnings=%#v", tc.query, tc.want, p.FormatExplain(), p.Warnings)
+		}
+	}
+}

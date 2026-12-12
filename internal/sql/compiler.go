@@ -40,6 +40,9 @@ type Plan struct {
 
 	// Columns holds the preferred column order for table rendering (empty for SELECT *).
 	Columns []string
+
+	// Warnings holds non-fatal compiler advisories (e.g. implicit _id ObjectId conversion).
+	Warnings []string
 }
 
 // CompileStmt compiles any parsed SQL Statement (SELECT, INSERT, UPDATE, DELETE) into a Plan.
@@ -173,6 +176,7 @@ func compileUpdate(stmt *UpdateStmt) (*Plan, error) {
 		Collection: stmt.Collection,
 		Filter:     filter,
 		Update:     updateDoc,
+		Warnings:   c.warnings,
 	}, nil
 }
 
@@ -206,6 +210,7 @@ func compileDelete(stmt *DeleteStmt) (*Plan, error) {
 		Kind:       PlanDelete,
 		Collection: stmt.Collection,
 		Filter:     filter,
+		Warnings:   c.warnings,
 	}, nil
 }
 
@@ -289,6 +294,29 @@ type compiler struct {
 	stmt        *SelectStmt
 	baseAliases map[string]bool
 	joinAliases map[string]string
+	warnings    []string
+}
+
+func (c *compiler) maybeCoerceObjectID(field string, val any) any {
+	if field != "_id" && !strings.HasSuffix(field, "._id") {
+		return val
+	}
+	s, ok := val.(string)
+	if !ok {
+		return val
+	}
+	oid, err := bson.ObjectIDFromHex(s)
+	if err != nil {
+		return val
+	}
+	msg := fmt.Sprintf("Warning: auto-converted 24-char hex string %q in WHERE %s to ObjectId('%s'); use ObjectId('%s') explicitly to silence this warning.", s, field, oid.Hex(), oid.Hex())
+	for _, existing := range c.warnings {
+		if existing == msg {
+			return oid
+		}
+	}
+	c.warnings = append(c.warnings, msg)
+	return oid
 }
 
 func (c *compiler) needsPipeline() bool {
@@ -376,6 +404,7 @@ func (c *compiler) compileFind() (*Plan, error) {
 		plan.Sort = append(plan.Sort, bson.E{Key: c.resolveField(id.Name), Value: dir})
 	}
 
+	plan.Warnings = c.warnings
 	return plan, nil
 }
 
@@ -445,6 +474,7 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$limit", Value: *c.stmt.Limit}})
 	}
 
+	plan.Warnings = c.warnings
 	return plan, nil
 }
 
@@ -943,11 +973,15 @@ func (c *compiler) compileHavingFilter(expr Expr, resolve func(string) string, a
 			if !ok {
 				return nil, fmt.Errorf("right side of %s must be a literal value", node.Op)
 			}
+			val := lit.Value
+			if aggBySig == nil && (node.Op == "=" || node.Op == "!=") {
+				val = c.maybeCoerceObjectID(field, val)
+			}
 			switch node.Op {
 			case "=":
-				return bson.D{{Key: field, Value: lit.Value}}, nil
+				return bson.D{{Key: field, Value: val}}, nil
 			case "!=":
-				return bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: lit.Value}}}}, nil
+				return bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: val}}}}, nil
 			case "<":
 				return bson.D{{Key: field, Value: bson.D{{Key: "$lt", Value: lit.Value}}}}, nil
 			case "<=":
@@ -1001,7 +1035,11 @@ func (c *compiler) compileHavingFilter(expr Expr, resolve func(string) string, a
 			if !ok {
 				return nil, fmt.Errorf("IN values must be literals")
 			}
-			vals = append(vals, lit.Value)
+			val := lit.Value
+			if aggBySig == nil {
+				val = c.maybeCoerceObjectID(field, val)
+			}
+			vals = append(vals, val)
 		}
 		op := "$in"
 		if node.Not {

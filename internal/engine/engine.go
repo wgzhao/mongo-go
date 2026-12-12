@@ -377,6 +377,7 @@ func (e *Engine) handleSQL(query string) error {
 
 	if stmt.IsExplain() {
 		fmt.Fprintln(e.out, plan.FormatExplain())
+		e.printPlanWarnings(plan.Warnings)
 		return nil
 	}
 
@@ -458,6 +459,7 @@ func (e *Engine) handleSQL(query string) error {
 			return err
 		}
 		e.formatter.Print(updateResultDoc(res))
+		e.printPlanWarnings(plan.Warnings)
 		return nil
 	case sql.PlanDelete:
 		res, err := coll.DeleteMany(ctx, plan.Filter)
@@ -468,6 +470,7 @@ func (e *Engine) handleSQL(query string) error {
 			{Key: "acknowledged", Value: res.Acknowledged},
 			{Key: "deletedCount", Value: countVal(res.DeletedCount)},
 		})
+		e.printPlanWarnings(plan.Warnings)
 		return nil
 	}
 
@@ -477,11 +480,26 @@ func (e *Engine) handleSQL(query string) error {
 
 	if e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical || e.sqlFormat == "json" {
 		e.formatter.Print(docs)
+		e.printPlanWarnings(plan.Warnings)
 		return nil
 	}
 
 	fmt.Fprintln(e.out, output.FormatTable(docs, plan.Columns))
+	e.printPlanWarnings(plan.Warnings)
 	return nil
+}
+
+func (e *Engine) printPlanWarnings(warnings []string) {
+	if len(warnings) == 0 {
+		return
+	}
+	w := e.out
+	if e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical {
+		w = os.Stderr
+	}
+	for _, msg := range warnings {
+		fmt.Fprintln(w, msg)
+	}
 }
 
 func (e *Engine) handleFormatCommand(args []string) error {
