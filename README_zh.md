@@ -48,6 +48,23 @@
 
 ## 安装
 
+### 下载预编译二进制（推荐）
+
+前往 [GitHub Releases](https://github.com/wgzhao/mongo-go/releases) 下载对应平台的静态压缩包（支持 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`），解压后将 `mongo-go` 放入 `PATH` 目录即可使用：
+
+```bash
+# 示例：Linux amd64（按需替换版本号、系统与架构）
+tar -xzf mongo-go_v0.1.0_linux_amd64.tar.gz
+sudo mv mongo-go /usr/local/bin/
+mongo-go --version
+```
+
+可选 SHA-256 校验：
+
+```bash
+sha256sum -c --ignore-missing checksums.txt
+```
+
 ### 从源码编译
 
 ```bash

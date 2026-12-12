@@ -47,6 +47,23 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
 
 ## Installation
 
+### Prebuilt Binaries (Recommended)
+
+Download the latest static binary archive for your platform (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`) from the [GitHub Releases](https://github.com/wgzhao/mongo-go/releases) page, then extract and place `mongo-go` in your `PATH`:
+
+```bash
+# Example: Linux amd64 (replace version, OS, and arch as needed)
+tar -xzf mongo-go_v0.1.0_linux_amd64.tar.gz
+sudo mv mongo-go /usr/local/bin/
+mongo-go --version
+```
+
+Optional checksum verification:
+
+```bash
+sha256sum -c --ignore-missing checksums.txt
+```
+
 ### Build from Source
 
 ```bash
