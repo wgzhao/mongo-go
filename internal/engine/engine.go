@@ -366,17 +366,18 @@ func (e *Engine) handleShow(target, arg string) error {
 }
 
 func (e *Engine) handleSQL(query string) error {
-	stmt, err := sql.Parse(query)
+	stmt, err := sql.ParseStmt(query)
 	if err != nil {
 		return fmt.Errorf("SQL parse error: %w", err)
 	}
-	plan, err := sql.Compile(stmt)
+	plan, err := sql.CompileStmt(stmt)
 	if err != nil {
 		return fmt.Errorf("SQL compile error: %w", err)
 	}
 
-	if stmt.Explain {
+	if stmt.IsExplain() {
 		fmt.Fprintln(e.out, plan.FormatExplain())
+		e.printPlanWarnings(plan.Warnings)
 		return nil
 	}
 
@@ -422,6 +423,55 @@ func (e *Engine) handleSQL(query string) error {
 		if err := cur.All(ctx, &docs); err != nil {
 			return err
 		}
+	case sql.PlanInsert:
+		if len(plan.Documents) == 1 {
+			res, err := coll.InsertOne(ctx, plan.Documents[0])
+			if err != nil {
+				return err
+			}
+			e.formatter.Print(bson.D{
+				{Key: "acknowledged", Value: res.Acknowledged},
+				{Key: "insertedId", Value: res.InsertedID},
+			})
+			return nil
+		}
+		inputs := make([]any, len(plan.Documents))
+		for i, d := range plan.Documents {
+			inputs[i] = d
+		}
+		res, err := coll.InsertMany(ctx, inputs)
+		if err != nil {
+			return err
+		}
+		ids := make(bson.D, 0, len(res.InsertedIDs))
+		for i, id := range res.InsertedIDs {
+			ids = append(ids, bson.E{Key: strconv.Itoa(i), Value: id})
+		}
+		e.formatter.Print(bson.D{
+			{Key: "acknowledged", Value: res.Acknowledged},
+			{Key: "insertedCount", Value: countVal(int64(len(res.InsertedIDs)))},
+			{Key: "insertedIds", Value: ids},
+		})
+		return nil
+	case sql.PlanUpdate:
+		res, err := coll.UpdateMany(ctx, plan.Filter, plan.Update)
+		if err != nil {
+			return err
+		}
+		e.formatter.Print(updateResultDoc(res))
+		e.printPlanWarnings(plan.Warnings)
+		return nil
+	case sql.PlanDelete:
+		res, err := coll.DeleteMany(ctx, plan.Filter)
+		if err != nil {
+			return err
+		}
+		e.formatter.Print(bson.D{
+			{Key: "acknowledged", Value: res.Acknowledged},
+			{Key: "deletedCount", Value: countVal(res.DeletedCount)},
+		})
+		e.printPlanWarnings(plan.Warnings)
+		return nil
 	}
 
 	if docs == nil {
@@ -430,11 +480,26 @@ func (e *Engine) handleSQL(query string) error {
 
 	if e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical || e.sqlFormat == "json" {
 		e.formatter.Print(docs)
+		e.printPlanWarnings(plan.Warnings)
 		return nil
 	}
 
 	fmt.Fprintln(e.out, output.FormatTable(docs, plan.Columns))
+	e.printPlanWarnings(plan.Warnings)
 	return nil
+}
+
+func (e *Engine) printPlanWarnings(warnings []string) {
+	if len(warnings) == 0 {
+		return
+	}
+	w := e.out
+	if e.formatter.Mode == output.ModeRelaxed || e.formatter.Mode == output.ModeCanonical {
+		w = os.Stderr
+	}
+	for _, msg := range warnings {
+		fmt.Fprintln(w, msg)
+	}
 }
 
 func (e *Engine) handleFormatCommand(args []string) error {
@@ -475,9 +540,12 @@ func (e *Engine) printHelp() {
   pwd() / ls() / cat("<f>")    Local filesystem helpers
   exit / quit                  Exit the shell
 
-SQL Queries:
+SQL Queries & DML:
   SELECT ... FROM <coll>       Run SQL query (WHERE, GROUP BY, HAVING, JOIN, ORDER BY, LIMIT)
-  EXPLAIN SELECT ...           Print the compiled MongoDB Find / Aggregation Pipeline
+  INSERT INTO <coll> (...)     Insert one or more documents (VALUES (...), (...))
+  UPDATE <coll> SET ... WHERE  Update documents ($set / $inc; WHERE required by default)
+  DELETE FROM <coll> WHERE ... Delete documents (WHERE required; use WHERE 1 = 1 for all)
+  EXPLAIN <SQL>                Print the compiled MongoDB command / Aggregation Pipeline
   \format [table|json]         Switch SQL output between Table and JSON view
 
 Common DB / Collection / Cluster Methods:

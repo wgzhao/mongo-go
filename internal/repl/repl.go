@@ -24,7 +24,8 @@ var (
 		"show dbs", "show databases", "show collections", "show tables",
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
-		"SELECT ", "EXPLAIN SELECT ", "\\format table", "\\format json", "\\sql",
+		"SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "EXPLAIN ",
+		"\\format table", "\\format json", "\\sql",
 		"db.", "rs.", "sh.",
 	}
 	dbMethods = []string{
