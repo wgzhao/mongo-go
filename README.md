@@ -1,0 +1,155 @@
+# mongo-go
+
+[English](README.md) | [简体中文](README_zh.md)
+
+**mongo-go** is a pure Go, zero-CGO, single-binary MongoDB Shell designed as a lightweight alternative to the Node.js-based `mongosh`, with a SQL-like query engine planned on top.
+
+## Features
+
+- **Zero-CGO Single Binary**: Built on `go.mongodb.org/mongo-driver/v2` with `CGO_ENABLED=0`—no Node.js runtime, fast startup, and easy cross-platform distribution.
+- **Embedded JavaScript Engine**: Powered by `github.com/dop251/goja` with `db.<collection>` dynamic proxies, supporting native JS expressions, variables, regex literals (`/pattern/i`), and chained cursors.
+- **Familiar `mongosh` Experience**:
+  - Shell commands: `show dbs`, `show collections`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help`, `exit`/`quit`.
+  - BSON helpers: `ObjectId()`, `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
+  - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
+- **Interactive REPL**: Powered by `github.com/ergochat/readline` with persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
+- **Scripting & Automation**: Supports `--eval`, `-f` / `--file`, positional `.js` scripts, stdin piping, `load("script.js")`, `--nodb` mode, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
+
+## Installation
+
+### Build from Source
+
+```bash
+make build
+make install
+```
+
+The resulting binary in `bin/mongo-go` is statically compiled with `CGO_ENABLED=0`.
+
+## Quick Start
+
+### Connecting to MongoDB
+
+```bash
+# Connect to default localhost:27017/test
+mongo-go
+
+# Connect using a standard or SRV connection URI
+mongo-go "mongodb://<host>:27017/<db>"
+mongo-go "mongodb+srv://<cluster-host>/<db>" -u <user> -p
+
+# Connect using mongosh-style flags (prompts for password when value is omitted after -p)
+mongo-go --host <host> --port 27017 -u <user> -p --authenticationDatabase admin <db>
+
+# Connect with TLS
+mongo-go --host <host> --tls --tlsCAFile <path-to-ca.pem>
+
+# Start without connecting to a database
+mongo-go --nodb
+```
+
+### Interactive Usage
+
+```javascript
+rs0 [primary] test> show dbs
+rs0 [primary] test> use shop
+switched to db shop
+
+rs0 [primary] shop> db.users.insertOne({ name: "Alice", age: 28, createdAt: ISODate() })
+rs0 [primary] shop> db.users.find({ age: { $gt: 25 }, name: /^A/i }).sort({ age: -1 }).limit(10)
+rs0 [primary] shop> it
+
+rs0 [primary] shop> db.orders.aggregate([
+...   { $match: { status: "paid" } },
+...   { $group: { _id: "$userId", total: { $sum: "$amount" } } }
+... ])
+```
+
+### Non-Interactive / Scripting
+
+```bash
+# Evaluate an expression and exit
+mongo-go mydb --quiet --eval 'db.users.countDocuments({ active: true })'
+
+# Output Extended JSON (relaxed or canonical)
+mongo-go mydb --quiet --json=relaxed --eval 'db.users.find().limit(5)'
+
+# Execute script file(s)
+mongo-go mydb -f seed.js -f verify.js
+mongo-go mydb migrate.js
+
+# Pipe commands from stdin
+echo 'db.users.findOne()' | mongo-go mydb --quiet
+```
+
+## CLI Options
+
+| Flag | Description | Default |
+| --- | --- | --- |
+| `--host` | Server hostname to connect to | `localhost` |
+| `--port` | Server port to connect to | `27017` |
+| `-u, --username` | Username for authentication | |
+| `-p, --password` | Password (omit value to prompt interactively) | |
+| `--authenticationDatabase` | Authentication database (`authSource`) | `admin` (when `-u` is set) |
+| `--authenticationMechanism` | Auth mechanism (`SCRAM-SHA-256`, `SCRAM-SHA-1`, `X509`, etc.) | |
+| `--directConnection` | Force direct connection to a single host | `true` for single-host seeds |
+| `--tls` | Enable TLS | `false` |
+| `--tlsCAFile` | Path to CA certificate file | |
+| `--tlsCertificateKeyFile` | Path to client PEM certificate/key file | |
+| `--tlsAllowInvalidCertificates` | Bypass server certificate validation | `false` |
+| `--tlsAllowInvalidHostnames` | Bypass server hostname validation | `false` |
+| `--eval` | Evaluate JavaScript expression(s) and exit (repeatable) | |
+| `-f, --file` | JavaScript file(s) to execute (repeatable) | |
+| `--quiet` | Suppress startup banner | `false` |
+| `--nodb` | Start shell without connecting to a server | `false` |
+| `--json[=mode]` | Output Extended JSON (`relaxed` or `canonical`) | |
+| `--no-color` | Disable ANSI colors | `false` |
+| `--timeout` | Default timeout per database operation | `30s` |
+| `-v, --version` | Show version information | |
+| `-h, --help` | Show help message | |
+
+## Supported Shell API
+
+- **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it`, `cls`, `help`, `exit`, `quit`
+- **Global Helpers**: `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`/`Long`, `NumberDecimal`/`Decimal128`, `UUID`, `BinData`, `Timestamp`, `print`, `printjson`, `sleep`, `load`, `pwd`, `ls`, `cat`, `version`
+- **Database (`db.*`)**: `getName`, `getSiblingDB`, `getCollection`, `getCollectionNames`, `getCollectionInfos`, `createCollection`, `dropDatabase`, `runCommand`, `adminCommand`, `stats`, `version`, `serverStatus`, `hostInfo`, `hello`, `currentOp`, `killOp`, `getProfilingStatus`, `setProfilingLevel`, `getUsers`, `createUser`, `dropUser`
+- **Collection (`db.<coll>.*`)**: `find`, `findOne`, `insertOne`, `insertMany`, `insert`, `updateOne`, `updateMany`, `update`, `replaceOne`, `deleteOne`, `deleteMany`, `remove`, `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete`, `bulkWrite`, `countDocuments`, `count`, `estimatedDocumentCount`, `distinct`, `aggregate`, `createIndex`, `createIndexes`, `getIndexes`, `dropIndex`, `dropIndexes`, `drop`, `stats`, `dataSize`, `storageSize`, `totalIndexSize`, `totalSize`, `isCapped`, `validate`, `renameCollection`
+- **Cursor**: `sort`, `limit`, `skip`, `projection`, `batchSize`, `hint`, `comment`, `maxTimeMS`, `pretty`, `toArray`, `count`, `hasNext`, `next`, `forEach`, `map`, `explain`
+- **Cluster**: `rs.status()`, `rs.conf()`, `rs.hello()`, `rs.isMaster()`, `sh.status()`, `sh.getBalancerState()`, `sh.isBalancerRunning()`
+
+## Project Structure
+
+```text
+mongo-go/
+├── cmd/mongo-go/       # CLI entrypoint
+├── internal/
+│   ├── bsonconv/       # JS <-> BSON conversion & BSON shell constructors
+│   ├── client/         # MongoDB driver v2 session, TLS, auth & prompt state
+│   ├── config/         # mongosh-compatible CLI flag & URI parser
+│   ├── engine/         # Goja JS runtime, shell preprocessor, db/collection/cursor/rs/sh
+│   ├── output/         # Colored pretty-printer & Extended JSON formatter
+│   ├── repl/           # Readline REPL, multi-line input & Tab completion
+│   └── sql/            # SQL-like query engine (Phase 2)
+├── Makefile
+└── PLAN.md
+```
+
+## Roadmap
+
+- **Phase 1 — Pure Go `mongosh` Core** (Completed)
+  - `mongo-driver/v2` zero-CGO connection layer with auth, TLS, and topology discovery
+  - Goja JavaScript engine with `db.<collection>` dynamic proxy, BSON helpers, chained cursors, and shell command preprocessor
+  - Interactive REPL with history, multi-line editing, Tab completion, and `rs0 [primary] db>` prompts
+- **Phase 2 — SQL-Like Query Engine (`internal/sql/`)** (Planned)
+  - Direct `SELECT ...` / `EXPLAIN SELECT ...` (or `\sql` mode) inside the shell
+  - Compile `SELECT / WHERE / ORDER BY / LIMIT / OFFSET` to `Find` or aggregation stages
+  - Compile `GROUP BY / HAVING / COUNT / SUM / AVG / MIN / MAX` and `LEFT JOIN / INNER JOIN` (`$lookup` + `$unwind`) to Aggregation Pipelines
+  - Table and JSON output views, plus `EXPLAIN SELECT` to inspect generated pipelines
+
+## Contributing
+
+Contributions are welcome! Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).

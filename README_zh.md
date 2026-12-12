@@ -1,0 +1,146 @@
+# mongo-go
+
+[English](README.md) | [简体中文](README_zh.md)
+
+**mongo-go** 是一个纯 Go、零 CGO 的单二进制 MongoDB Shell，旨在轻量替代基于 Node.js 的 `mongosh`，并计划在其上叠加类 SQL 查询引擎。
+
+## 核心特性
+
+- **纯 Go 单二进制，零 CGO**：基于 `go.mongodb.org/mongo-driver/v2` 构建（`CGO_ENABLED=0`），无需 Node.js 运行时，启动快，易于跨平台分发。
+- **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
+- **兼容 `mongosh` 使用习惯**：
+  - Shell 快捷命令：`show dbs/databases/collections/tables/users/roles/profile/log`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help`、`exit`/`quit`。
+  - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
+  - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
+- **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
+- **脚本与自动化友好**：支持 `--eval`、`-f` / `--file`、位置参数 `.js` 脚本、标准输入管道、`load("script.js")`、`--nodb` 无连接模式，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
+
+## 安装
+
+### 从源码编译
+
+```bash
+make build
+make install
+```
+
+编译产物位于 `bin/mongo-go`，默认以 `CGO_ENABLED=0` 静态编译。
+
+## 快速开始
+
+### 连接 MongoDB
+
+```bash
+# 默认连接 localhost:27017/test
+mongo-go
+
+# 使用标准 URI 或 SRV URI 连接
+mongo-go "mongodb://<host>:27017/<db>"
+mongo-go "mongodb+srv://<cluster-host>/<db>" -u <user> -p
+
+# 使用 mongosh 风格参数（-p 不带值时会交互式提示输入密码）
+mongo-go --host <host> --port 27017 -u <user> -p --authenticationDatabase admin <db>
+
+# 启用 TLS 连接
+mongo-go --host <host> --tls --tlsCAFile <path-to-ca.pem>
+
+# 无数据库连接模式（适合本地测试 JS/BSON 表达式）
+mongo-go --nodb
+```
+
+### 交互式操作示例
+
+```javascript
+rs0 [primary] test> show dbs
+rs0 [primary] test> use shop
+switched to db shop
+
+rs0 [primary] shop> db.users.insertOne({ name: "Alice", age: 28, createdAt: ISODate() })
+rs0 [primary] shop> db.users.find({ age: { $gt: 25 }, name: /^A/i }).sort({ age: -1 }).limit(10)
+rs0 [primary] shop> it
+
+rs0 [primary] shop> db.orders.aggregate([
+...   { $match: { status: "paid" } },
+...   { $group: { _id: "$userId", total: { $sum: "$amount" } } }
+... ])
+```
+
+### 非交互式与脚本执行
+
+```bash
+# 执行单条或多条表达式后退出
+mongo-go mydb --quiet --eval 'db.users.countDocuments({ active: true })'
+
+# 输出 Extended JSON（relaxed 或 canonical）
+mongo-go mydb --quiet --json=relaxed --eval 'db.users.find().limit(5)'
+
+# 执行 JS 脚本文件
+mongo-go mydb -f seed.js -f verify.js
+mongo-go mydb migrate.js
+
+# 通过管道输入命令
+echo 'db.users.findOne()' | mongo-go mydb --quiet
+```
+
+## 常用命令行参数
+
+| 参数 | 说明 | 默认值 |
+| --- | --- | --- |
+| `--host` | MongoDB 服务器地址 | `localhost` |
+| `--port` | MongoDB 端口 | `27017` |
+| `-u, --username` | 认证用户名 | |
+| `-p, --password` | 认证密码（不传值时交互提示输入） | |
+| `--authenticationDatabase` | 认证库（`authSource`） | 指定 `-u` 时默认 `admin` |
+| `--authenticationMechanism` | 认证机制（`SCRAM-SHA-256`、`SCRAM-SHA-1`、`X509` 等） | |
+| `--directConnection` | 强制直连单节点 | 单节点 seed 时默认 `true` |
+| `--tls` | 启用 TLS 加密连接 | `false` |
+| `--tlsCAFile` | CA 证书路径 | |
+| `--tlsCertificateKeyFile` | 客户端 PEM 证书/密钥路径 | |
+| `--tlsAllowInvalidCertificates` | 跳过服务端证书校验 | `false` |
+| `--tlsAllowInvalidHostnames` | 跳过服务端主机名校验 | `false` |
+| `--eval` | 执行 JS 表达式并退出（可重复指定） | |
+| `-f, --file` | 执行 JS 脚本文件（可重复指定） | |
+| `--quiet` | 静默模式，不打印启动横幅 | `false` |
+| `--nodb` | 不连接数据库直接启动 Shell | `false` |
+| `--json[=mode]` | 以 Extended JSON 输出（`relaxed` 或 `canonical`） | |
+| `--no-color` | 禁用 ANSI 彩色输出 | `false` |
+| `--timeout` | 单次数据库操作默认超时时间 | `30s` |
+| `-v, --version` | 显示版本信息 | |
+| `-h, --help` | 显示帮助信息 | |
+
+## 目录结构
+
+```text
+mongo-go/
+├── cmd/mongo-go/       # CLI 主入口
+├── internal/
+│   ├── bsonconv/       # JS 与 BSON 双向转换及 BSON 辅助函数
+│   ├── client/         # MongoDB Driver v2 会话、TLS、认证与提示符状态
+│   ├── config/         # 兼容 mongosh 的参数与 URI 解析
+│   ├── engine/         # Goja JS 引擎、Shell 预处理器及 db/collection/cursor/rs/sh 实现
+│   ├── output/         # 彩色 Pretty 输出与 Extended JSON 格式化
+│   ├── repl/           # Readline 交互层、多行续行与 Tab 补全
+│   └── sql/            # 类 SQL 查询引擎（第二阶段）
+├── Makefile
+└── PLAN.md
+```
+
+## 开发路线图
+
+- **第一阶段：纯 Go `mongosh` 核心架构**（已完成）
+  - 基于 `mongo-driver/v2` 的零 CGO 连接层（认证、TLS、拓扑探测）
+  - 基于 `goja` 的语法执行层、`db.<collection>` 动态代理、BSON 辅助函数、链式游标与 Shell 预处理器
+  - 基于 `ergochat/readline` 的交互层（历史记录、多行续行、Tab 补全、拓扑状态提示符）
+- **第二阶段：类 SQL 查询引擎（`internal/sql/`）**（规划中）
+  - 在 Shell 中直接支持 `SELECT ...` / `EXPLAIN SELECT ...`（或 `\sql` 切换模式）
+  - 基础查询（`SELECT / WHERE / ORDER BY / LIMIT / OFFSET`）编译为 `Find` 或聚合阶段
+  - 分组聚合（`GROUP BY / HAVING / COUNT / SUM / AVG / MIN / MAX`）与关联查询（`LEFT JOIN / INNER JOIN` 编译为 `$lookup` + `$unwind`）
+  - 支持表格（Table）与 JSON 两种结果视图，以及 `EXPLAIN SELECT` 查看生成的 MongoDB Pipeline
+
+## 参与贡献
+
+欢迎提交 Issue 或 Pull Request！详情请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+## 开源协议
+
+本项目基于 [MIT License](LICENSE) 开源。
