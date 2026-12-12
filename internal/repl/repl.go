@@ -24,6 +24,7 @@ var (
 		"show dbs", "show databases", "show collections", "show tables",
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
+		"SELECT ", "EXPLAIN SELECT ", "\\format table", "\\format json", "\\sql",
 		"db.", "rs.", "sh.",
 	}
 	dbMethods = []string{
@@ -33,8 +34,8 @@ var (
 		"serverStatus()", "hostInfo()", "hello()", "currentOp()", "killOp(",
 		"getProfilingStatus()", "setProfilingLevel(", "getUsers()", "createUser(", "dropUser(",
 	}
-	rsMethods = []string{"status()", "conf()", "hello()", "isMaster()"}
-	shMethods = []string{"status()", "getBalancerState()", "isBalancerRunning()"}
+	rsMethods   = []string{"status()", "conf()", "hello()", "isMaster()"}
+	shMethods   = []string{"status()", "getBalancerState()", "isBalancerRunning()"}
 	collMethods = []string{
 		"find(", "findOne(", "insertOne(", "insertMany(", "insert(",
 		"updateOne(", "updateMany(", "update(", "replaceOne(",
