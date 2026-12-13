@@ -14,7 +14,7 @@ type SelectStmt struct {
 	From     TableRef
 	Joins    []JoinClause
 	Where    Expr
-	GroupBy  []string
+	GroupBy  []Expr
 	Having   Expr
 	OrderBy  []OrderItem
 	Limit    *int64
@@ -124,19 +124,37 @@ type LiteralExpr struct {
 
 func (*LiteralExpr) exprNode() {}
 
-// FuncExpr represents an aggregate or scalar function call such as COUNT(*), SUM(amount).
+// FuncExpr represents an aggregate or scalar function call such as COUNT(*), SUM(amount),
+// LOWER(name), SUBSTR(name, 1, 3), or DATE_TRUNC('month', createdAt).
 type FuncExpr struct {
-	Name     string // normalized uppercase, e.g. COUNT, SUM, AVG, MIN, MAX
+	Name     string // normalized uppercase, e.g. COUNT, SUM, LOWER, DATE_TRUNC
 	Star     bool
 	Distinct bool
-	Arg      Expr
+	Arg      Expr   // first argument (kept for single-arg convenience)
+	Args     []Expr // all arguments in call order
 }
 
 func (*FuncExpr) exprNode() {}
 
-// ArithExpr represents a simple binary arithmetic expression (`+` or `-`) in UPDATE SET.
+// CaseWhen represents a single `WHEN <cond> THEN <then>` branch of a CASE expression.
+type CaseWhen struct {
+	Cond Expr
+	Then Expr
+}
+
+// CaseExpr represents both searched (`CASE WHEN cond THEN val ... END`)
+// and simple (`CASE operand WHEN val THEN res ... END`) SQL CASE expressions.
+type CaseExpr struct {
+	Operand Expr // nil for searched CASE
+	Whens   []CaseWhen
+	Else    Expr // nil if ELSE omitted (evaluates to NULL)
+}
+
+func (*CaseExpr) exprNode() {}
+
+// ArithExpr represents a binary arithmetic expression (`+`, `-`, `*`, `/`, `%`).
 type ArithExpr struct {
-	Op    string // + or -
+	Op    string // +, -, *, /, %
 	Left  Expr
 	Right Expr
 }

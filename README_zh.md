@@ -164,6 +164,15 @@ LEFT JOIN orders o ON u._id = o.userId
 WHERE u.role = 'member'
 ORDER BY o.amount DESC;
 
+-- CASE WHEN 条件表达式 + 日期/字符串标量函数 + 表达式分组
+SELECT YEAR(createdAt) AS yr,
+       UPPER(TRIM(dept)) AS udept,
+       SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END) AS paid_total
+FROM orders
+WHERE LOWER(status) IN ('paid', 'pending')
+GROUP BY yr, udept
+ORDER BY yr DESC;
+
 -- 预览生成的 MongoDB Find / Pipeline（在 --nodb 离线模式下也可用）
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 

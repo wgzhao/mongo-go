@@ -27,6 +27,8 @@ const (
 	tokGte       // >=
 	tokPlus      // +
 	tokMinus     // -
+	tokSlash     // /
+	tokPercent   // %
 )
 
 type token struct {
@@ -116,6 +118,12 @@ func (l *lexer) next() (token, error) {
 	case '+':
 		l.pos++
 		return token{kind: tokPlus, lit: "+", pos: start}, nil
+	case '/':
+		l.pos++
+		return token{kind: tokSlash, lit: "/", pos: start}, nil
+	case '%':
+		l.pos++
+		return token{kind: tokPercent, lit: "%", pos: start}, nil
 	case '=':
 		l.pos++
 		return token{kind: tokEq, lit: "=", pos: start}, nil
