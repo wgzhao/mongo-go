@@ -7,7 +7,7 @@
 [![badge](https://img.shields.io/badge/MongoDB-7%20%7C%208%20Tested-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
 [![badge](https://img.shields.io/badge/CGO-0%20Static%20Binary-2EA44F)](#安装)
 [![badge](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-
+[![badge](https://img.shields.io/badge/SQL%20Playground-Live%20WASM-10B981?logo=webassembly&logoColor=white)](https://wgzhao.github.io/mongo-go/#playground)
 
 **纯 Go、零 CGO 单二进制 MongoDB Shell —— 轻量替代 Node.js 版 `mongosh`，内置类 SQL 查询引擎。**
 

@@ -7,6 +7,7 @@
 [![badge](https://img.shields.io/badge/MongoDB-7%20%7C%208%20Tested-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
 [![badge](https://img.shields.io/badge/CGO-0%20Static%20Binary-2EA44F)](#installation)
 [![badge](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![badge](https://img.shields.io/badge/SQL%20Playground-Live%20WASM-10B981?logo=webassembly&logoColor=white)](https://wgzhao.github.io/mongo-go/#playground)
 
 **A pure Go, zero-CGO, single-binary MongoDB Shell — lightweight alternative to Node.js `mongosh`, with a built-in SQL-like query engine.**
 
