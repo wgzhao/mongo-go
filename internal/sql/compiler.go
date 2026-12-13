@@ -75,7 +75,7 @@ func CompileStmt(stmt Statement) (*Plan, error) {
 
 // Compile compiles a parsed SelectStmt into a MongoDB execution Plan.
 func Compile(stmt *SelectStmt) (*Plan, error) {
-	return compileSelect(stmt, nil, false)
+	return compileSelect(stmt, compileScope{}, false)
 }
 
 type compiledSubquery struct {
@@ -86,24 +86,51 @@ type compiledSubquery struct {
 	Warnings   []string
 }
 
-func compileSelect(stmt *SelectStmt, outerCTEs map[string]*compiledSubquery, forcePipeline bool) (*Plan, error) {
-	visibleCTEs := make(map[string]*compiledSubquery, len(outerCTEs)+len(stmt.CTEs))
-	for k, v := range outerCTEs {
+type compileScope struct {
+	ctes         map[string]*compiledSubquery
+	pendingCTEs  map[string]bool
+	outerAliases map[string]bool
+}
+
+func copyBoolMap(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+func compileSelect(stmt *SelectStmt, scope compileScope, forcePipeline bool) (*Plan, error) {
+	visibleCTEs := make(map[string]*compiledSubquery, len(scope.ctes)+len(stmt.CTEs))
+	for k, v := range scope.ctes {
 		visibleCTEs[k] = v
 	}
-	var cteWarnings []string
+	pending := copyBoolMap(scope.pendingCTEs)
 	localCTEs := make(map[string]bool, len(stmt.CTEs))
 	for _, cte := range stmt.CTEs {
 		if localCTEs[cte.Name] {
 			return nil, fmt.Errorf("duplicate CTE name %q", cte.Name)
 		}
 		localCTEs[cte.Name] = true
-		sub, err := compileToSubquery(cte.Query, visibleCTEs)
+		pending[cte.Name] = true
+	}
+	var cteWarnings []string
+	for _, cte := range stmt.CTEs {
+		sub, err := compileToSubquery(cte.Query, compileScope{
+			ctes:         visibleCTEs,
+			pendingCTEs:  pending,
+			outerAliases: scope.outerAliases,
+		})
 		if err != nil {
 			return nil, fmt.Errorf("CTE %q: %w", cte.Name, err)
 		}
+		delete(pending, cte.Name)
 		visibleCTEs[cte.Name] = sub
 		cteWarnings = append(cteWarnings, sub.Warnings...)
+	}
+
+	if stmt.From.Subquery == nil && pending[stmt.From.Name] {
+		return nil, fmt.Errorf("forward or self-referencing CTE %q is not supported", stmt.From.Name)
 	}
 
 	c := &compiler{
@@ -112,6 +139,8 @@ func compileSelect(stmt *SelectStmt, outerCTEs map[string]*compiledSubquery, for
 		joinAliases:        make(map[string]string),
 		unnestTableAliases: make(map[string]bool),
 		ctes:               visibleCTEs,
+		pendingCTEs:        pending,
+		outerAliases:       scope.outerAliases,
 		subqueryLookup:     make(map[*InSubqueryExpr]string),
 		warnings:           cteWarnings,
 	}
@@ -128,6 +157,9 @@ func compileSelect(stmt *SelectStmt, outerCTEs map[string]*compiledSubquery, for
 			}
 			continue
 		}
+		if j.Table.Subquery == nil && pending[j.Table.Name] {
+			return nil, fmt.Errorf("forward or self-referencing CTE %q is not supported", j.Table.Name)
+		}
 		if j.Table.Subquery != nil && j.Table.Alias == "" {
 			return nil, fmt.Errorf("subquery in JOIN requires an alias")
 		}
@@ -138,20 +170,35 @@ func compileSelect(stmt *SelectStmt, outerCTEs map[string]*compiledSubquery, for
 		}
 	}
 
+	if len(scope.outerAliases) > 0 {
+		if err := c.checkCorrelatedRefs(scope.outerAliases); err != nil {
+			return nil, err
+		}
+	}
+
 	if forcePipeline || c.needsPipeline() {
 		return c.compileAggregate()
 	}
 	return c.compileFind()
 }
 
-func compileToSubquery(stmt *SelectStmt, outerCTEs map[string]*compiledSubquery) (*compiledSubquery, error) {
-	plan, err := compileSelect(stmt, outerCTEs, true)
+func compileToSubquery(stmt *SelectStmt, scope compileScope) (*compiledSubquery, error) {
+	plan, err := compileSelect(stmt, scope, true)
 	if err != nil {
 		return nil, err
 	}
 	p := append([]bson.D(nil), plan.Pipeline...)
 	if plan.Limit != nil && *plan.Limit == 0 {
 		p = append(p, bson.D{{Key: "$match", Value: bson.D{{Key: "$expr", Value: false}}}})
+	} else if len(plan.EmptyAggregateRow) > 0 {
+		// Preserve SQL ungrouped-aggregate empty-input row (e.g. COUNT(*)=0) inside CTEs/subqueries.
+		p = []bson.D{
+			{{Key: "$facet", Value: bson.D{{Key: "r", Value: p}}}},
+			{{Key: "$replaceWith", Value: bson.D{{Key: "$ifNull", Value: bson.A{
+				bson.D{{Key: "$arrayElemAt", Value: bson.A{"$r", int32(0)}}},
+				plan.EmptyAggregateRow,
+			}}}}},
+		}
 	}
 	hasStar := false
 	for _, col := range stmt.Columns {
@@ -731,9 +778,138 @@ type compiler struct {
 	joinAliases        map[string]string
 	unnestTableAliases map[string]bool
 	ctes               map[string]*compiledSubquery
+	pendingCTEs        map[string]bool
+	outerAliases       map[string]bool
 	subqueryLookup     map[*InSubqueryExpr]string
 	subqueryFields     bson.A
 	warnings           []string
+}
+
+func (c *compiler) allVisibleAliases() map[string]bool {
+	out := copyBoolMap(c.outerAliases)
+	for k := range c.baseAliases {
+		out[k] = true
+	}
+	for k := range c.joinAliases {
+		out[k] = true
+	}
+	for k := range c.unnestTableAliases {
+		out[k] = true
+	}
+	return out
+}
+
+func (c *compiler) checkCorrelatedRefs(outerAliases map[string]bool) error {
+	checkIdent := func(name string) error {
+		if dot := strings.IndexByte(name, '.'); dot > 0 {
+			prefix := name[:dot]
+			if !c.baseAliases[prefix] && !c.unnestTableAliases[prefix] {
+				if _, isJoin := c.joinAliases[prefix]; !isJoin && outerAliases[prefix] {
+					return fmt.Errorf("correlated subquery referencing outer alias %q is not supported", prefix)
+				}
+			}
+		}
+		return nil
+	}
+	var walk func(e Expr) error
+	walk = func(e Expr) error {
+		if e == nil {
+			return nil
+		}
+		switch node := e.(type) {
+		case *IdentExpr:
+			return checkIdent(node.Name)
+		case *FuncExpr:
+			for _, a := range funcArgs(node) {
+				if err := walk(a); err != nil {
+					return err
+				}
+			}
+		case *CaseExpr:
+			if err := walk(node.Operand); err != nil {
+				return err
+			}
+			for _, w := range node.Whens {
+				if err := walk(w.Cond); err != nil {
+					return err
+				}
+				if err := walk(w.Then); err != nil {
+					return err
+				}
+			}
+			return walk(node.Else)
+		case *ArithExpr:
+			if err := walk(node.Left); err != nil {
+				return err
+			}
+			return walk(node.Right)
+		case *BinaryExpr:
+			if err := walk(node.Left); err != nil {
+				return err
+			}
+			return walk(node.Right)
+		case *UnaryExpr:
+			return walk(node.Expr)
+		case *InExpr:
+			if err := walk(node.Expr); err != nil {
+				return err
+			}
+			for _, v := range node.Values {
+				if err := walk(v); err != nil {
+					return err
+				}
+			}
+		case *InSubqueryExpr:
+			return walk(node.Expr)
+		case *BetweenExpr:
+			if err := walk(node.Expr); err != nil {
+				return err
+			}
+			if err := walk(node.Low); err != nil {
+				return err
+			}
+			return walk(node.High)
+		case *IsNullExpr:
+			return walk(node.Expr)
+		}
+		return nil
+	}
+	for _, col := range c.stmt.Columns {
+		if err := walk(col.Expr); err != nil {
+			return err
+		}
+	}
+	for _, j := range c.stmt.Joins {
+		if j.Unnest != nil {
+			if err := walk(j.Unnest.Expr); err != nil {
+				return err
+			}
+		} else {
+			if err := checkIdent(j.LeftField); err != nil {
+				return err
+			}
+			if err := checkIdent(j.RightField); err != nil {
+				return err
+			}
+		}
+	}
+	if err := walk(c.stmt.Where); err != nil {
+		return err
+	}
+	for _, g := range c.stmt.GroupBy {
+		if err := walk(g); err != nil {
+			return err
+		}
+	}
+	if err := walk(c.stmt.Having); err != nil {
+		return err
+	}
+	for _, o := range c.stmt.OrderBy {
+		if err := walk(o.Expr); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *compiler) maybeCoerceObjectID(field string, val any) any {
@@ -898,7 +1074,7 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 
 	// 0. Derived table or CTE in FROM -> prepend inner pipeline
 	if c.stmt.From.Subquery != nil {
-		sub, err := compileToSubquery(c.stmt.From.Subquery, c.ctes)
+		sub, err := compileToSubquery(c.stmt.From.Subquery, compileScope{ctes: c.ctes, pendingCTEs: c.pendingCTEs, outerAliases: c.outerAliases})
 		if err != nil {
 			return nil, fmt.Errorf("FROM subquery: %w", err)
 		}
@@ -963,7 +1139,7 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 		}
 		var joinSub *compiledSubquery
 		if j.Table.Subquery != nil {
-			joinSub, err = compileToSubquery(j.Table.Subquery, c.ctes)
+			joinSub, err = compileToSubquery(j.Table.Subquery, compileScope{ctes: c.ctes, pendingCTEs: c.pendingCTEs, outerAliases: c.allVisibleAliases()})
 			if err != nil {
 				return nil, fmt.Errorf("JOIN subquery: %w", err)
 			}
@@ -1066,7 +1242,7 @@ func (c *compiler) hoistWhereSubqueries(e Expr, plan *Plan) error {
 	case *UnaryExpr:
 		return c.hoistWhereSubqueries(node.Expr, plan)
 	case *InSubqueryExpr:
-		sub, err := compileToSubquery(node.Subquery, c.ctes)
+		sub, err := compileToSubquery(node.Subquery, compileScope{ctes: c.ctes, pendingCTEs: c.pendingCTEs, outerAliases: c.allVisibleAliases()})
 		if err != nil {
 			return fmt.Errorf("IN subquery: %w", err)
 		}
@@ -1961,7 +2137,7 @@ func (c *compiler) compileHavingFilterWithHook(
 	case *InSubqueryExpr:
 		tmpField, ok := c.subqueryLookup[node]
 		if !ok {
-			return nil, fmt.Errorf("IN (SELECT ...) subquery is only supported in WHERE clauses")
+			return nil, fmt.Errorf("IN (SELECT ...) subquery is only supported in SELECT WHERE clauses (not UPDATE/DELETE or HAVING)")
 		}
 		if !node.Not {
 			return bson.D{{Key: tmpField + ".0", Value: bson.D{{Key: "$exists", Value: true}}}}, nil

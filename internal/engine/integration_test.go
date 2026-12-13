@@ -857,4 +857,14 @@ func TestIntegrationSQLCTEAndSubqueries(t *testing.T) {
 	if !strings.Contains(out, "| 0") || !strings.Contains(out, "(1 row)") {
 		t.Fatalf("expected COUNT(*)=0 for LIMIT 0 derived table:\n%s", out)
 	}
+
+	// 6. Ungrouped aggregate over empty input inside CTE and derived table preserves synthesized row (cnt=0)
+	out = mustEval(t, eng, buf, `WITH c AS (SELECT COUNT(*) AS cnt FROM cte_users WHERE _id = 999) SELECT * FROM c`)
+	if !strings.Contains(out, "| 0") || !strings.Contains(out, "(1 row)") {
+		t.Fatalf("expected synthesized cnt=0 row from empty ungrouped-aggregate CTE:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `SELECT * FROM (SELECT COUNT(*) AS cnt FROM cte_users WHERE _id = 999) sub`)
+	if !strings.Contains(out, "| 0") || !strings.Contains(out, "(1 row)") {
+		t.Fatalf("expected synthesized cnt=0 row from empty ungrouped-aggregate derived table:\n%s", out)
+	}
 }

@@ -1239,7 +1239,8 @@ func TestCompileCTEAndSubqueries(t *testing.T) {
 		t.Fatalf("unexpected FROM derived table plan:\n%s", planDerived.FormatExplain())
 	}
 
-	// 5. WHERE IN (SELECT ...) and NOT IN (SELECT ...) with SELECT * unsetting temp fields
+	// 5. WHERE IN (SELECT ...) and NOT IN (SELECT ...) with SELECT * unsetting temp fields,
+	//    and verifying MongoDB-valid lowercase-prefixed $lookup let variable names.
 	stmtIn, err := Parse(`
 		SELECT * FROM users
 		WHERE _id IN (SELECT userId FROM orders WHERE status = 'paid')
@@ -1253,19 +1254,42 @@ func TestCompileCTEAndSubqueries(t *testing.T) {
 		t.Fatalf("Compile IN/NOT IN subquery failed: %v", err)
 	}
 	expIn := planIn.FormatExplain()
-	for _, want := range []string{`"$lookup"`, `"from": "orders"`, `"from": "banned"`, `"__sub_0.0"`, `"$exists": true`, `"$size": "$__sub_1"`, `"$unset"`} {
+	for _, want := range []string{`"$lookup"`, `"from": "orders"`, `"from": "banned"`, `"mgIn0"`, `"mgIn1"`, `"__sub_0.0"`, `"$exists": true`, `"$size": "$__sub_1"`, `"$unset"`} {
 		if !strings.Contains(expIn, want) {
 			t.Fatalf("expected %s in IN/NOT IN subquery explain:\n%s", want, expIn)
 		}
 	}
+	if strings.Contains(expIn, `"__in_`) || strings.Contains(expIn, `"__join_`) {
+		t.Fatalf("$lookup let variable names must start with a lowercase letter:\n%s", expIn)
+	}
 
-	// 6. Error cases
+	// 6. Ungrouped aggregate inside CTE/derived table wraps with $facet + $replaceWith to preserve empty-input row
+	stmtEmptyAgg, err := Parse(`WITH c AS (SELECT COUNT(*) AS cnt FROM orders WHERE _id = 999) SELECT * FROM c`)
+	if err != nil {
+		t.Fatalf("Parse empty-agg CTE failed: %v", err)
+	}
+	planEmptyAgg, err := Compile(stmtEmptyAgg)
+	if err != nil {
+		t.Fatalf("Compile empty-agg CTE failed: %v", err)
+	}
+	expEmptyAgg := planEmptyAgg.FormatExplain()
+	for _, want := range []string{`"$facet"`, `"$replaceWith"`, `"$arrayElemAt"`, `"cnt": 0`} {
+		if !strings.Contains(expEmptyAgg, want) {
+			t.Fatalf("expected %s in empty-agg CTE explain:\n%s", want, expEmptyAgg)
+		}
+	}
+
+	// 7. Error cases (including forward/self-referencing CTEs, correlated subqueries, and UPDATE/DELETE IN subqueries)
 	for _, bad := range []string{
 		`WITH RECURSIVE r AS (SELECT * FROM t) SELECT * FROM r`,
 		`WITH a AS (SELECT * FROM t), a AS (SELECT * FROM t) SELECT * FROM a`,
+		`WITH a AS (SELECT * FROM b), b AS (SELECT * FROM t) SELECT * FROM a`,
+		`WITH x AS (SELECT * FROM x) SELECT * FROM x`,
+		`SELECT * FROM t1 WHERE _id IN (SELECT v FROM t2 WHERE t2._id = t1._id)`,
 		`SELECT * FROM users u JOIN (SELECT userId FROM orders) ON u._id = userId`,
 		`SELECT name FROM users WHERE _id IN (SELECT userId, status FROM orders)`,
 		`SELECT name FROM users WHERE _id IN (SELECT * FROM orders)`,
+		`DELETE FROM users WHERE _id IN (SELECT userId FROM banned)`,
 	} {
 		s, err := ParseStmt(bad)
 		if err == nil {
