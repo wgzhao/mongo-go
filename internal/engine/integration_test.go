@@ -751,4 +751,35 @@ func TestIntegrationSQLUpsert(t *testing.T) {
 			t.Fatalf("expected incremented hits=11 and preserved label=main (%q):\n%s", want, out)
 		}
 	}
+
+	// 5. Existing matched doc missing the incremented field gets 0 + delta (not VALUES init 10)
+	mustEval(t, eng, buf, `db.upsert_counters.insertOne({ _id: "nohits", label: "existing" })`)
+	mustEval(t, eng, buf, `INSERT INTO upsert_counters (_id, hits, label) VALUES ('nohits', 10, 'new') ON CONFLICT (_id) DO UPDATE SET hits = hits + 1`)
+	out = mustEval(t, eng, buf, `SELECT _id, hits, label FROM upsert_counters WHERE _id = 'nohits'`)
+	for _, want := range []string{"| nohits", "| 1", "| existing"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected hits=1 (0+delta) on existing doc missing hits (%q):\n%s", want, out)
+		}
+	}
+
+	// 6. SET literal differing from VALUES + SET-only field: insert uses VALUES (and omits SET-only), conflict applies SET
+	mustEval(t, eng, buf, `INSERT INTO upsert_roles (_id, role) VALUES (1, 'member') ON CONFLICT (_id) DO UPDATE SET role = 'admin', promoted = true`)
+	out = mustEval(t, eng, buf, `SELECT _id, role, promoted FROM upsert_roles WHERE _id = 1`)
+	if !strings.Contains(out, "| member") || strings.Contains(out, "admin") || strings.Contains(out, "true") {
+		t.Fatalf("expected insert path to store role=member and omit promoted:\n%s", out)
+	}
+	mustEval(t, eng, buf, `INSERT INTO upsert_roles (_id, role) VALUES (1, 'member') ON CONFLICT (_id) DO UPDATE SET role = 'admin', promoted = true`)
+	out = mustEval(t, eng, buf, `SELECT _id, role, promoted FROM upsert_roles WHERE _id = 1`)
+	for _, want := range []string{"| admin", "| true"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected conflict path to update role=admin and promoted=true (%q):\n%s", want, out)
+		}
+	}
+
+	// 7. Duplicate conflict keys within one multi-row statement are applied sequentially
+	mustEval(t, eng, buf, `INSERT INTO upsert_dup (_id, visits) VALUES (1, 1), (1, 2) ON CONFLICT (_id) DO UPDATE SET visits = visits + EXCLUDED.visits`)
+	out = mustEval(t, eng, buf, `SELECT _id, visits FROM upsert_dup WHERE _id = 1`)
+	if !strings.Contains(out, "| 3") {
+		t.Fatalf("expected sequential application visits=3 for duplicate keys in one batch:\n%s", out)
+	}
 }

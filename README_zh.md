@@ -187,6 +187,7 @@ INSERT INTO users (name, age, profile.city, createdAt)
 VALUES ('Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')),
        ('Bob', 24, 'Shanghai', ISODate());
 
+-- 建议为冲突列建立唯一索引（多行 UPSERT 通过 bulkWrite 顺序执行，非单事务原子操作）
 INSERT INTO users (_id, name, visits)
 VALUES (1, 'Alice', 1)
 ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.name, visits = visits + 1;

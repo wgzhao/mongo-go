@@ -1077,8 +1077,8 @@ func TestCompileUpsert(t *testing.T) {
 		t.Fatalf("expected default _id conflict filter:\n%s", planShort.FormatExplain())
 	}
 
-	// 3. Single-row DO UPDATE SET with EXCLUDED.<col>, literal, $inc, and $setOnInsert
-	stmtUpd, err := ParseStmt(`INSERT INTO users (_id, name, role, visits) VALUES (1, 'Alice', 'member', 1) ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.name, status = 'active', visits = visits + EXCLUDED.visits`)
+	// 3. Single-row DO UPDATE SET with EXCLUDED.<col>, $inc, and $setOnInsert (classic operators)
+	stmtUpd, err := ParseStmt(`INSERT INTO users (_id, name, role, visits) VALUES (1, 'Alice', 'member', 1) ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.name, visits = visits + EXCLUDED.visits`)
 	if err != nil {
 		t.Fatalf("ParseStmt DO UPDATE failed: %v", err)
 	}
@@ -1089,7 +1089,7 @@ func TestCompileUpsert(t *testing.T) {
 	expUpd := planUpd.FormatExplain()
 	for _, want := range []string{
 		`db.users.updateOne({"_id":1}`,
-		`"$set":{"name":"Alice","status":"active"}`,
+		`"$set":{"name":"Alice"}`,
 		`"$inc":{"visits":1}`,
 		`"$setOnInsert":{"role":"member"}`,
 		`{"upsert":true}`,
@@ -1099,8 +1099,11 @@ func TestCompileUpsert(t *testing.T) {
 		}
 	}
 
-	// 4. Mismatched initial value for $inc field uses update pipeline to preserve INSERT initial value
-	stmtPipe, err := ParseStmt(`INSERT INTO counters (_id, hits, label) VALUES ('home', 10, 'main') ON CONFLICT (_id) DO UPDATE SET hits = hits + 1`)
+	// 4. Pipeline fallback preserves SQL insert-vs-conflict semantics:
+	//    - mismatched initial value for $inc field
+	//    - SET literal differing from VALUES (inserts 'member', updates to 'admin')
+	//    - SET-only field absent from VALUES (omitted via $$REMOVE on insert)
+	stmtPipe, err := ParseStmt(`INSERT INTO counters (_id, hits, role) VALUES ('home', 10, 'member') ON CONFLICT (_id) DO UPDATE SET hits = hits + 1, role = 'admin', status = 'updated'`)
 	if err != nil {
 		t.Fatalf("ParseStmt pipeline upsert failed: %v", err)
 	}
@@ -1109,7 +1112,7 @@ func TestCompileUpsert(t *testing.T) {
 		t.Fatalf("CompileStmt pipeline upsert failed: %v", err)
 	}
 	expPipe := planPipe.FormatExplain()
-	for _, want := range []string{`[{"$set":`, `"$type":"$hits"`, `"missing"`, `10`, `"$add"`} {
+	for _, want := range []string{`[{"$set":`, `"$objectToArray":"$$ROOT"`, `"member"`, `"admin"`, `"$$REMOVE"`, `"updated"`, `10`, `"$add"`} {
 		if !strings.Contains(expPipe, want) {
 			t.Fatalf("expected %s in pipeline upsert explain:\n%s", want, expPipe)
 		}
@@ -1140,10 +1143,12 @@ func TestCompileUpsert(t *testing.T) {
 		}
 	}
 
-	// 6. Error cases
+	// 6. Error cases (including NULL conflict target and immutable _id in DO UPDATE SET)
 	for _, bad := range []string{
 		`INSERT INTO users (name) VALUES ('Alice') ON CONFLICT DO NOTHING`,
 		`INSERT INTO users (name) VALUES ('Alice') ON CONFLICT (email) DO NOTHING`,
+		`INSERT INTO users (_id, email) VALUES (2, NULL) ON CONFLICT (email) DO NOTHING`,
+		`INSERT INTO users (_id, name) VALUES (1, 'Alice') ON CONFLICT (_id) DO UPDATE SET _id = 2`,
 		`INSERT INTO users (_id, name) VALUES (1, 'Alice') ON CONFLICT (_id, _id) DO NOTHING`,
 		`INSERT INTO users (_id, name) VALUES (1, 'Alice') ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.missing`,
 		`INSERT INTO users (_id, name) VALUES (1, 'Alice') ON CONFLICT (_id) DO UPDATE SET name = 'a', name = 'b'`,

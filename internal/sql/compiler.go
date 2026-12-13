@@ -176,6 +176,9 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 
 		filter := make(bson.D, 0, len(targetCols))
 		for _, col := range targetCols {
+			if rowMap[col] == nil {
+				return nil, fmt.Errorf("ON CONFLICT target column %q cannot be NULL (MongoDB treats {field: null} as matching missing fields)", col)
+			}
 			filter = append(filter, bson.E{Key: col, Value: rowMap[col]})
 		}
 
@@ -197,6 +200,9 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 
 		for _, a := range oc.Assignments {
 			field := c.resolveField(a.Field)
+			if field == "_id" {
+				return nil, fmt.Errorf("cannot update immutable _id field in ON CONFLICT DO UPDATE SET")
+			}
 			if updatedFields[field] {
 				return nil, fmt.Errorf("duplicate column %q in ON CONFLICT DO UPDATE SET", field)
 			}
@@ -204,7 +210,11 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 
 			switch val := a.Value.(type) {
 			case *LiteralExpr:
-				setDoc = append(setDoc, bson.E{Key: field, Value: c.maybeCoerceObjectIDIn("UPSERT", field, val.Value)})
+				coerced := c.maybeCoerceObjectIDIn("UPSERT", field, val.Value)
+				setDoc = append(setDoc, bson.E{Key: field, Value: coerced})
+				if initVal, hasInit := rowMap[field]; !hasInit || !valuesEqual(initVal, coerced) {
+					needsPipeline = true
+				}
 			case *IdentExpr:
 				exCol, ok := extractExcludedField(val.Name)
 				if !ok {
@@ -215,6 +225,9 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 					return nil, fmt.Errorf("ON CONFLICT DO UPDATE references unknown EXCLUDED column %q", exCol)
 				}
 				setDoc = append(setDoc, bson.E{Key: field, Value: exVal})
+				if initVal, hasInit := rowMap[field]; !hasInit || !valuesEqual(initVal, exVal) {
+					needsPipeline = true
+				}
 			case *ArithExpr:
 				lhs, ok1 := val.Left.(*IdentExpr)
 				if !ok1 || c.resolveField(lhs.Name) != field || (val.Op != "+" && val.Op != "-") {
@@ -242,10 +255,8 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 					return nil, fmt.Errorf("ON CONFLICT DO UPDATE %q: %w", field, err)
 				}
 				incDoc = append(incDoc, bson.E{Key: field, Value: delta})
-				if initVal, hasInit := rowMap[field]; hasInit {
-					if matched, ok := evalConstCompare("=", initVal, delta); !ok || !matched {
-						needsPipeline = true
-					}
+				if initVal, hasInit := rowMap[field]; !hasInit || !valuesEqual(initVal, delta) {
+					needsPipeline = true
 				}
 			default:
 				return nil, fmt.Errorf("unsupported ON CONFLICT DO UPDATE SET expression for %q", field)
@@ -253,6 +264,7 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 		}
 
 		if needsPipeline {
+			isInsert := upsertIsInsertExpr(targetCols, targetSet)
 			stage := bson.D{}
 			for _, col := range stmt.Columns {
 				if targetSet[col] || hasPathOverlap(col, updatedFields) {
@@ -261,14 +273,36 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 				stage = append(stage, bson.E{
 					Key: col,
 					Value: bson.D{{Key: "$cond", Value: bson.A{
-						bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$type", Value: "$" + col}}, "missing"}}},
+						isInsert,
 						pipelineLiteral(rowMap[col]),
 						"$" + col,
 					}}},
 				})
 			}
 			for _, e := range setDoc {
-				stage = append(stage, bson.E{Key: e.Key, Value: pipelineLiteral(e.Value)})
+				if initVal, hasInit := rowMap[e.Key]; hasInit {
+					if valuesEqual(initVal, e.Value) {
+						stage = append(stage, bson.E{Key: e.Key, Value: pipelineLiteral(e.Value)})
+					} else {
+						stage = append(stage, bson.E{
+							Key: e.Key,
+							Value: bson.D{{Key: "$cond", Value: bson.A{
+								isInsert,
+								pipelineLiteral(initVal),
+								pipelineLiteral(e.Value),
+							}}},
+						})
+					}
+				} else {
+					stage = append(stage, bson.E{
+						Key: e.Key,
+						Value: bson.D{{Key: "$cond", Value: bson.A{
+							isInsert,
+							"$$REMOVE",
+							pipelineLiteral(e.Value),
+						}}},
+					})
+				}
 			}
 			for _, e := range incDoc {
 				addExpr := bson.D{{Key: "$add", Value: bson.A{bson.D{{Key: "$ifNull", Value: bson.A{"$" + e.Key, int32(0)}}}, e.Value}}}
@@ -276,13 +310,20 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 					stage = append(stage, bson.E{
 						Key: e.Key,
 						Value: bson.D{{Key: "$cond", Value: bson.A{
-							bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$type", Value: "$" + e.Key}}, "missing"}}},
+							isInsert,
 							pipelineLiteral(initVal),
 							addExpr,
 						}}},
 					})
 				} else {
-					stage = append(stage, bson.E{Key: e.Key, Value: addExpr})
+					stage = append(stage, bson.E{
+						Key: e.Key,
+						Value: bson.D{{Key: "$cond", Value: bson.A{
+							isInsert,
+							"$$REMOVE",
+							addExpr,
+						}}},
+					})
 				}
 			}
 			ops = append(ops, UpsertOp{
@@ -318,6 +359,40 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 		UpsertOps:  ops,
 		Warnings:   c.warnings,
 	}, nil
+}
+
+func upsertIsInsertExpr(targetCols []string, targetSet map[string]bool) bson.D {
+	if !targetSet["_id"] {
+		return bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$type", Value: "$_id"}}, "missing"}}}
+	}
+	topKeys := make(map[string]bool, len(targetCols))
+	for _, col := range targetCols {
+		if dot := strings.IndexByte(col, '.'); dot > 0 {
+			topKeys[col[:dot]] = true
+		} else {
+			topKeys[col] = true
+		}
+	}
+	return bson.D{{
+		Key: "$eq",
+		Value: bson.A{
+			bson.D{{Key: "$size", Value: bson.D{{Key: "$objectToArray", Value: "$$ROOT"}}}},
+			int32(len(topKeys)),
+		},
+	}}
+}
+
+func valuesEqual(a, b any) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if matched, ok := evalConstCompare("=", a, b); ok {
+		return matched
+	}
+	return a == b
 }
 
 func extractExcludedField(name string) (string, bool) {
