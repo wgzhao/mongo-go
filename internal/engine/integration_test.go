@@ -565,4 +565,27 @@ func TestIntegrationSQLCaseAndScalarFunctions(t *testing.T) {
 			t.Fatalf("expected %q in grouped CASE/YEAR output:\n%s", want, out)
 		}
 	}
+
+	// 4. SELECT *, <expr> preserves all document fields alongside computed column
+	out = mustEval(t, eng, buf, `SELECT *, LOWER(TRIM(customer)) AS lname FROM expr_orders WHERE _id = 1`)
+	for _, want := range []string{"| eng", "| 120.45", "| alice", "(1 row)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in SELECT *, <expr> output:\n%s", want, out)
+		}
+	}
+
+	// 5. ORDER BY expression referencing a SELECT alias sorts accurately
+	out = mustEval(t, eng, buf, `SELECT TRIM(customer) AS cname, LOWER(TRIM(customer)) AS l FROM expr_orders ORDER BY UPPER(l) DESC`)
+	idxCharlie := strings.Index(out, "Charlie")
+	idxBob := strings.Index(out, "Bob")
+	idxAlice := strings.Index(out, "Alice")
+	if idxCharlie < 0 || idxBob < 0 || idxAlice < 0 || !(idxCharlie < idxBob && idxBob < idxAlice) {
+		t.Fatalf("expected descending order Charlie, Bob, Alice for ORDER BY UPPER(l) DESC:\n%s", out)
+	}
+
+	// 6. Bare boolean-valued CASE expression as HAVING root
+	out = mustEval(t, eng, buf, `SELECT dept, COUNT(*) AS cnt FROM expr_orders GROUP BY dept HAVING CASE WHEN COUNT(*) > 1 THEN true ELSE false END`)
+	if !strings.Contains(out, "| eng") || strings.Contains(out, "| sales") || !strings.Contains(out, "(1 row)") {
+		t.Fatalf("unexpected HAVING bare CASE output:\n%s", out)
+	}
 }

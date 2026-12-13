@@ -946,6 +946,7 @@ func (c *compiler) appendNonGroupStages(plan *Plan) error {
 	hasStar := false
 	explicitID := false
 	projectDoc := bson.D{}
+	starAddFields := bson.D{}
 
 	for i, col := range c.stmt.Columns {
 		if col.Star {
@@ -971,6 +972,7 @@ func (c *compiler) appendNonGroupStages(plan *Plan) error {
 				projectDoc = append(projectDoc, bson.E{Key: outName, Value: int32(1)})
 			} else {
 				projectDoc = append(projectDoc, bson.E{Key: outName, Value: "$" + field})
+				starAddFields = append(starAddFields, bson.E{Key: outName, Value: "$" + field})
 			}
 			plan.Columns = append(plan.Columns, outName)
 			continue
@@ -993,6 +995,7 @@ func (c *compiler) appendNonGroupStages(plan *Plan) error {
 		}
 		computedAliases[outName] = col.Expr
 		projectDoc = append(projectDoc, bson.E{Key: outName, Value: compiledVal})
+		starAddFields = append(starAddFields, bson.E{Key: outName, Value: compiledVal})
 		plan.Columns = append(plan.Columns, outName)
 	}
 
@@ -1041,6 +1044,21 @@ func (c *compiler) appendNonGroupStages(plan *Plan) error {
 	}
 
 	if len(c.stmt.OrderBy) > 0 {
+		orderByHook := func(e Expr) (any, bool, error) {
+			id, ok := e.(*IdentExpr)
+			if !ok {
+				return nil, false, nil
+			}
+			if compExpr, isComp := computedAliases[id.Name]; isComp {
+				val, err := c.compileAggExpr(compExpr, c.resolveField)
+				return val, true, err
+			}
+			if orig, isAlias := aliasMap[id.Name]; isAlias {
+				return "$" + orig, true, nil
+			}
+			return nil, false, nil
+		}
+
 		sortDoc := bson.D{}
 		var sortAddFields bson.D
 		var sortTmpKeys bson.A
@@ -1068,7 +1086,7 @@ func (c *compiler) appendNonGroupStages(plan *Plan) error {
 				sortDoc = append(sortDoc, bson.E{Key: field, Value: dir})
 				continue
 			}
-			compiled, err := c.compileAggExpr(ord.Expr, c.resolveField)
+			compiled, err := c.compileAggExprWith(ord.Expr, c.resolveField, orderByHook)
 			if err != nil {
 				return err
 			}
@@ -1086,7 +1104,12 @@ func (c *compiler) appendNonGroupStages(plan *Plan) error {
 		}
 	}
 
-	if !hasStar && len(projectDoc) > 0 {
+	if hasStar {
+		plan.Columns = nil
+		if len(starAddFields) > 0 {
+			plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$addFields", Value: starAddFields}})
+		}
+	} else if len(projectDoc) > 0 {
 		if !explicitID {
 			projectDoc = append(bson.D{{Key: "_id", Value: int32(0)}}, projectDoc...)
 		}
@@ -1366,6 +1389,9 @@ func (c *compiler) compileHavingFilterWithHook(
 			return bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: nil}}}}, nil
 		}
 		return bson.D{{Key: field, Value: nil}}, nil
+
+	case *CaseExpr, *FuncExpr:
+		return compileAsExpr(node)
 
 	case *LiteralExpr:
 		if b, ok := node.Value.(bool); ok {

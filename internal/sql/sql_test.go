@@ -840,3 +840,59 @@ func TestCompileNullMathWhereAndGroupByExpr(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileReviewRegressions(t *testing.T) {
+	// 1. SELECT *, <expr> must emit $addFields (not an empty pipeline) and clear Plan.Columns.
+	stmt, err := Parse(`SELECT *, LOWER(name) AS lname FROM users`)
+	if err != nil {
+		t.Fatalf("Parse(SELECT *, LOWER(name)): %v", err)
+	}
+	plan, err := Compile(stmt)
+	if err != nil {
+		t.Fatalf("Compile(SELECT *, LOWER(name)): %v", err)
+	}
+	exp := plan.FormatExplain()
+	if !strings.Contains(exp, `"$addFields"`) || !strings.Contains(exp, `"lname"`) || !strings.Contains(exp, `"$toLower"`) {
+		t.Fatalf("expected $addFields with lname in EXPLAIN:\n%s", exp)
+	}
+	if len(plan.Columns) != 0 {
+		t.Fatalf("expected empty Plan.Columns for SELECT *, <expr>, got %v", plan.Columns)
+	}
+
+	// 2. ORDER BY expression referencing a SELECT alias must substitute the alias expression,
+	// not sort on a non-existent "$l" field.
+	stmt2, err := Parse(`SELECT name, LOWER(name) AS l FROM users ORDER BY UPPER(l) DESC`)
+	if err != nil {
+		t.Fatalf("Parse(ORDER BY UPPER(l)): %v", err)
+	}
+	plan2, err := Compile(stmt2)
+	if err != nil {
+		t.Fatalf("Compile(ORDER BY UPPER(l)): %v", err)
+	}
+	exp2 := plan2.FormatExplain()
+	if strings.Contains(exp2, `"$l"`) {
+		t.Fatalf("ORDER BY UPPER(l) must not reference non-existent field \"$l\":\n%s", exp2)
+	}
+	if !strings.Contains(exp2, `"$toUpper"`) || !strings.Contains(exp2, `"$toLower"`) || !strings.Contains(exp2, `"__sort_0"`) {
+		t.Fatalf("expected expanded $toUpper($toLower($name)) sort key in EXPLAIN:\n%s", exp2)
+	}
+
+	// 3. Bare boolean-valued CASE expression as WHERE/HAVING root must compile via $expr.
+	for _, q := range []string{
+		`SELECT dept, COUNT(*) AS cnt FROM orders GROUP BY dept HAVING CASE WHEN COUNT(*) > 1 THEN true ELSE false END`,
+		`SELECT name FROM users WHERE CASE WHEN age >= 18 THEN true ELSE false END`,
+	} {
+		s, err := Parse(q)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", q, err)
+		}
+		p, err := Compile(s)
+		if err != nil {
+			t.Fatalf("Compile(%q): %v", q, err)
+		}
+		e := p.FormatExplain()
+		if !strings.Contains(e, `"$expr"`) || !strings.Contains(e, `"$switch"`) {
+			t.Fatalf("expected $expr with $switch for %q:\n%s", q, e)
+		}
+	}
+}
