@@ -402,10 +402,7 @@ func (e *Engine) printSQLCursorPage(sc *SQLCursor) error {
 		}
 	}
 	if hasMore {
-		if len(sc.warnings) > 0 {
-			e.printPlanWarnings(sc.warnings)
-			sc.warnings = nil
-		}
+		e.emitPlanWarnings(sc)
 		fmt.Fprintln(e.out, `Type "it" for more`)
 		return nil
 	}
@@ -416,11 +413,15 @@ func (e *Engine) printSQLCursorPage(sc *SQLCursor) error {
 	if truncated {
 		e.printTruncationWarning(sc.maxRows)
 	}
+	e.emitPlanWarnings(sc)
+	return nil
+}
+
+func (e *Engine) emitPlanWarnings(sc *SQLCursor) {
 	if len(sc.warnings) > 0 {
 		e.printPlanWarnings(sc.warnings)
 		sc.warnings = nil
 	}
-	return nil
 }
 
 func (e *Engine) handleShellCommand(line string) (bool, error) {

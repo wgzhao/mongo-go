@@ -979,4 +979,29 @@ func TestIntegrationSQLStreamingPaginationAndMaxRows(t *testing.T) {
 	if strings.TrimSpace(out) != "0" {
 		t.Fatalf("expected aggregate $out cursor count() to return 0 without error, got:\n%s", out)
 	}
+
+	// 6. Terminal-write ($merge) aggregate executes at most once across count()->toArray() and toArray()->count()
+	mustEval(t, eng, buf, `db.merge_target.insertOne({ _id: 1, runs: 0 })`)
+	out = mustEval(t, eng, buf, `
+		var c1 = db.stream_items.aggregate([
+			{ $match: { _id: 1 } },
+			{ $project: { _id: 1 } },
+			{ $merge: { into: "merge_target", on: "_id", whenMatched: [{ $set: { runs: { $add: ["$runs", 1] } } }], whenNotMatched: "discard" } }
+		]);
+		[c1.count(), c1.toArray().length, db.merge_target.findOne({ _id: 1 }).runs]
+	`)
+	if !strings.Contains(out, "[ 0, 0, 1 ]") {
+		t.Fatalf("expected count()->toArray() on $merge to run exactly once ([ 0, 0, 1 ]):\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `
+		var c2 = db.stream_items.aggregate([
+			{ $match: { _id: 1 } },
+			{ $project: { _id: 1 } },
+			{ $merge: { into: "merge_target", on: "_id", whenMatched: [{ $set: { runs: { $add: ["$runs", 1] } } }], whenNotMatched: "discard" } }
+		]);
+		[c2.toArray().length, c2.count(), db.merge_target.findOne({ _id: 1 }).runs]
+	`)
+	if !strings.Contains(out, "[ 0, 0, 2 ]") {
+		t.Fatalf("expected toArray()->count() on $merge to run exactly once ([ 0, 0, 2 ]):\n%s", out)
+	}
 }

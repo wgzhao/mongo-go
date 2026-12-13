@@ -258,21 +258,24 @@ func (c *ShellCursor) countDocs() (int64, error) {
 		return n, c.wrapTimeoutErr(err)
 	}
 
+	if hasTerminalWriteStage(c.pipeline) {
+		var n int64
+		for {
+			_, ok, err := c.nextDoc()
+			if err != nil {
+				return 0, err
+			}
+			if !ok {
+				break
+			}
+			n++
+		}
+		return n, nil
+	}
+
 	aggOpts := options.Aggregate()
 	if c.hintVal != nil {
 		aggOpts.SetHint(c.hintVal)
-	}
-	if hasTerminalWriteStage(c.pipeline) {
-		mc, err := coll.Aggregate(ctx, c.pipeline, aggOpts)
-		if err != nil {
-			return 0, c.wrapTimeoutErr(err)
-		}
-		defer mc.Close(ctx)
-		var n int64
-		for mc.Next(ctx) {
-			n++
-		}
-		return n, c.wrapTimeoutErr(mc.Err())
 	}
 
 	countPipe := make(bson.A, 0, len(c.pipeline)+1)
