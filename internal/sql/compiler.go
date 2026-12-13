@@ -972,7 +972,7 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 			joinSub = cte
 		}
 		if joinSub != nil {
-			letVar := fmt.Sprintf("__join_%d", joinSubIdx)
+			letVar := fmt.Sprintf("mgJoin%d", joinSubIdx)
 			joinSubIdx++
 			lookupPipe := clonePipeline(joinSub.Pipeline)
 			lookupPipe = append(lookupPipe, bson.D{{
@@ -1079,7 +1079,7 @@ func (c *compiler) hoistWhereSubqueries(e Expr, plan *Plan) error {
 		}
 		idx := len(c.subqueryFields)
 		tmpField := fmt.Sprintf("__sub_%d", idx)
-		letVar := fmt.Sprintf("__in_%d", idx)
+		letVar := fmt.Sprintf("mgIn%d", idx)
 		lookupPipe := clonePipeline(sub.Pipeline)
 		lookupPipe = append(lookupPipe,
 			bson.D{{
