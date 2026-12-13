@@ -896,3 +896,145 @@ func TestCompileReviewRegressions(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileUnnest(t *testing.T) {
+	// 1. Comma-separated UNNEST with alias
+	stmt, err := Parse(`SELECT o.id, item.sku, item.qty FROM orders o, UNNEST(o.items) AS item WHERE item.qty > 1 ORDER BY item.sku ASC`)
+	if err != nil {
+		t.Fatalf("Parse comma UNNEST failed: %v", err)
+	}
+	plan, err := Compile(stmt)
+	if err != nil {
+		t.Fatalf("Compile comma UNNEST failed: %v", err)
+	}
+	if plan.Kind != PlanAggregate {
+		t.Fatalf("expected PlanAggregate, got %s", plan.Kind)
+	}
+	exp := plan.FormatExplain()
+	for _, want := range []string{
+		`"$addFields"`,
+		`"item": "$items"`,
+		`"$unwind"`,
+		`"path": "$item"`,
+		`"preserveNullAndEmptyArrays": false`,
+		`"item.qty"`,
+		`"$gt": 1`,
+	} {
+		if !strings.Contains(exp, want) {
+			t.Fatalf("expected %s in EXPLAIN:\n%s", want, exp)
+		}
+	}
+
+	// 2. UNNEST without alias matching base field name skips redundant $addFields
+	stmtSame, err := Parse(`SELECT id, tags FROM posts, UNNEST(tags)`)
+	if err != nil {
+		t.Fatalf("Parse UNNEST default alias failed: %v", err)
+	}
+	planSame, err := Compile(stmtSame)
+	if err != nil {
+		t.Fatalf("Compile UNNEST default alias failed: %v", err)
+	}
+	expSame := planSame.FormatExplain()
+	if strings.Contains(expSame, `"$addFields"`) || !strings.Contains(expSame, `"path": "$tags"`) {
+		t.Fatalf("expected direct $unwind on $tags without $addFields:\n%s", expSame)
+	}
+
+	// 3. LEFT JOIN UNNEST ... ON true sets preserveNullAndEmptyArrays: true
+	stmtLeft, err := Parse(`SELECT o.id, tag FROM orders o LEFT JOIN UNNEST(o.tags) AS tag ON true`)
+	if err != nil {
+		t.Fatalf("Parse LEFT JOIN UNNEST failed: %v", err)
+	}
+	planLeft, err := Compile(stmtLeft)
+	if err != nil {
+		t.Fatalf("Compile LEFT JOIN UNNEST failed: %v", err)
+	}
+	if !strings.Contains(planLeft.FormatExplain(), `"preserveNullAndEmptyArrays": true`) {
+		t.Fatalf("expected preserveNullAndEmptyArrays: true:\n%s", planLeft.FormatExplain())
+	}
+
+	// 4. CROSS JOIN UNNEST with WITH ORDINALITY AS t(tag, pos) (1-based, null-safe)
+	stmtOrd, err := Parse(`SELECT o.id, t.tag, t.pos FROM orders o CROSS JOIN UNNEST(o.tags) WITH ORDINALITY AS t(tag, pos)`)
+	if err != nil {
+		t.Fatalf("Parse WITH ORDINALITY failed: %v", err)
+	}
+	planOrd, err := Compile(stmtOrd)
+	if err != nil {
+		t.Fatalf("Compile WITH ORDINALITY failed: %v", err)
+	}
+	expOrd := planOrd.FormatExplain()
+	for _, want := range []string{
+		`"includeArrayIndex": "pos"`,
+		`"$ifNull"`,
+		`"$add"`,
+		`"tag": 1`,
+		`"pos": 1`,
+	} {
+		if !strings.Contains(expOrd, want) {
+			t.Fatalf("expected %s in WITH ORDINALITY EXPLAIN:\n%s", want, expOrd)
+		}
+	}
+
+	// 5. WITH OFFSET AS idx (0-based, no +1 $addFields)
+	stmtOff, err := Parse(`SELECT o.id, tag, idx FROM orders o LEFT JOIN UNNEST(o.tags) AS tag WITH OFFSET AS idx`)
+	if err != nil {
+		t.Fatalf("Parse WITH OFFSET failed: %v", err)
+	}
+	planOff, err := Compile(stmtOff)
+	if err != nil {
+		t.Fatalf("Compile WITH OFFSET failed: %v", err)
+	}
+	expOff := planOff.FormatExplain()
+	if !strings.Contains(expOff, `"includeArrayIndex": "idx"`) || strings.Contains(expOff, `"$add"`) {
+		t.Fatalf("expected 0-based includeArrayIndex without $add:\n%s", expOff)
+	}
+
+	// 6. UNNEST(SPLIT(...)) expression
+	stmtSplit, err := Parse(`SELECT name, part FROM users, UNNEST(SPLIT(csv, ',')) AS part`)
+	if err != nil {
+		t.Fatalf("Parse UNNEST(SPLIT) failed: %v", err)
+	}
+	planSplit, err := Compile(stmtSplit)
+	if err != nil {
+		t.Fatalf("Compile UNNEST(SPLIT) failed: %v", err)
+	}
+	expSplit := planSplit.FormatExplain()
+	if !strings.Contains(expSplit, `"$split"`) || !strings.Contains(expSplit, `"path": "$part"`) {
+		t.Fatalf("expected $split + $unwind on $part:\n%s", expSplit)
+	}
+
+	// 7. Chained UNNEST + JOIN + GROUP BY + CASE WHEN
+	stmtChain, err := Parse(`SELECT u.name, tag, COUNT(*) AS cnt, SUM(CASE WHEN item.qty >= 2 THEN item.qty ELSE 0 END) AS bulk_qty
+		FROM orders o
+		INNER JOIN users u ON o.userId = u._id
+		CROSS JOIN UNNEST(o.items) AS item
+		CROSS JOIN UNNEST(item.tags) AS tag
+		GROUP BY u.name, tag`)
+	if err != nil {
+		t.Fatalf("Parse chained UNNEST + JOIN failed: %v", err)
+	}
+	planChain, err := Compile(stmtChain)
+	if err != nil {
+		t.Fatalf("Compile chained UNNEST + JOIN failed: %v", err)
+	}
+	expChain := planChain.FormatExplain()
+	for _, want := range []string{`"$lookup"`, `"path": "$item"`, `"path": "$tag"`, `"$group"`, `"$switch"`} {
+		if !strings.Contains(expChain, want) {
+			t.Fatalf("expected %s in chained EXPLAIN:\n%s", want, expChain)
+		}
+	}
+
+	// 8. Error cases
+	for _, bad := range []string{
+		`SELECT * FROM orders o LEFT JOIN UNNEST(o.tags) AS tag ON tag = 'a'`,
+		`SELECT * FROM users, UNNEST(SPLIT(csv, ','))`,
+		`SELECT * FROM users CROSS JOIN orders`,
+	} {
+		s, err := Parse(bad)
+		if err == nil {
+			_, err = Compile(s)
+		}
+		if err == nil {
+			t.Fatalf("expected error for invalid UNNEST SQL %q", bad)
+		}
+	}
+}

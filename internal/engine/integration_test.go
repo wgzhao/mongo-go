@@ -589,3 +589,98 @@ func TestIntegrationSQLCaseAndScalarFunctions(t *testing.T) {
 		t.Fatalf("unexpected HAVING bare CASE output:\n%s", out)
 	}
 }
+
+func TestIntegrationSQLUnnest(t *testing.T) {
+	_, eng, buf, _ := setupIntegrationEngine(t)
+
+	mustEval(t, eng, buf, `db.unnest_orders.insertMany([
+		{ _id: 1, customer: "Alice", csv: "go,mongo", tags: ["vip", "fast"], items: [
+			{ sku: "A1", qty: 2, labels: ["hot", "new"] },
+			{ sku: "B2", qty: 1, labels: ["sale"] }
+		]},
+		{ _id: 2, customer: "Bob", csv: "sql", tags: ["std"], items: [
+			{ sku: "A1", qty: 3, labels: ["hot"] }
+		]},
+		{ _id: 3, customer: "Charlie", csv: "", tags: [], items: [] }
+	])`)
+
+	// 1. Comma-separated scalar array UNNEST (INNER semantics drops empty tags)
+	out := mustEval(t, eng, buf, `SELECT o.customer, tag FROM unnest_orders o, UNNEST(o.tags) AS tag ORDER BY o._id ASC, tag ASC`)
+	for _, want := range []string{"| Alice", "| fast", "| vip", "| Bob", "| std", "(3 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in scalar UNNEST output:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "Charlie") {
+		t.Fatalf("expected INNER UNNEST to drop Charlie with empty tags:\n%s", out)
+	}
+
+	// 2. Subdocument array UNNEST + GROUP BY + SUM
+	out = mustEval(t, eng, buf, `
+		SELECT item.sku, SUM(item.qty) AS total_qty
+		FROM unnest_orders o
+		CROSS JOIN UNNEST(o.items) AS item
+		GROUP BY item.sku
+		ORDER BY total_qty DESC
+	`)
+	for _, want := range []string{"| A1", "| 5", "| B2", "| 1", "(2 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in grouped UNNEST output:\n%s", want, out)
+		}
+	}
+
+	// 3. LEFT JOIN UNNEST WITH ORDINALITY AS t(tag, pos) preserves empty array with null pos and 1-based positions
+	out = mustEval(t, eng, buf, `
+		SELECT o.customer, t.tag, t.pos
+		FROM unnest_orders o
+		LEFT JOIN UNNEST(o.tags) WITH ORDINALITY AS t(tag, pos) ON true
+		ORDER BY o._id ASC, t.pos ASC
+	`)
+	for _, want := range []string{"| Alice", "| vip", "| 1", "| fast", "| 2", "| Bob", "| std", "| Charlie", "| null", "(4 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in LEFT JOIN UNNEST WITH ORDINALITY output:\n%s", want, out)
+		}
+	}
+
+	// 4. WITH OFFSET AS idx (0-based)
+	out = mustEval(t, eng, buf, `
+		SELECT o.customer, tag, idx
+		FROM unnest_orders o
+		CROSS JOIN UNNEST(o.tags) AS tag WITH OFFSET AS idx
+		WHERE o._id = 1
+		ORDER BY idx ASC
+	`)
+	for _, want := range []string{"| vip", "| 0", "| fast", "| 1", "(2 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in WITH OFFSET output:\n%s", want, out)
+		}
+	}
+
+	// 5. UNNEST(SPLIT(...)) expression
+	out = mustEval(t, eng, buf, `
+		SELECT o.customer, part
+		FROM unnest_orders o, UNNEST(SPLIT(o.csv, ',')) AS part
+		WHERE o._id = 1
+		ORDER BY part ASC
+	`)
+	for _, want := range []string{"| go", "| mongo", "(2 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in UNNEST(SPLIT) output:\n%s", want, out)
+		}
+	}
+
+	// 6. Chained nested UNNEST
+	out = mustEval(t, eng, buf, `
+		SELECT lbl, COUNT(*) AS cnt
+		FROM unnest_orders o
+		CROSS JOIN UNNEST(o.items) AS item
+		CROSS JOIN UNNEST(item.labels) AS lbl
+		GROUP BY lbl
+		ORDER BY cnt DESC, lbl ASC
+	`)
+	for _, want := range []string{"| hot", "| 2", "| new", "| sale", "(3 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in chained UNNEST output:\n%s", want, out)
+		}
+	}
+}

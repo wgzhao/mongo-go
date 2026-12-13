@@ -173,6 +173,12 @@ WHERE LOWER(status) IN ('paid', 'pending')
 GROUP BY yr, udept
 ORDER BY yr DESC;
 
+-- UNNEST 数组展开（编译为 $unwind，支持 LEFT JOIN、WITH ORDINALITY / WITH OFFSET）
+SELECT o.id, item.sku, SUM(item.qty) AS total_qty
+FROM orders o
+CROSS JOIN UNNEST(o.items) AS item
+GROUP BY o.id, item.sku;
+
 -- 预览生成的 MongoDB Find / Pipeline（在 --nodb 离线模式下也可用）
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 
