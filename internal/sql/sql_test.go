@@ -1163,3 +1163,140 @@ func TestCompileUpsert(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileCTEAndSubqueries(t *testing.T) {
+	// 1. IsSQLQuery recognizes WITH ... AS (...) and EXPLAIN WITH ..., while ignoring JS `with (obj) {}`
+	for _, q := range []string{
+		`WITH cte AS (SELECT * FROM users) SELECT * FROM cte`,
+		`EXPLAIN WITH a AS (SELECT _id FROM users) SELECT * FROM a`,
+	} {
+		if !IsSQLQuery(q) {
+			t.Fatalf("expected IsSQLQuery(%q) == true", q)
+		}
+	}
+	if IsSQLQuery(`with (obj) { x = 1; }`) {
+		t.Fatal("expected JS with (obj) statement to return IsSQLQuery == false")
+	}
+
+	// 2. Chained CTEs in FROM
+	stmt, err := Parse(`
+		WITH paid AS (SELECT userId, amount FROM orders WHERE status = 'paid'),
+		     totals AS (SELECT userId, SUM(amount) AS total FROM paid GROUP BY userId)
+		SELECT userId, total FROM totals WHERE total >= 100 ORDER BY total DESC
+	`)
+	if err != nil {
+		t.Fatalf("Parse chained CTE failed: %v", err)
+	}
+	plan, err := Compile(stmt)
+	if err != nil {
+		t.Fatalf("Compile chained CTE failed: %v", err)
+	}
+	if plan.Kind != PlanAggregate || plan.Collection != "orders" {
+		t.Fatalf("expected PlanAggregate on orders, got %s on %s", plan.Kind, plan.Collection)
+	}
+	exp := plan.FormatExplain()
+	for _, want := range []string{`db.orders.aggregate([`, `"status": "paid"`, `"$group"`, `"$gte": 100`, `"total": -1`} {
+		if !strings.Contains(exp, want) {
+			t.Fatalf("expected %s in chained CTE explain:\n%s", want, exp)
+		}
+	}
+
+	// 3. CTE in JOIN compiles to pipeline $lookup + $unwind
+	stmtJoinCTE, err := Parse(`
+		WITH dept_avg AS (SELECT dept, AVG(salary) AS avg_sal FROM employees GROUP BY dept)
+		SELECT e.name, d.avg_sal
+		FROM employees e
+		LEFT JOIN dept_avg d ON e.dept = d.dept
+	`)
+	if err != nil {
+		t.Fatalf("Parse JOIN CTE failed: %v", err)
+	}
+	planJoinCTE, err := Compile(stmtJoinCTE)
+	if err != nil {
+		t.Fatalf("Compile JOIN CTE failed: %v", err)
+	}
+	expJoinCTE := planJoinCTE.FormatExplain()
+	for _, want := range []string{`"$lookup"`, `"from": "employees"`, `"let"`, `"pipeline"`, `"$group"`, `"preserveNullAndEmptyArrays": true`} {
+		if !strings.Contains(expJoinCTE, want) {
+			t.Fatalf("expected %s in JOIN CTE explain:\n%s", want, expJoinCTE)
+		}
+	}
+
+	// 4. Derived table in FROM and JOIN
+	stmtDerived, err := Parse(`
+		SELECT sub.dept, sub.cnt
+		FROM (SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept) AS sub
+		WHERE sub.cnt > 1
+	`)
+	if err != nil {
+		t.Fatalf("Parse FROM derived table failed: %v", err)
+	}
+	planDerived, err := Compile(stmtDerived)
+	if err != nil {
+		t.Fatalf("Compile FROM derived table failed: %v", err)
+	}
+	if planDerived.Collection != "employees" || !strings.Contains(planDerived.FormatExplain(), `"$gt": 1`) {
+		t.Fatalf("unexpected FROM derived table plan:\n%s", planDerived.FormatExplain())
+	}
+
+	// 5. WHERE IN (SELECT ...) and NOT IN (SELECT ...) with SELECT * unsetting temp fields,
+	//    and verifying MongoDB-valid lowercase-prefixed $lookup let variable names.
+	stmtIn, err := Parse(`
+		SELECT * FROM users
+		WHERE _id IN (SELECT userId FROM orders WHERE status = 'paid')
+		  AND _id NOT IN (SELECT userId FROM banned)
+	`)
+	if err != nil {
+		t.Fatalf("Parse IN/NOT IN subquery failed: %v", err)
+	}
+	planIn, err := Compile(stmtIn)
+	if err != nil {
+		t.Fatalf("Compile IN/NOT IN subquery failed: %v", err)
+	}
+	expIn := planIn.FormatExplain()
+	for _, want := range []string{`"$lookup"`, `"from": "orders"`, `"from": "banned"`, `"mgIn0"`, `"mgIn1"`, `"__sub_0.0"`, `"$exists": true`, `"$size": "$__sub_1"`, `"$unset"`} {
+		if !strings.Contains(expIn, want) {
+			t.Fatalf("expected %s in IN/NOT IN subquery explain:\n%s", want, expIn)
+		}
+	}
+	if strings.Contains(expIn, `"__in_`) || strings.Contains(expIn, `"__join_`) {
+		t.Fatalf("$lookup let variable names must start with a lowercase letter:\n%s", expIn)
+	}
+
+	// 6. Ungrouped aggregate inside CTE/derived table wraps with $facet + $replaceWith to preserve empty-input row
+	stmtEmptyAgg, err := Parse(`WITH c AS (SELECT COUNT(*) AS cnt FROM orders WHERE _id = 999) SELECT * FROM c`)
+	if err != nil {
+		t.Fatalf("Parse empty-agg CTE failed: %v", err)
+	}
+	planEmptyAgg, err := Compile(stmtEmptyAgg)
+	if err != nil {
+		t.Fatalf("Compile empty-agg CTE failed: %v", err)
+	}
+	expEmptyAgg := planEmptyAgg.FormatExplain()
+	for _, want := range []string{`"$facet"`, `"$replaceWith"`, `"$arrayElemAt"`, `"cnt": 0`} {
+		if !strings.Contains(expEmptyAgg, want) {
+			t.Fatalf("expected %s in empty-agg CTE explain:\n%s", want, expEmptyAgg)
+		}
+	}
+
+	// 7. Error cases (including forward/self-referencing CTEs, correlated subqueries, and UPDATE/DELETE IN subqueries)
+	for _, bad := range []string{
+		`WITH RECURSIVE r AS (SELECT * FROM t) SELECT * FROM r`,
+		`WITH a AS (SELECT * FROM t), a AS (SELECT * FROM t) SELECT * FROM a`,
+		`WITH a AS (SELECT * FROM b), b AS (SELECT * FROM t) SELECT * FROM a`,
+		`WITH x AS (SELECT * FROM x) SELECT * FROM x`,
+		`SELECT * FROM t1 WHERE _id IN (SELECT v FROM t2 WHERE t2._id = t1._id)`,
+		`SELECT * FROM users u JOIN (SELECT userId FROM orders) ON u._id = userId`,
+		`SELECT name FROM users WHERE _id IN (SELECT userId, status FROM orders)`,
+		`SELECT name FROM users WHERE _id IN (SELECT * FROM orders)`,
+		`DELETE FROM users WHERE _id IN (SELECT userId FROM banned)`,
+	} {
+		s, err := ParseStmt(bad)
+		if err == nil {
+			_, err = CompileStmt(s)
+		}
+		if err == nil {
+			t.Fatalf("expected error for invalid CTE/subquery SQL %q", bad)
+		}
+	}
+}

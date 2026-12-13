@@ -41,6 +41,16 @@ func IsSQLQuery(input string) bool {
 		}
 		return false
 	}
+	isWithSQL := func(fs []string) bool {
+		// Guard against JS `with (obj) { ... }` statements.
+		if len(fs) < 3 || !strings.EqualFold(fs[0], "WITH") || strings.HasPrefix(fs[1], "(") || strings.ContainsAny(fs[1], "(=;") {
+			return false
+		}
+		return strings.EqualFold(fs[2], "AS") || strings.EqualFold(fs[1], "RECURSIVE")
+	}
+	if isWithSQL(fields) {
+		return true
+	}
 	if isVerb(fields[0]) {
 		// Guard against JS assignments/calls like `select = 1`, `select()`, `update = 2`.
 		if strings.ContainsAny(fields[0], "(=;") {
@@ -63,13 +73,13 @@ func IsSQLQuery(input string) bool {
 		}
 		return true
 	}
-	if strings.EqualFold(fields[0], "EXPLAIN") && len(fields) >= 2 && isVerb(fields[1]) {
+	if strings.EqualFold(fields[0], "EXPLAIN") && len(fields) >= 2 && (isVerb(fields[1]) || isWithSQL(fields[1:])) {
 		return true
 	}
 	return false
 }
 
-// ParseStmt parses a SQL SELECT, INSERT, UPDATE, or DELETE statement (with optional EXPLAIN).
+// ParseStmt parses a SQL SELECT, WITH ... SELECT, INSERT, UPDATE, or DELETE statement (with optional EXPLAIN).
 func ParseStmt(input string) (Statement, error) {
 	tokens, err := tokenize(input)
 	if err != nil {
@@ -80,6 +90,12 @@ func ParseStmt(input string) (Statement, error) {
 
 	var stmt Statement
 	switch {
+	case p.isKeyword("WITH"):
+		s, err := p.parseWithSelectStmt(explain)
+		if err != nil {
+			return nil, err
+		}
+		stmt = s
 	case p.isKeyword("SELECT"):
 		s, err := p.parseSelectStmt(explain)
 		if err != nil {
@@ -185,6 +201,55 @@ var reservedClauseKeywords = map[string]bool{
 	"AND":    true, "OR": true, "ASC": true, "DESC": true,
 	"SET": true, "VALUES": true, "INTO": true,
 	"CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "END": true,
+}
+
+func (p *parser) parseQueryStmt(explain bool) (*SelectStmt, error) {
+	if p.isKeyword("WITH") {
+		return p.parseWithSelectStmt(explain)
+	}
+	return p.parseSelectStmt(explain)
+}
+
+func (p *parser) parseWithSelectStmt(explain bool) (*SelectStmt, error) {
+	if err := p.expectKeyword("WITH"); err != nil {
+		return nil, err
+	}
+	if p.matchKeyword("RECURSIVE") {
+		return nil, fmt.Errorf("WITH RECURSIVE CTEs are not supported")
+	}
+	var ctes []CTEDef
+	for {
+		if p.cur().kind != tokIdent {
+			return nil, fmt.Errorf("expected CTE name after WITH, got %q at position %d", p.cur().lit, p.cur().pos)
+		}
+		name := p.advance().lit
+		if err := p.expectKeyword("AS"); err != nil {
+			return nil, err
+		}
+		if p.cur().kind != tokLParen {
+			return nil, fmt.Errorf("expected '(' after CTE %q AS, got %q", name, p.cur().lit)
+		}
+		p.advance()
+		sub, err := p.parseQueryStmt(false)
+		if err != nil {
+			return nil, err
+		}
+		if p.cur().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')' after CTE %q query, got %q", name, p.cur().lit)
+		}
+		p.advance()
+		ctes = append(ctes, CTEDef{Name: name, Query: sub})
+		if p.cur().kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	stmt, err := p.parseSelectStmt(explain)
+	if err != nil {
+		return nil, err
+	}
+	stmt.CTEs = ctes
+	return stmt, nil
 }
 
 func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
@@ -592,10 +657,24 @@ func (p *parser) parseSelectList() ([]SelectItem, error) {
 }
 
 func (p *parser) parseTableRef() (TableRef, error) {
-	if p.cur().kind != tokIdent {
-		return TableRef{}, fmt.Errorf("expected collection name, got %q at position %d", p.cur().lit, p.cur().pos)
+	var ref TableRef
+	if p.cur().kind == tokLParen {
+		p.advance()
+		sub, err := p.parseQueryStmt(false)
+		if err != nil {
+			return TableRef{}, err
+		}
+		if p.cur().kind != tokRParen {
+			return TableRef{}, fmt.Errorf("expected ')' after subquery in FROM/JOIN, got %q", p.cur().lit)
+		}
+		p.advance()
+		ref.Subquery = sub
+	} else {
+		if p.cur().kind != tokIdent {
+			return TableRef{}, fmt.Errorf("expected collection name, got %q at position %d", p.cur().lit, p.cur().pos)
+		}
+		ref.Name = p.advance().lit
 	}
-	ref := TableRef{Name: p.advance().lit}
 	if p.matchKeyword("AS") {
 		if p.cur().kind != tokIdent {
 			return TableRef{}, fmt.Errorf("expected table alias after AS, got %q", p.cur().lit)
@@ -927,6 +1006,17 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 			return nil, fmt.Errorf("expected '(' after IN, got %q", p.cur().lit)
 		}
 		p.advance()
+		if p.isKeyword("SELECT") || p.isKeyword("WITH") {
+			sub, err := p.parseQueryStmt(false)
+			if err != nil {
+				return nil, err
+			}
+			if p.cur().kind != tokRParen {
+				return nil, fmt.Errorf("expected ')' after IN subquery, got %q", p.cur().lit)
+			}
+			p.advance()
+			return &InSubqueryExpr{Expr: left, Subquery: sub, Not: negated}, nil
+		}
 		var vals []Expr
 		for {
 			v, err := p.parseArithExpr()

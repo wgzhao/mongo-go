@@ -179,6 +179,13 @@ FROM orders o
 CROSS JOIN UNNEST(o.items) AS item
 GROUP BY o.id, item.sku;
 
+-- CTE（WITH ... AS (...)）与子查询（FROM/JOIN 派生表、WHERE [NOT] IN (SELECT ...)）
+WITH paid AS (SELECT userId, SUM(amount) AS total FROM orders WHERE status = 'paid' GROUP BY userId)
+SELECT u.name, p.total
+FROM users u
+LEFT JOIN paid p ON u._id = p.userId
+WHERE u._id IN (SELECT userId FROM paid WHERE total >= 100);
+
 -- 预览生成的 MongoDB Find / Pipeline（在 --nodb 离线模式下也可用）
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 
