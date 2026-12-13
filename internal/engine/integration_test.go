@@ -6,7 +6,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -415,4 +417,88 @@ func TestIntegrationSQLDML(t *testing.T) {
 	if !strings.Contains(out, "| 34") || strings.Contains(out, "Warning:") {
 		t.Fatalf("expected matched row without warning for explicit ObjectId(), got:\n%s", out)
 	}
+}
+
+func TestIntegrationProfileAppDBAuthSource(t *testing.T) {
+	_, eng, buf, dbName := setupIntegrationEngine(t)
+
+	baseURI := os.Getenv("MONGO_TEST_URI")
+	uBase, err := url.Parse(baseURI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", baseURI, err)
+	}
+	uBase.Path = "/" + dbName
+	targetURI := uBase.String()
+
+	acct := "appuser"
+	tok := fmt.Sprintf("it-%d", time.Now().UnixNano())
+	mustEval(t, eng, buf, fmt.Sprintf(
+		`db.runCommand({ createUser: %q, pwd: %q, roles: [{ role: "readWrite", db: %q }] })`,
+		acct, tok, dbName,
+	))
+	t.Cleanup(func() {
+		_, _ = eng.Eval(`db.runCommand({ dropAllUsersFromDatabase: 1 })`)
+	})
+
+	uCred, err := url.Parse(targetURI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", targetURI, err)
+	}
+	uCred.User = url.UserPassword(acct, tok)
+
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	store := &config.ProfileStore{
+		Profiles: map[string]config.Profile{
+			"uri_with_creds": {URI: uCred.String()},
+			"uri_saved_user": {URI: targetURI, Username: acct},
+		},
+	}
+	if err := config.SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatalf("SaveProfileStore: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	// 1. URI profile with embedded credentials and no authSource authenticates against dbName.
+	opts1, _, err := config.Parse([]string{"--config", cfgPath, "--profile", "uri_with_creds"})
+	if err != nil {
+		t.Fatalf("Parse(uri_with_creds): %v", err)
+	}
+	sess1, err := client.Connect(ctx, opts1)
+	if err != nil {
+		t.Fatalf("Connect(uri_with_creds) failed: %v", err)
+	}
+	_ = sess1.Close(ctx)
+
+	// 2. URI profile with saved Username (no password in URI) resolves AuthDB=dbName
+	// and authenticates against dbName once password is supplied (simulating prompt).
+	opts2, _, err := config.Parse([]string{"--config", cfgPath, "--profile", "uri_saved_user"})
+	if err != nil {
+		t.Fatalf("Parse(uri_saved_user): %v", err)
+	}
+	if opts2.AuthDB != dbName || !opts2.PromptPassword {
+		t.Fatalf("expected AuthDB=%q PromptPassword=true, got AuthDB=%q PromptPassword=%v", dbName, opts2.AuthDB, opts2.PromptPassword)
+	}
+	opts2.Password = tok
+	sess2, err := client.Connect(ctx, opts2)
+	if err != nil {
+		t.Fatalf("Connect(uri_saved_user) failed: %v", err)
+	}
+	_ = sess2.Close(ctx)
+
+	// 3. URI profile with --username override resolves AuthDB=dbName and authenticates.
+	opts3, _, err := config.Parse([]string{"--config", cfgPath, "--profile", "uri_with_creds", "--username", acct})
+	if err != nil {
+		t.Fatalf("Parse(uri_with_creds --username): %v", err)
+	}
+	if opts3.AuthDB != dbName || !opts3.PromptPassword {
+		t.Fatalf("expected AuthDB=%q PromptPassword=true, got AuthDB=%q PromptPassword=%v", dbName, opts3.AuthDB, opts3.PromptPassword)
+	}
+	opts3.Password = tok
+	sess3, err := client.Connect(ctx, opts3)
+	if err != nil {
+		t.Fatalf("Connect(uri_with_creds --username) failed: %v", err)
+	}
+	_ = sess3.Close(ctx)
 }

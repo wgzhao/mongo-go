@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/config"
@@ -311,5 +312,23 @@ func TestTimingFormatsAndOutRedirect(t *testing.T) {
 	}
 	if !strings.Contains(colorConsole.String(), "\x1b[") {
 		t.Fatalf("expected ANSI color to be restored on console after \\out closes, got:\n%q", colorConsole.String())
+	}
+
+	// Slow query threshold warning (with \timing off and on).
+	eng.SetSlowThreshold(1 * time.Nanosecond)
+	buf.Reset()
+	if _, err := eng.Eval(`print("slow-check")`); err != nil {
+		t.Fatalf("Eval(slow-check): %v", err)
+	}
+	if !strings.Contains(buf.String(), "Warning: slow query (") {
+		t.Fatalf("expected slow query warning, got:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if _, err := eng.Eval(`\timing on; print("slow-timed"); \timing off`); err != nil {
+		t.Fatalf("Eval(slow-timed): %v", err)
+	}
+	if !strings.Contains(buf.String(), "(SLOW)") {
+		t.Fatalf("expected (SLOW) marker with \\timing on, got:\n%s", buf.String())
 	}
 }

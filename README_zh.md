@@ -232,7 +232,14 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--nodb` | 不连接数据库直接启动 Shell | `false` |
 | `--json[=mode]` | 以 Extended JSON 输出（`relaxed` 或 `canonical`） | |
 | `--no-color` | 禁用 ANSI 彩色输出 | `false` |
+| `--profile` | 从已保存的连接配置（profile）加载连接参数 | |
+| `--save-profile` | 将当前连接参数保存为指定名称的 profile 后退出 | |
+| `--list-profiles` | 列出所有已保存的 profile（密码自动脱敏）后退出 | |
+| `--delete-profile` | 删除指定的 profile 后退出 | |
+| `--config` | 指定 profile 配置文件路径（也支持 `MONGO_GO_CONFIG` 环境变量） | `~/.mongo-go/profiles.json` |
 | `--timeout` | 单次数据库操作默认超时时间 | `30s` |
+| `--connect-timeout` | 初始连接与选主超时时间 | `10s` |
+| `--slow-query` | 慢查询告警阈值（如 `500ms`、`1s`，超出后输出耗时告警） | `0`（关闭） |
 | `-v, --version` | 显示版本信息 | |
 | `-h, --help` | 显示帮助信息 | |
 

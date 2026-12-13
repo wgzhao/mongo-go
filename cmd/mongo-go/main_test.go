@@ -112,3 +112,52 @@ func TestEvalStdinTrailingCommentAfterSemicolon(t *testing.T) {
 		t.Fatalf("unexpected output:\n%s", out.String())
 	}
 }
+
+func TestHandleProfileActions(t *testing.T) {
+	cfgPath := t.TempDir() + "/profiles.json"
+
+	// Save profile
+	opts, _, err := config.Parse([]string{
+		"--config", cfgPath,
+		"--save-profile", "prod",
+		"mongodb://alice:topsecret@db.example.com:27017/app",
+	})
+	if err != nil {
+		t.Fatalf("config.Parse save: %v", err)
+	}
+	var out, errOut bytes.Buffer
+	if handled, code := handleProfileActionsTo(opts, &out, &errOut); !handled || code != 0 {
+		t.Fatalf("save profile failed: handled=%v code=%d stderr=%q", handled, code, errOut.String())
+	}
+	if strings.Contains(out.String(), "topsecret") || !strings.Contains(out.String(), "alice:****@") {
+		t.Fatalf("save output leaked password or missing redaction: %q", out.String())
+	}
+
+	// List profiles
+	out.Reset()
+	errOut.Reset()
+	opts, _, err = config.Parse([]string{"--config", cfgPath, "--list-profiles"})
+	if err != nil {
+		t.Fatalf("config.Parse list: %v", err)
+	}
+	if handled, code := handleProfileActionsTo(opts, &out, &errOut); !handled || code != 0 {
+		t.Fatalf("list profiles failed: handled=%v code=%d stderr=%q", handled, code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "prod") || strings.Contains(out.String(), "topsecret") {
+		t.Fatalf("unexpected list output: %q", out.String())
+	}
+
+	// Delete profile
+	out.Reset()
+	errOut.Reset()
+	opts, _, err = config.Parse([]string{"--config", cfgPath, "--delete-profile", "prod"})
+	if err != nil {
+		t.Fatalf("config.Parse delete: %v", err)
+	}
+	if handled, code := handleProfileActionsTo(opts, &out, &errOut); !handled || code != 0 {
+		t.Fatalf("delete profile failed: handled=%v code=%d stderr=%q", handled, code, errOut.String())
+	}
+	if !strings.Contains(out.String(), `Deleted profile "prod"`) {
+		t.Fatalf("unexpected delete output: %q", out.String())
+	}
+}
