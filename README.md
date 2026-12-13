@@ -231,7 +231,14 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--nodb` | Start shell without connecting to a server | `false` |
 | `--json[=mode]` | Output Extended JSON (`relaxed` or `canonical`) | |
 | `--no-color` | Disable ANSI colors | `false` |
+| `--profile` | Load connection settings from a saved profile | |
+| `--save-profile` | Save current connection settings under a profile name and exit | |
+| `--list-profiles` | List all saved connection profiles (redacted) and exit | |
+| `--delete-profile` | Delete a saved connection profile and exit | |
+| `--config` | Path to profiles JSON file (also honors `MONGO_GO_CONFIG`) | `~/.mongo-go/profiles.json` |
 | `--timeout` | Default timeout per database operation | `30s` |
+| `--connect-timeout` | Timeout for initial connection and server selection | `10s` |
+| `--slow-query` | Warn when a query takes at least this duration (e.g. `500ms`, `1s`) | `0` (disabled) |
 | `-v, --version` | Show version information | |
 | `-h, --help` | Show help message | |
 

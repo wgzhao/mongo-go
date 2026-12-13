@@ -24,18 +24,19 @@ import (
 const cacheTTL = 5 * time.Second
 
 type Engine struct {
-	session    *client.Session
-	vm         *goja.Runtime
-	formatter  *output.Formatter
-	baseOut    io.Writer
-	baseColor  bool
-	out        io.Writer
-	outFile    *os.File
-	lastCursor *ShellCursor
-	sqlFormat  string
-	timing     bool
-	exitReq    bool
-	exitCode   int
+	session       *client.Session
+	vm            *goja.Runtime
+	formatter     *output.Formatter
+	baseOut       io.Writer
+	baseColor     bool
+	out           io.Writer
+	outFile       *os.File
+	lastCursor    *ShellCursor
+	sqlFormat     string
+	timing        bool
+	slowThreshold time.Duration
+	exitReq       bool
+	exitCode      int
 
 	cacheMu       sync.Mutex
 	cachedDB      string
@@ -58,6 +59,11 @@ func New(session *client.Session, formatter *output.Formatter) *Engine {
 	}
 	e.registerGlobals()
 	return e
+}
+
+// SetSlowThreshold configures a duration threshold above which slow query warnings are emitted.
+func (e *Engine) SetSlowThreshold(d time.Duration) {
+	e.slowThreshold = d
 }
 
 // Close flushes and closes any active \out output file.
@@ -198,11 +204,28 @@ func (e *Engine) evalSingle(trimmed string) (bool, error) {
 		return false, nil
 	}
 
-	shouldTime := e.timing && !isTimingSkippedCommand(trimmed)
+	shouldMeasure := (e.timing || e.slowThreshold > 0) && !isTimingSkippedCommand(trimmed)
 	start := time.Now()
 	printTiming := func() {
-		if shouldTime {
-			fmt.Fprintf(e.baseOut, "Time: %s\n", formatDuration(time.Since(start)))
+		if !shouldMeasure {
+			return
+		}
+		elapsed := time.Since(start)
+		isSlow := e.slowThreshold > 0 && elapsed >= e.slowThreshold
+		if e.timing {
+			if isSlow {
+				fmt.Fprintf(e.baseOut, "Time: %s (SLOW)\n", formatDuration(elapsed))
+			} else {
+				fmt.Fprintf(e.baseOut, "Time: %s\n", formatDuration(elapsed))
+			}
+			return
+		}
+		if isSlow {
+			w := e.baseOut
+			if e.isStructuredSQLMode() {
+				w = os.Stderr
+			}
+			fmt.Fprintf(w, "Warning: slow query (%s)\n", formatDuration(elapsed))
 		}
 	}
 
