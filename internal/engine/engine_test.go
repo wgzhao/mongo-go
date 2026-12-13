@@ -331,4 +331,36 @@ func TestTimingFormatsAndOutRedirect(t *testing.T) {
 	if !strings.Contains(buf.String(), "(SLOW)") {
 		t.Fatalf("expected (SLOW) marker with \\timing on, got:\n%s", buf.String())
 	}
+
+	// \limit meta-command
+	buf.Reset()
+	if _, err := eng.Eval(`\limit`); err != nil {
+		t.Fatalf("Eval(\\limit): %v", err)
+	}
+	if !strings.Contains(buf.String(), "unlimited (0)") {
+		t.Fatalf("expected unlimited default, got:\n%s", buf.String())
+	}
+
+	buf.Reset()
+	if _, err := eng.Eval(`\limit 250`); err != nil {
+		t.Fatalf("Eval(\\limit 250): %v", err)
+	}
+	if eng.MaxRows() != 250 || !strings.Contains(buf.String(), "set to 250") {
+		t.Fatalf("expected MaxRows=250, got %d, out=%q", eng.MaxRows(), buf.String())
+	}
+
+	buf.Reset()
+	if _, err := eng.Eval(`\limit off`); err != nil {
+		t.Fatalf("Eval(\\limit off): %v", err)
+	}
+	if eng.MaxRows() != 0 || !strings.Contains(buf.String(), "unlimited (0)") {
+		t.Fatalf("expected MaxRows=0 after \\limit off, got %d, out=%q", eng.MaxRows(), buf.String())
+	}
+
+	if _, err := eng.Eval(`\limit -10`); err == nil {
+		t.Fatal("expected error for negative \\limit")
+	}
+	if _, err := eng.Eval(`\limit abc`); err == nil {
+		t.Fatal("expected error for non-numeric \\limit")
+	}
 }

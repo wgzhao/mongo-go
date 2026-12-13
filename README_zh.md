@@ -267,6 +267,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--timeout` | 单次数据库操作默认超时时间 | `30s` |
 | `--connect-timeout` | 初始连接与选主超时时间 | `10s` |
 | `--slow-query` | 慢查询告警阈值（如 `500ms`、`1s`，超出后输出耗时告警） | `0`（关闭） |
+| `--max-rows` | 无 `LIMIT` 的 SQL `SELECT` 默认最大返回行数（`0` 表示不限制，交互模式下配合 `\limit` 与 `it` 分页） | `1000`（交互模式）/ `0`（非交互模式） |
 | `-v, --version` | 显示版本信息 | |
 | `-h, --help` | 显示帮助信息 | |
 

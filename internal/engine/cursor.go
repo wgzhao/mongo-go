@@ -15,8 +15,10 @@ import (
 )
 
 const (
-	cursorMarkerKey  = "__mongo_go_cursor__"
-	defaultBatchSize = 20
+	cursorMarkerKey    = "__mongo_go_cursor__"
+	defaultBatchSize   = 20
+	defaultSQLPageSize = 50
+	cursorCloseTimeout = 5 * time.Second
 )
 
 type ShellCursor struct {
@@ -35,9 +37,10 @@ type ShellCursor struct {
 	commentVal string
 	maxTimeMS  *int64
 
-	executed bool
-	docs     []bson.D
-	offset   int
+	mc     *mongo.Cursor
+	opened bool
+	closed bool
+	peeked *bson.D
 }
 
 func newFindCursor(eng *Engine, dbName, collName string, filter, projection bson.D) *ShellCursor {
@@ -60,20 +63,29 @@ func newAggCursor(eng *Engine, dbName, collName string, pipeline bson.A) *ShellC
 	}
 }
 
-func (c *ShellCursor) execute() error {
-	if c.executed {
+func (c *ShellCursor) opContext() (context.Context, context.CancelFunc) {
+	if c.maxTimeMS != nil && *c.maxTimeMS > 0 {
+		return context.WithTimeout(context.Background(), time.Duration(*c.maxTimeMS)*time.Millisecond)
+	}
+	return c.eng.session.OpContext()
+}
+
+func (c *ShellCursor) wrapTimeoutErr(err error) error {
+	if err != nil && c.maxTimeMS != nil && *c.maxTimeMS > 0 && errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("operation exceeded time limit (%dms)", *c.maxTimeMS)
+	}
+	return err
+}
+
+func (c *ShellCursor) open() error {
+	if c.opened {
 		return nil
 	}
 	if !c.eng.session.Connected() {
 		return fmt.Errorf("not connected to a MongoDB server (--nodb mode)")
 	}
-	ctx, cancel := c.eng.session.OpContext()
+	ctx, cancel := c.opContext()
 	defer cancel()
-	if c.maxTimeMS != nil && *c.maxTimeMS > 0 {
-		var cancel2 context.CancelFunc
-		ctx, cancel2 = context.WithTimeout(context.Background(), time.Duration(*c.maxTimeMS)*time.Millisecond)
-		defer cancel2()
-	}
 
 	coll := c.eng.session.SiblingDB(c.dbName).Collection(c.collName)
 
@@ -119,46 +131,94 @@ func (c *ShellCursor) execute() error {
 		mc, err = coll.Find(ctx, c.filter, findOpts)
 	}
 	if err != nil {
-		if c.maxTimeMS != nil && *c.maxTimeMS > 0 && errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Errorf("operation exceeded time limit (%dms)", *c.maxTimeMS)
-		}
-		return err
+		return c.wrapTimeoutErr(err)
 	}
-	defer mc.Close(ctx)
-
-	var docs []bson.D
-	if err := mc.All(ctx, &docs); err != nil {
-		if c.maxTimeMS != nil && *c.maxTimeMS > 0 && errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Errorf("operation exceeded time limit (%dms)", *c.maxTimeMS)
-		}
-		return err
-	}
-	if docs == nil {
-		docs = []bson.D{}
-	}
-	c.docs = docs
-	c.executed = true
+	c.mc = mc
+	c.opened = true
 	return nil
 }
 
-func (c *ShellCursor) NextBatch() ([]bson.D, bool, error) {
-	if err := c.execute(); err != nil {
+// Close releases the underlying MongoDB server cursor if open.
+func (c *ShellCursor) Close() {
+	if c == nil || c.closed {
+		return
+	}
+	c.closed = true
+	c.peeked = nil
+	if c.mc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), cursorCloseTimeout)
+		_ = c.mc.Close(ctx)
+		cancel()
+		c.mc = nil
+	}
+}
+
+func (c *ShellCursor) nextDoc() (bson.D, bool, error) {
+	if c.peeked != nil {
+		doc := *c.peeked
+		c.peeked = nil
+		return doc, true, nil
+	}
+	if c.closed {
+		return nil, false, nil
+	}
+	if err := c.open(); err != nil {
 		return nil, false, err
 	}
+	ctx, cancel := c.opContext()
+	defer cancel()
+	if c.mc.Next(ctx) {
+		var doc bson.D
+		if err := c.mc.Decode(&doc); err != nil {
+			c.Close()
+			return nil, false, err
+		}
+		return doc, true, nil
+	}
+	err := c.wrapTimeoutErr(c.mc.Err())
+	c.Close()
+	return nil, false, err
+}
+
+func (c *ShellCursor) hasMore() (bool, error) {
+	if c.peeked != nil {
+		return true, nil
+	}
+	if c.closed {
+		return false, nil
+	}
+	doc, ok, err := c.nextDoc()
+	if err != nil || !ok {
+		return false, err
+	}
+	c.peeked = &doc
+	return true, nil
+}
+
+func (c *ShellCursor) NextBatch() ([]bson.D, bool, error) {
 	size := defaultBatchSize
 	if c.batchSize != nil && *c.batchSize > 0 {
 		size = int(*c.batchSize)
 	}
-	if c.offset >= len(c.docs) {
-		return nil, false, nil
+	batch := make([]bson.D, 0, size)
+	for len(batch) < size {
+		doc, ok, err := c.nextDoc()
+		if err != nil {
+			return nil, false, err
+		}
+		if !ok {
+			break
+		}
+		batch = append(batch, doc)
 	}
-	end := c.offset + size
-	if end > len(c.docs) {
-		end = len(c.docs)
+	if len(batch) < size {
+		return batch, false, nil
 	}
-	batch := c.docs[c.offset:end]
-	c.offset = end
-	return batch, c.offset < len(c.docs), nil
+	more, err := c.hasMore()
+	if err != nil {
+		return batch, false, err
+	}
+	return batch, more, nil
 }
 
 func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
@@ -227,34 +287,48 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 	})
 	_ = obj.Set("pretty", func(call goja.FunctionCall) goja.Value { return obj })
 	_ = obj.Set("toArray", func(call goja.FunctionCall) goja.Value {
-		if err := c.execute(); err != nil {
-			panic(vm.NewGoError(err))
+		docs := []bson.D{}
+		for {
+			doc, ok, err := c.nextDoc()
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			if !ok {
+				break
+			}
+			docs = append(docs, doc)
 		}
-		rem := c.docs[c.offset:]
-		c.offset = len(c.docs)
-		return bsonconv.BSONToJS(vm, rem)
+		return bsonconv.BSONToJS(vm, docs)
 	})
 	_ = obj.Set("count", func(call goja.FunctionCall) goja.Value {
-		if err := c.execute(); err != nil {
-			panic(vm.NewGoError(err))
+		var n int64
+		for {
+			_, ok, err := c.nextDoc()
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			if !ok {
+				break
+			}
+			n++
 		}
-		return vm.ToValue(len(c.docs))
+		return vm.ToValue(n)
 	})
 	_ = obj.Set("hasNext", func(call goja.FunctionCall) goja.Value {
-		if err := c.execute(); err != nil {
+		more, err := c.hasMore()
+		if err != nil {
 			panic(vm.NewGoError(err))
 		}
-		return vm.ToValue(c.offset < len(c.docs))
+		return vm.ToValue(more)
 	})
 	_ = obj.Set("next", func(call goja.FunctionCall) goja.Value {
-		if err := c.execute(); err != nil {
+		doc, ok, err := c.nextDoc()
+		if err != nil {
 			panic(vm.NewGoError(err))
 		}
-		if c.offset >= len(c.docs) {
+		if !ok {
 			panic(vm.NewTypeError("cursor is exhausted"))
 		}
-		doc := c.docs[c.offset]
-		c.offset++
 		return bsonconv.BSONToJS(vm, doc)
 	})
 	_ = obj.Set("forEach", func(call goja.FunctionCall) goja.Value {
@@ -265,13 +339,16 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		if !ok {
 			panic(vm.NewTypeError("forEach argument must be a function"))
 		}
-		if err := c.execute(); err != nil {
-			panic(vm.NewGoError(err))
-		}
-		for c.offset < len(c.docs) {
-			doc := c.docs[c.offset]
-			c.offset++
+		for {
+			doc, ok, err := c.nextDoc()
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			if !ok {
+				break
+			}
 			if _, err := fn(goja.Undefined(), bsonconv.BSONToJS(vm, doc)); err != nil {
+				c.Close()
 				panic(err)
 			}
 		}
@@ -285,19 +362,18 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		if !ok {
 			panic(vm.NewTypeError("map argument must be a function"))
 		}
-		if err := c.execute(); err != nil {
-			panic(vm.NewGoError(err))
-		}
-		rem := len(c.docs) - c.offset
-		if rem < 0 {
-			rem = 0
-		}
-		results := make([]any, 0, rem)
-		for c.offset < len(c.docs) {
-			doc := c.docs[c.offset]
-			c.offset++
+		results := []any{}
+		for {
+			doc, ok, err := c.nextDoc()
+			if err != nil {
+				panic(vm.NewGoError(err))
+			}
+			if !ok {
+				break
+			}
 			res, err := fn(goja.Undefined(), bsonconv.BSONToJS(vm, doc))
 			if err != nil {
+				c.Close()
 				panic(err)
 			}
 			results = append(results, res)
@@ -369,4 +445,154 @@ func extractCursor(v goja.Value) *ShellCursor {
 	}
 	cur, _ := marker.Export().(*ShellCursor)
 	return cur
+}
+
+// SQLCursor lazily streams rows from a live MongoDB cursor for SQL SELECT queries,
+// supporting interactive "it" pagination and optional row-cap truncation detection.
+type SQLCursor struct {
+	eng       *Engine
+	mc        *mongo.Cursor
+	columns   []string
+	format    string
+	pageSize  int
+	maxRows   int64
+	returned  int64
+	emptyRow  bson.D
+	warnings  []string
+	truncated bool
+	closed    bool
+	peeked    *bson.D
+}
+
+func newSQLCursor(eng *Engine, mc *mongo.Cursor, columns []string, format string, pageSize int, maxRows int64, emptyRow bson.D, warnings []string) *SQLCursor {
+	if pageSize <= 0 {
+		pageSize = defaultSQLPageSize
+	}
+	return &SQLCursor{
+		eng:      eng,
+		mc:       mc,
+		columns:  columns,
+		format:   format,
+		pageSize: pageSize,
+		maxRows:  maxRows,
+		emptyRow: emptyRow,
+		warnings: warnings,
+	}
+}
+
+// Close releases the underlying MongoDB server cursor if open.
+func (sc *SQLCursor) Close() {
+	if sc == nil || sc.closed {
+		return
+	}
+	sc.closed = true
+	sc.peeked = nil
+	if sc.mc != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), cursorCloseTimeout)
+		_ = sc.mc.Close(ctx)
+		cancel()
+		sc.mc = nil
+	}
+}
+
+func (sc *SQLCursor) rawNext() (bson.D, bool, error) {
+	if sc.peeked != nil {
+		doc := *sc.peeked
+		sc.peeked = nil
+		return doc, true, nil
+	}
+	if sc.closed || sc.mc == nil {
+		return nil, false, nil
+	}
+	ctx, cancel := sc.eng.session.OpContext()
+	defer cancel()
+	if sc.mc.Next(ctx) {
+		var doc bson.D
+		if err := sc.mc.Decode(&doc); err != nil {
+			sc.Close()
+			return nil, false, err
+		}
+		return doc, true, nil
+	}
+	err := sc.mc.Err()
+	sc.Close()
+	return nil, false, err
+}
+
+func (sc *SQLCursor) nextDoc() (bson.D, bool, error) {
+	if sc.maxRows > 0 && sc.returned >= sc.maxRows {
+		if !sc.closed {
+			_, ok, err := sc.rawNext()
+			if err != nil {
+				return nil, false, err
+			}
+			if ok {
+				sc.truncated = true
+			}
+			sc.Close()
+		}
+		return nil, false, nil
+	}
+	doc, ok, err := sc.rawNext()
+	if err != nil {
+		return nil, false, err
+	}
+	if !ok {
+		if sc.returned == 0 && len(sc.emptyRow) > 0 {
+			row := sc.emptyRow
+			sc.emptyRow = nil
+			sc.returned = 1
+			return row, true, nil
+		}
+		return nil, false, nil
+	}
+	sc.returned++
+	return doc, true, nil
+}
+
+func (sc *SQLCursor) hasMore() (bool, error) {
+	if sc.maxRows > 0 && sc.returned >= sc.maxRows {
+		if !sc.closed {
+			_, ok, err := sc.rawNext()
+			if err != nil {
+				return false, err
+			}
+			if ok {
+				sc.truncated = true
+			}
+			sc.Close()
+		}
+		return false, nil
+	}
+	if sc.peeked != nil {
+		return true, nil
+	}
+	if sc.closed || sc.mc == nil {
+		return false, nil
+	}
+	doc, ok, err := sc.rawNext()
+	if err != nil || !ok {
+		return false, err
+	}
+	sc.peeked = &doc
+	return true, nil
+}
+
+// NextPage fetches up to pageSize documents for interactive SQL pagination.
+func (sc *SQLCursor) NextPage() (docs []bson.D, startRow, endRow int64, hasMore bool, truncated bool, err error) {
+	startRow = sc.returned + 1
+	docs = make([]bson.D, 0, sc.pageSize)
+	for len(docs) < sc.pageSize {
+		doc, ok, nerr := sc.nextDoc()
+		if nerr != nil {
+			return nil, startRow, sc.returned, false, sc.truncated, nerr
+		}
+		if !ok {
+			break
+		}
+		docs = append(docs, doc)
+	}
+	endRow = sc.returned
+	hasMore, err = sc.hasMore()
+	return docs, startRow, endRow, hasMore, sc.truncated, err
 }

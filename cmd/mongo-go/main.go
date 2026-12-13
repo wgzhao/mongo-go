@@ -91,6 +91,12 @@ func run() int {
 	formatter := output.New(os.Stdout, opts.JSON, useColor)
 	eng := engine.New(session, formatter)
 	defer eng.Close()
+	eng.SetInteractive(!nonInteractive)
+	if opts.MaxRowsSet {
+		eng.SetMaxRows(opts.MaxRows)
+	} else if !nonInteractive {
+		eng.SetMaxRows(engine.DefaultInteractiveMaxRows)
+	}
 	if opts.SlowQuery > 0 {
 		eng.SetSlowThreshold(opts.SlowQuery)
 	}

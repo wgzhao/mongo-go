@@ -104,3 +104,96 @@ func TestFormatCSVTSVMarkdown(t *testing.T) {
 		t.Fatalf("expected escaped backslash+pipe in Markdown, got:\n%s", bsPipeMD)
 	}
 }
+
+func TestStreamWriters(t *testing.T) {
+	docs := []bson.D{
+		{{Key: "name", Value: "Alice"}, {Key: "age", Value: int32(30)}},
+		{{Key: "name", Value: "Bob"}, {Key: "age", Value: int32(25)}},
+	}
+
+	// JSONStreamWriter matches Format([]bson.D) byte-for-byte
+	var jsonBuf strings.Builder
+	jw := NewJSONStreamWriter(&jsonBuf, false)
+	for _, d := range docs {
+		if err := jw.Write(d); err != nil {
+			t.Fatalf("JSONStreamWriter.Write: %v", err)
+		}
+	}
+	if err := jw.Close(); err != nil {
+		t.Fatalf("JSONStreamWriter.Close: %v", err)
+	}
+	wantJSON := New(nil, "relaxed", false).Format(docs) + "\n"
+	if jsonBuf.String() != wantJSON {
+		t.Fatalf("JSONStreamWriter mismatch:\ngot:\n%s\nwant:\n%s", jsonBuf.String(), wantJSON)
+	}
+
+	var emptyJSON strings.Builder
+	ejw := NewJSONStreamWriter(&emptyJSON, false)
+	if err := ejw.Close(); err != nil {
+		t.Fatalf("empty JSONStreamWriter.Close: %v", err)
+	}
+	if emptyJSON.String() != "[]\n" {
+		t.Fatalf("expected []\\n, got %q", emptyJSON.String())
+	}
+
+	// CSVStreamWriter with header discovery across > defaultHeaderSampleSize rows
+	var csvBuf strings.Builder
+	cw := NewCSVStreamWriter(&csvBuf, nil)
+	for i := 0; i < 120; i++ {
+		if err := cw.Write(bson.D{{Key: "k", Value: int32(i)}, {Key: "v", Value: "row"}}); err != nil {
+			t.Fatalf("CSVStreamWriter.Write: %v", err)
+		}
+	}
+	if err := cw.Close(); err != nil {
+		t.Fatalf("CSVStreamWriter.Close: %v", err)
+	}
+	csvLines := strings.Split(strings.TrimSuffix(csvBuf.String(), "\n"), "\n")
+	if len(csvLines) != 121 || csvLines[0] != "k,v" || csvLines[120] != "119,row" {
+		t.Fatalf("unexpected CSV stream output: lines=%d first=%q last=%q", len(csvLines), csvLines[0], csvLines[len(csvLines)-1])
+	}
+
+	// TSVStreamWriter
+	var tsvBuf strings.Builder
+	tw := NewTSVStreamWriter(&tsvBuf, []string{"name", "age"})
+	for _, d := range docs {
+		if err := tw.Write(d); err != nil {
+			t.Fatalf("TSVStreamWriter.Write: %v", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("TSVStreamWriter.Close: %v", err)
+	}
+	if got := strings.TrimSuffix(tsvBuf.String(), "\n"); got != FormatTSV(docs, []string{"name", "age"}) {
+		t.Fatalf("TSVStreamWriter mismatch:\ngot:\n%s\nwant:\n%s", got, FormatTSV(docs, []string{"name", "age"}))
+	}
+
+	// MarkdownStreamWriter (non-empty and empty)
+	var mdBuf strings.Builder
+	mw := NewMarkdownStreamWriter(&mdBuf, nil)
+	for _, d := range docs {
+		if err := mw.Write(d); err != nil {
+			t.Fatalf("MarkdownStreamWriter.Write: %v", err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("MarkdownStreamWriter.Close: %v", err)
+	}
+	if got := strings.TrimSuffix(mdBuf.String(), "\n"); got != FormatMarkdown(docs, nil) {
+		t.Fatalf("MarkdownStreamWriter mismatch:\ngot:\n%s\nwant:\n%s", got, FormatMarkdown(docs, nil))
+	}
+
+	var emptyMD strings.Builder
+	emw := NewMarkdownStreamWriter(&emptyMD, nil)
+	if err := emw.Close(); err != nil {
+		t.Fatalf("empty MarkdownStreamWriter.Close: %v", err)
+	}
+	if emptyMD.String() != "(0 rows)\n" {
+		t.Fatalf("expected (0 rows)\\n, got %q", emptyMD.String())
+	}
+
+	// FormatTableWithFooter
+	tbl := FormatTableWithFooter(docs, []string{"name"}, "(rows 1-2)")
+	if !strings.HasSuffix(tbl, "(rows 1-2)") {
+		t.Fatalf("expected custom footer (rows 1-2), got:\n%s", tbl)
+	}
+}
