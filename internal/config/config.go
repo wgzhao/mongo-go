@@ -222,6 +222,28 @@ func (o *Options) applySavedProfile(fs *pflag.FlagSet) error {
 		}
 		o.SlowQuery = d
 	}
+
+	// If credentials will be passed via Options (e.g. saved username without password,
+	// --username override, or interactive --password prompt), preserve the profile URI's
+	// effective authSource/authMechanism so client.Connect does not default to "admin".
+	if p.URI != "" && o.Username != "" {
+		if u, uerr := url.Parse(o.URI); uerr == nil {
+			if o.AuthDB == "" {
+				if src := u.Query().Get("authSource"); src != "" {
+					o.AuthDB = src
+				} else if db := strings.TrimPrefix(u.Path, "/"); db != "" {
+					o.AuthDB = db
+				} else {
+					o.AuthDB = "admin"
+				}
+			}
+			if o.AuthMech == "" {
+				if mech := u.Query().Get("authMechanism"); mech != "" {
+					o.AuthMech = mech
+				}
+			}
+		}
+	}
 	return nil
 }
 

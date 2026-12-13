@@ -338,3 +338,67 @@ func TestURIBackedProfileMultiHostOverrides(t *testing.T) {
 		t.Fatalf("expected query options preserved, got %q", u2.RawQuery)
 	}
 }
+
+func TestURIBackedProfileOptionsUsernamePreservesAuthSource(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+
+	plainURI := (&url.URL{
+		Scheme: "mongodb",
+		Host:   "db.local",
+		Path:   "/mydb",
+	}).String()
+	credURI := (&url.URL{
+		Scheme: "mongodb",
+		User:   url.UserPassword("alice", "pw"),
+		Host:   "db.local",
+		Path:   "/mydb",
+	}).String()
+	customSrcURI := (&url.URL{
+		Scheme:   "mongodb",
+		User:     url.User("alice"),
+		Host:     "db.local",
+		Path:     "/mydb",
+		RawQuery: "authSource=custom&authMechanism=SCRAM-SHA-256",
+	}).String()
+
+	store := &ProfileStore{
+		Profiles: map[string]Profile{
+			"saveduser": {URI: plainURI, Username: "alice"},
+			"creduri":   {URI: credURI},
+			"customsrc": {URI: customSrcURI},
+		},
+	}
+	if err := SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatalf("SaveProfileStore: %v", err)
+	}
+
+	// 1. Profile saved with -u alice + URI without authSource: AuthDB must resolve to "mydb".
+	opts1, _, err := Parse([]string{"--config", cfgPath, "--profile", "saveduser"})
+	if err != nil {
+		t.Fatalf("Parse(saveduser): %v", err)
+	}
+	if opts1.Username != "alice" || opts1.AuthDB != "mydb" || !opts1.PromptPassword {
+		t.Fatalf("expected user=alice authDB=mydb prompt=true, got user=%q authDB=%q prompt=%v",
+			opts1.Username, opts1.AuthDB, opts1.PromptPassword)
+	}
+
+	// 2. --profile creduri --username bob: AuthDB must resolve to "mydb", not "admin".
+	opts2, _, err := Parse([]string{"--config", cfgPath, "--profile", "creduri", "--username", "bob"})
+	if err != nil {
+		t.Fatalf("Parse(creduri --username bob): %v", err)
+	}
+	if opts2.Username != "bob" || opts2.AuthDB != "mydb" || !opts2.PromptPassword {
+		t.Fatalf("expected user=bob authDB=mydb prompt=true, got user=%q authDB=%q prompt=%v",
+			opts2.Username, opts2.AuthDB, opts2.PromptPassword)
+	}
+
+	// 3. --profile customsrc --password (prompt): explicit authSource=custom & authMechanism preserved.
+	opts3, _, err := Parse([]string{"--config", cfgPath, "--profile", "customsrc", "--password"})
+	if err != nil {
+		t.Fatalf("Parse(customsrc --password): %v", err)
+	}
+	if opts3.Username != "alice" || opts3.AuthDB != "custom" || opts3.AuthMech != "SCRAM-SHA-256" || !opts3.PromptPassword {
+		t.Fatalf("expected user=alice authDB=custom mech=SCRAM-SHA-256 prompt=true, got user=%q authDB=%q mech=%q prompt=%v",
+			opts3.Username, opts3.AuthDB, opts3.AuthMech, opts3.PromptPassword)
+	}
+}
