@@ -938,5 +938,39 @@ func TestIntegrationSQLStreamingPaginationAndMaxRows(t *testing.T) {
 	if !strings.HasPrefix(strings.TrimSpace(out), "[") || !strings.HasSuffix(strings.TrimSpace(out), "]") || !strings.Contains(out, `"item-12"`) {
 		t.Fatalf("unexpected streaming JSON output:\n%s", out)
 	}
+
+	// 4. Interactive markdown pagination emits page footers + "it" prompt
+	eng.SetInteractive(true)
+	eng.SetSQLPageSize(5)
+	mustEval(t, eng, buf, `\format markdown`)
+	out = mustEval(t, eng, buf, `SELECT _id, label FROM stream_items ORDER BY _id ASC`)
+	if !strings.Contains(out, "| 1 | item-1 |") || !strings.Contains(out, "(rows 1-5)") || !strings.Contains(out, `Type "it" for more`) {
+		t.Fatalf("unexpected interactive markdown page 1:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `it`)
+	if !strings.Contains(out, "| 6 | item-6 |") || !strings.Contains(out, "(rows 6-10)") || !strings.Contains(out, `Type "it" for more`) {
+		t.Fatalf("unexpected interactive markdown page 2:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `it`)
+	if !strings.Contains(out, "| 12 | item-12 |") || !strings.Contains(out, "(rows 11-12, 12 total)") || strings.Contains(out, `Type "it" for more`) {
+		t.Fatalf("unexpected interactive markdown final page:\n%s", out)
+	}
 	mustEval(t, eng, buf, `\format table`)
+	eng.SetInteractive(false)
+
+	// 5. ShellCursor.count() must NOT consume the cursor (find and aggregate)
+	out = mustEval(t, eng, buf, `
+		var c = db.stream_items.find().sort({ _id: 1 }).limit(5);
+		[c.count(), c.toArray().length]
+	`)
+	if !strings.Contains(out, "[ 5, 5 ]") {
+		t.Fatalf("expected find cursor count() to preserve toArray() (got [ 5, 5 ]):\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `
+		var c = db.stream_items.aggregate([{ $match: { _id: { $lte: 4 } } }]);
+		[c.count(), c.toArray().length]
+	`)
+	if !strings.Contains(out, "[ 4, 4 ]") {
+		t.Fatalf("expected aggregate cursor count() to preserve toArray() (got [ 4, 4 ]):\n%s", out)
+	}
 }

@@ -21,6 +21,74 @@ const (
 	cursorCloseTimeout = 5 * time.Second
 )
 
+// docIterator abstracts *mongo.Cursor so cursor state machines can be unit-tested without MongoDB.
+type docIterator interface {
+	Next(ctx context.Context) bool
+	Decode(val any) error
+	Err() error
+	Close(ctx context.Context) error
+}
+
+// liveCursor manages single-document lookahead, decoding, and cleanup for a docIterator.
+type liveCursor struct {
+	iter   docIterator
+	closed bool
+	peeked *bson.D
+}
+
+func (lc *liveCursor) close() {
+	if lc.closed {
+		return
+	}
+	lc.closed = true
+	lc.peeked = nil
+	if lc.iter != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), cursorCloseTimeout)
+		_ = lc.iter.Close(ctx)
+		cancel()
+		lc.iter = nil
+	}
+}
+
+func (lc *liveCursor) next(opCtx func() (context.Context, context.CancelFunc)) (bson.D, bool, error) {
+	if lc.peeked != nil {
+		doc := *lc.peeked
+		lc.peeked = nil
+		return doc, true, nil
+	}
+	if lc.closed || lc.iter == nil {
+		return nil, false, nil
+	}
+	ctx, cancel := opCtx()
+	defer cancel()
+	if lc.iter.Next(ctx) {
+		var doc bson.D
+		if err := lc.iter.Decode(&doc); err != nil {
+			lc.close()
+			return nil, false, err
+		}
+		return doc, true, nil
+	}
+	err := lc.iter.Err()
+	lc.close()
+	return nil, false, err
+}
+
+func (lc *liveCursor) hasNext(opCtx func() (context.Context, context.CancelFunc)) (bool, error) {
+	if lc.peeked != nil {
+		return true, nil
+	}
+	if lc.closed || lc.iter == nil {
+		return false, nil
+	}
+	doc, ok, err := lc.next(opCtx)
+	if err != nil || !ok {
+		return false, err
+	}
+	lc.peeked = &doc
+	return true, nil
+}
+
 type ShellCursor struct {
 	eng        *Engine
 	dbName     string
@@ -37,10 +105,8 @@ type ShellCursor struct {
 	commentVal string
 	maxTimeMS  *int64
 
-	mc     *mongo.Cursor
 	opened bool
-	closed bool
-	peeked *bson.D
+	live   liveCursor
 }
 
 func newFindCursor(eng *Engine, dbName, collName string, filter, projection bson.D) *ShellCursor {
@@ -133,66 +199,87 @@ func (c *ShellCursor) open() error {
 	if err != nil {
 		return c.wrapTimeoutErr(err)
 	}
-	c.mc = mc
+	c.live.iter = mc
 	c.opened = true
 	return nil
 }
 
 // Close releases the underlying MongoDB server cursor if open.
 func (c *ShellCursor) Close() {
-	if c == nil || c.closed {
+	if c == nil {
 		return
 	}
-	c.closed = true
-	c.peeked = nil
-	if c.mc != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), cursorCloseTimeout)
-		_ = c.mc.Close(ctx)
-		cancel()
-		c.mc = nil
-	}
+	c.live.close()
 }
 
 func (c *ShellCursor) nextDoc() (bson.D, bool, error) {
-	if c.peeked != nil {
-		doc := *c.peeked
-		c.peeked = nil
-		return doc, true, nil
-	}
-	if c.closed {
+	if c.live.closed {
 		return nil, false, nil
 	}
 	if err := c.open(); err != nil {
 		return nil, false, err
 	}
-	ctx, cancel := c.opContext()
-	defer cancel()
-	if c.mc.Next(ctx) {
-		var doc bson.D
-		if err := c.mc.Decode(&doc); err != nil {
-			c.Close()
-			return nil, false, err
-		}
-		return doc, true, nil
-	}
-	err := c.wrapTimeoutErr(c.mc.Err())
-	c.Close()
-	return nil, false, err
+	doc, ok, err := c.live.next(c.opContext)
+	return doc, ok, c.wrapTimeoutErr(err)
 }
 
 func (c *ShellCursor) hasMore() (bool, error) {
-	if c.peeked != nil {
-		return true, nil
-	}
-	if c.closed {
+	if c.live.closed {
 		return false, nil
 	}
-	doc, ok, err := c.nextDoc()
-	if err != nil || !ok {
+	if err := c.open(); err != nil {
 		return false, err
 	}
-	c.peeked = &doc
-	return true, nil
+	more, err := c.live.hasNext(c.opContext)
+	return more, c.wrapTimeoutErr(err)
+}
+
+// countDocs counts matching documents server-side without consuming or advancing c.live.
+func (c *ShellCursor) countDocs() (int64, error) {
+	if !c.eng.session.Connected() {
+		return 0, fmt.Errorf("not connected to a MongoDB server (--nodb mode)")
+	}
+	ctx, cancel := c.opContext()
+	defer cancel()
+
+	coll := c.eng.session.SiblingDB(c.dbName).Collection(c.collName)
+	if !c.isAgg {
+		countOpts := options.Count()
+		if c.skipVal != nil {
+			countOpts.SetSkip(*c.skipVal)
+		}
+		if c.limitVal != nil {
+			countOpts.SetLimit(*c.limitVal)
+		}
+		if c.hintVal != nil {
+			countOpts.SetHint(c.hintVal)
+		}
+		n, err := coll.CountDocuments(ctx, c.filter, countOpts)
+		return n, c.wrapTimeoutErr(err)
+	}
+
+	countPipe := make(bson.A, 0, len(c.pipeline)+1)
+	countPipe = append(countPipe, c.pipeline...)
+	countPipe = append(countPipe, bson.D{{Key: "$count", Value: "n"}})
+	aggOpts := options.Aggregate()
+	if c.hintVal != nil {
+		aggOpts.SetHint(c.hintVal)
+	}
+	mc, err := coll.Aggregate(ctx, countPipe, aggOpts)
+	if err != nil {
+		return 0, c.wrapTimeoutErr(err)
+	}
+	defer mc.Close(ctx)
+	if !mc.Next(ctx) {
+		return 0, c.wrapTimeoutErr(mc.Err())
+	}
+	var res struct {
+		N int64 `bson:"n"`
+	}
+	if err := mc.Decode(&res); err != nil {
+		return 0, err
+	}
+	return res.N, nil
 }
 
 func (c *ShellCursor) NextBatch() ([]bson.D, bool, error) {
@@ -301,16 +388,9 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		return bsonconv.BSONToJS(vm, docs)
 	})
 	_ = obj.Set("count", func(call goja.FunctionCall) goja.Value {
-		var n int64
-		for {
-			_, ok, err := c.nextDoc()
-			if err != nil {
-				panic(vm.NewGoError(err))
-			}
-			if !ok {
-				break
-			}
-			n++
+		n, err := c.countDocs()
+		if err != nil {
+			panic(vm.NewGoError(err))
 		}
 		return vm.ToValue(n)
 	})
@@ -447,11 +527,12 @@ func extractCursor(v goja.Value) *ShellCursor {
 	return cur
 }
 
-// SQLCursor lazily streams rows from a live MongoDB cursor for SQL SELECT queries,
-// supporting interactive "it" pagination and optional row-cap truncation detection.
+// SQLCursor lazily streams rows from a live MongoDB cursor (or test docIterator)
+// for SQL SELECT queries, supporting interactive "it" pagination and optional
+// row-cap truncation detection.
 type SQLCursor struct {
 	eng       *Engine
-	mc        *mongo.Cursor
+	live      liveCursor
 	columns   []string
 	format    string
 	pageSize  int
@@ -460,17 +541,15 @@ type SQLCursor struct {
 	emptyRow  bson.D
 	warnings  []string
 	truncated bool
-	closed    bool
-	peeked    *bson.D
 }
 
-func newSQLCursor(eng *Engine, mc *mongo.Cursor, columns []string, format string, pageSize int, maxRows int64, emptyRow bson.D, warnings []string) *SQLCursor {
+func newSQLCursor(eng *Engine, iter docIterator, columns []string, format string, pageSize int, maxRows int64, emptyRow bson.D, warnings []string) *SQLCursor {
 	if pageSize <= 0 {
 		pageSize = defaultSQLPageSize
 	}
 	return &SQLCursor{
 		eng:      eng,
-		mc:       mc,
+		live:     liveCursor{iter: iter},
 		columns:  columns,
 		format:   format,
 		pageSize: pageSize,
@@ -480,60 +559,41 @@ func newSQLCursor(eng *Engine, mc *mongo.Cursor, columns []string, format string
 	}
 }
 
-// Close releases the underlying MongoDB server cursor if open.
+// Close releases the underlying cursor if open.
 func (sc *SQLCursor) Close() {
-	if sc == nil || sc.closed {
+	if sc == nil {
 		return
 	}
-	sc.closed = true
-	sc.peeked = nil
-	if sc.mc != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), cursorCloseTimeout)
-		_ = sc.mc.Close(ctx)
-		cancel()
-		sc.mc = nil
-	}
+	sc.live.close()
 }
 
-func (sc *SQLCursor) rawNext() (bson.D, bool, error) {
-	if sc.peeked != nil {
-		doc := *sc.peeked
-		sc.peeked = nil
-		return doc, true, nil
+func (sc *SQLCursor) opContext() (context.Context, context.CancelFunc) {
+	return sc.eng.session.OpContext()
+}
+
+func (sc *SQLCursor) probeTruncation() error {
+	if sc.live.closed {
+		return nil
 	}
-	if sc.closed || sc.mc == nil {
-		return nil, false, nil
+	_, ok, err := sc.live.next(sc.opContext)
+	if err != nil {
+		return err
 	}
-	ctx, cancel := sc.eng.session.OpContext()
-	defer cancel()
-	if sc.mc.Next(ctx) {
-		var doc bson.D
-		if err := sc.mc.Decode(&doc); err != nil {
-			sc.Close()
-			return nil, false, err
-		}
-		return doc, true, nil
+	if ok {
+		sc.truncated = true
 	}
-	err := sc.mc.Err()
-	sc.Close()
-	return nil, false, err
+	sc.live.close()
+	return nil
 }
 
 func (sc *SQLCursor) nextDoc() (bson.D, bool, error) {
 	if sc.maxRows > 0 && sc.returned >= sc.maxRows {
-		if !sc.closed {
-			_, ok, err := sc.rawNext()
-			if err != nil {
-				return nil, false, err
-			}
-			if ok {
-				sc.truncated = true
-			}
-			sc.Close()
+		if err := sc.probeTruncation(); err != nil {
+			return nil, false, err
 		}
 		return nil, false, nil
 	}
-	doc, ok, err := sc.rawNext()
+	doc, ok, err := sc.live.next(sc.opContext)
 	if err != nil {
 		return nil, false, err
 	}
@@ -552,30 +612,12 @@ func (sc *SQLCursor) nextDoc() (bson.D, bool, error) {
 
 func (sc *SQLCursor) hasMore() (bool, error) {
 	if sc.maxRows > 0 && sc.returned >= sc.maxRows {
-		if !sc.closed {
-			_, ok, err := sc.rawNext()
-			if err != nil {
-				return false, err
-			}
-			if ok {
-				sc.truncated = true
-			}
-			sc.Close()
+		if err := sc.probeTruncation(); err != nil {
+			return false, err
 		}
 		return false, nil
 	}
-	if sc.peeked != nil {
-		return true, nil
-	}
-	if sc.closed || sc.mc == nil {
-		return false, nil
-	}
-	doc, ok, err := sc.rawNext()
-	if err != nil || !ok {
-		return false, err
-	}
-	sc.peeked = &doc
-	return true, nil
+	return sc.live.hasNext(sc.opContext)
 }
 
 // NextPage fetches up to pageSize documents for interactive SQL pagination.

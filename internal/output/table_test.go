@@ -197,3 +197,60 @@ func TestStreamWriters(t *testing.T) {
 		t.Fatalf("expected custom footer (rows 1-2), got:\n%s", tbl)
 	}
 }
+
+func TestStreamWritersEmptyDocsBoundedSampling(t *testing.T) {
+	// Writing > defaultHeaderSampleSize empty documents must not grow the header
+	// sample buffer unboundedly; sampling stops once the cap is reached.
+	const totalDocs = defaultHeaderSampleSize + 50
+
+	var csvBuf strings.Builder
+	cw := NewCSVStreamWriter(&csvBuf, nil)
+	for i := 0; i < totalDocs; i++ {
+		if err := cw.Write(bson.D{}); err != nil {
+			t.Fatalf("CSVStreamWriter.Write(%d): %v", i, err)
+		}
+	}
+	if !cw.base.samplingDone || len(cw.base.buf) != 0 {
+		t.Fatalf("expected CSV samplingDone=true and cleared buf, got samplingDone=%v len(buf)=%d", cw.base.samplingDone, len(cw.base.buf))
+	}
+	if err := cw.Close(); err != nil {
+		t.Fatalf("CSVStreamWriter.Close: %v", err)
+	}
+	if csvBuf.String() != "" {
+		t.Fatalf("expected empty CSV output for all-empty docs, got %q", csvBuf.String())
+	}
+
+	var tsvBuf strings.Builder
+	tw := NewTSVStreamWriter(&tsvBuf, nil)
+	for i := 0; i < totalDocs; i++ {
+		if err := tw.Write(bson.D{}); err != nil {
+			t.Fatalf("TSVStreamWriter.Write(%d): %v", i, err)
+		}
+	}
+	if !tw.base.samplingDone || len(tw.base.buf) != 0 {
+		t.Fatalf("expected TSV samplingDone=true and cleared buf, got samplingDone=%v len(buf)=%d", tw.base.samplingDone, len(tw.base.buf))
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatalf("TSVStreamWriter.Close: %v", err)
+	}
+	if tsvBuf.String() != "" {
+		t.Fatalf("expected empty TSV output for all-empty docs, got %q", tsvBuf.String())
+	}
+
+	var mdBuf strings.Builder
+	mw := NewMarkdownStreamWriter(&mdBuf, nil)
+	for i := 0; i < totalDocs; i++ {
+		if err := mw.Write(bson.D{}); err != nil {
+			t.Fatalf("MarkdownStreamWriter.Write(%d): %v", i, err)
+		}
+	}
+	if !mw.base.samplingDone || len(mw.base.buf) != 0 {
+		t.Fatalf("expected Markdown samplingDone=true and cleared buf, got samplingDone=%v len(buf)=%d", mw.base.samplingDone, len(mw.base.buf))
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("MarkdownStreamWriter.Close: %v", err)
+	}
+	if mdBuf.String() != "(0 rows)\n" {
+		t.Fatalf("expected (0 rows)\\n for all-empty Markdown docs, got %q", mdBuf.String())
+	}
+}

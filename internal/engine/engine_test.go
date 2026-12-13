@@ -3,11 +3,14 @@ package engine
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/config"
@@ -362,5 +365,199 @@ func TestTimingFormatsAndOutRedirect(t *testing.T) {
 	}
 	if _, err := eng.Eval(`\limit abc`); err == nil {
 		t.Fatal("expected error for non-numeric \\limit")
+	}
+}
+
+type sliceDocIterator struct {
+	docs   []bson.D
+	idx    int
+	closed bool
+	err    error
+}
+
+func (s *sliceDocIterator) Next(context.Context) bool {
+	if s.closed || s.idx >= len(s.docs) {
+		return false
+	}
+	s.idx++
+	return true
+}
+
+func (s *sliceDocIterator) Decode(val any) error {
+	p, ok := val.(*bson.D)
+	if !ok {
+		return fmt.Errorf("unexpected decode target %T", val)
+	}
+	*p = s.docs[s.idx-1]
+	return nil
+}
+
+func (s *sliceDocIterator) Err() error {
+	return s.err
+}
+
+func (s *sliceDocIterator) Close(context.Context) error {
+	s.closed = true
+	return nil
+}
+
+func makeTestDocs(n int) []bson.D {
+	docs := make([]bson.D, 0, n)
+	for i := 1; i <= n; i++ {
+		docs = append(docs, bson.D{
+			{Key: "_id", Value: int32(i)},
+			{Key: "label", Value: fmt.Sprintf("item-%d", i)},
+		})
+	}
+	return docs
+}
+
+func TestSQLCursorPaginationTruncationAndStreaming(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+
+	// 1. Interactive table and markdown multi-page pagination via "it"
+	for _, format := range []string{"table", "markdown"} {
+		t.Run("interactive_"+format, func(t *testing.T) {
+			var buf bytes.Buffer
+			eng := New(sess, output.New(&buf, "", false))
+			defer eng.Close()
+			eng.SetInteractive(true)
+			eng.SetSQLPageSize(5)
+			eng.sqlFormat = format
+
+			iter := &sliceDocIterator{docs: makeTestDocs(12)}
+			sc := newSQLCursor(eng, iter, []string{"_id", "label"}, format, 5, 0, nil, nil)
+			if err := eng.streamSQLCursor(sc); err != nil {
+				t.Fatalf("streamSQLCursor(%s) page 1: %v", format, err)
+			}
+			out := buf.String()
+			if !strings.Contains(out, "item-1") || !strings.Contains(out, "item-5") || strings.Contains(out, "item-6") {
+				t.Fatalf("%s page 1 rows mismatch:\n%s", format, out)
+			}
+			if !strings.Contains(out, "(rows 1-5)") || !strings.Contains(out, `Type "it" for more`) {
+				t.Fatalf("%s page 1 missing footer or it prompt:\n%s", format, out)
+			}
+			if eng.lastSQLCursor == nil || iter.closed {
+				t.Fatalf("%s page 1 should keep cursor open", format)
+			}
+
+			buf.Reset()
+			if _, err := eng.Eval("it"); err != nil {
+				t.Fatalf("%s page 2 it: %v", format, err)
+			}
+			out = buf.String()
+			if !strings.Contains(out, "item-6") || !strings.Contains(out, "item-10") || !strings.Contains(out, "(rows 6-10)") || !strings.Contains(out, `Type "it" for more`) {
+				t.Fatalf("%s page 2 mismatch:\n%s", format, out)
+			}
+
+			buf.Reset()
+			if _, err := eng.Eval("it"); err != nil {
+				t.Fatalf("%s page 3 it: %v", format, err)
+			}
+			out = buf.String()
+			if !strings.Contains(out, "item-11") || !strings.Contains(out, "item-12") || !strings.Contains(out, "(rows 11-12, 12 total)") || strings.Contains(out, `Type "it" for more`) {
+				t.Fatalf("%s final page mismatch:\n%s", format, out)
+			}
+			if !iter.closed || eng.lastSQLCursor != nil {
+				t.Fatalf("%s final page must close iterator and clear lastSQLCursor (closed=%v, cur=%v)", format, iter.closed, eng.lastSQLCursor)
+			}
+		})
+	}
+
+	// 2. maxRows truncation probe: 6 docs with maxRows=5 warns; exact 5 docs does not warn
+	t.Run("truncation_probe", func(t *testing.T) {
+		var buf bytes.Buffer
+		eng := New(sess, output.New(&buf, "", false))
+		defer eng.Close()
+
+		iterTrunc := &sliceDocIterator{docs: makeTestDocs(6)}
+		scTrunc := newSQLCursor(eng, iterTrunc, []string{"_id", "label"}, "table", 50, 5, nil, nil)
+		if err := eng.streamSQLCursor(scTrunc); err != nil {
+			t.Fatalf("streamSQLCursor truncated: %v", err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "(5 rows)") || strings.Contains(out, "item-6") || !strings.Contains(out, "Warning: result truncated at 5 rows") {
+			t.Fatalf("expected truncation at 5 rows with warning:\n%s", out)
+		}
+		if !iterTrunc.closed {
+			t.Fatal("expected truncated iterator to be closed")
+		}
+
+		buf.Reset()
+		iterExact := &sliceDocIterator{docs: makeTestDocs(5)}
+		scExact := newSQLCursor(eng, iterExact, []string{"_id", "label"}, "table", 50, 5, nil, nil)
+		if err := eng.streamSQLCursor(scExact); err != nil {
+			t.Fatalf("streamSQLCursor exact: %v", err)
+		}
+		out = buf.String()
+		if !strings.Contains(out, "(5 rows)") || strings.Contains(out, "Warning: result truncated") {
+			t.Fatalf("expected exact 5 rows with no truncation warning:\n%s", out)
+		}
+		if !iterExact.closed {
+			t.Fatal("expected exact iterator to be closed")
+		}
+	})
+
+	// 3. EmptyAggregateRow synthesized when iterator yields 0 docs
+	t.Run("empty_aggregate_row", func(t *testing.T) {
+		var buf bytes.Buffer
+		eng := New(sess, output.New(&buf, "", false))
+		defer eng.Close()
+
+		iter := &sliceDocIterator{docs: nil}
+		emptyRow := bson.D{{Key: "cnt", Value: int64(0)}}
+		sc := newSQLCursor(eng, iter, []string{"cnt"}, "table", 50, 0, emptyRow, nil)
+		if err := eng.streamSQLCursor(sc); err != nil {
+			t.Fatalf("streamSQLCursor empty aggregate: %v", err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, "| 0") || !strings.Contains(out, "(1 row)") {
+			t.Fatalf("expected synthesized empty aggregate row:\n%s", out)
+		}
+	})
+
+	// 4. Streaming formats (json, csv, tsv, non-interactive markdown)
+	for _, tc := range []struct {
+		format string
+		check  func(string) bool
+	}{
+		{"json", func(s string) bool {
+			return strings.HasPrefix(strings.TrimSpace(s), "[") && strings.Contains(s, `"item-3"`) && strings.HasSuffix(strings.TrimSpace(s), "]")
+		}},
+		{"csv", func(s string) bool {
+			return strings.HasPrefix(s, "_id,label\n1,item-1\n") && strings.Contains(s, "3,item-3")
+		}},
+		{"tsv", func(s string) bool {
+			return strings.HasPrefix(s, "_id\tlabel\n1\titem-1\n") && strings.Contains(s, "3\titem-3")
+		}},
+		{"markdown", func(s string) bool {
+			return strings.Contains(s, "| _id | label |") && strings.Contains(s, "| 3 | item-3 |")
+		}},
+	} {
+		t.Run("stream_"+tc.format, func(t *testing.T) {
+			var buf bytes.Buffer
+			eng := New(sess, output.New(&buf, "", false))
+			defer eng.Close()
+			eng.sqlFormat = tc.format
+
+			iter := &sliceDocIterator{docs: makeTestDocs(3)}
+			sc := newSQLCursor(eng, iter, []string{"_id", "label"}, tc.format, 50, 0, nil, nil)
+			if err := eng.streamSQLCursor(sc); err != nil {
+				t.Fatalf("streamSQLCursor(%s): %v", tc.format, err)
+			}
+			if !tc.check(buf.String()) {
+				t.Fatalf("unexpected %s stream output:\n%s", tc.format, buf.String())
+			}
+			if !iter.closed {
+				t.Fatalf("expected %s iterator to be closed", tc.format)
+			}
+		})
 	}
 }

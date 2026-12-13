@@ -385,13 +385,14 @@ func (e *Engine) printSQLCursorPage(sc *SQLCursor) error {
 			fmt.Fprintln(e.out, output.FormatTable(docs, sc.columns))
 		}
 	} else {
+		footer := fmt.Sprintf("(rows %d-%d)", startRow, endRow)
+		if !hasMore {
+			footer = fmt.Sprintf("(rows %d-%d, %d total)", startRow, endRow, endRow)
+		}
 		if sc.format == "markdown" {
 			fmt.Fprintln(e.out, output.FormatMarkdown(docs, sc.columns))
+			fmt.Fprintln(e.out, footer)
 		} else {
-			footer := fmt.Sprintf("(rows %d-%d)", startRow, endRow)
-			if !hasMore {
-				footer = fmt.Sprintf("(rows %d-%d, %d total)", startRow, endRow, endRow)
-			}
 			fmt.Fprintln(e.out, output.FormatTableWithFooter(docs, sc.columns, footer))
 		}
 	}
@@ -630,7 +631,11 @@ func (e *Engine) handleSQL(query string) error {
 				}
 			}
 		}
-		sqlCur := newSQLCursor(e, mc, plan.Columns, e.sqlFormat, e.sqlPageSize, effectiveMaxRows, emptyRow, plan.Warnings)
+		var iter docIterator
+		if mc != nil {
+			iter = mc
+		}
+		sqlCur := newSQLCursor(e, iter, plan.Columns, e.sqlFormat, e.sqlPageSize, effectiveMaxRows, emptyRow, plan.Warnings)
 		return e.streamSQLCursor(sqlCur)
 	case sql.PlanInsert:
 		if len(plan.Documents) == 1 {
@@ -725,108 +730,53 @@ func (e *Engine) handleSQL(query string) error {
 	return nil
 }
 
-func (e *Engine) streamSQLCursor(sc *SQLCursor) error {
-	if e.isSQLJSONMode() {
-		defer sc.Close()
-		canonical := e.formatter.Mode == output.ModeCanonical
-		jw := output.NewJSONStreamWriter(e.out, canonical)
-		for {
-			doc, ok, err := sc.nextDoc()
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
-			if err := jw.Write(doc); err != nil {
-				return err
-			}
-		}
-		if err := jw.Close(); err != nil {
+type rowStreamWriter interface {
+	Write(bson.D) error
+	Close() error
+}
+
+func (e *Engine) writeSQLStream(sc *SQLCursor, w rowStreamWriter) error {
+	defer sc.Close()
+	for {
+		doc, ok, err := sc.nextDoc()
+		if err != nil {
 			return err
 		}
-		if sc.truncated {
-			e.printTruncationWarning(sc.maxRows)
+		if !ok {
+			break
 		}
-		e.printPlanWarnings(sc.warnings)
-		return nil
+		if err := w.Write(doc); err != nil {
+			return err
+		}
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	if sc.truncated {
+		e.printTruncationWarning(sc.maxRows)
+	}
+	e.printPlanWarnings(sc.warnings)
+	return nil
+}
+
+func (e *Engine) streamSQLCursor(sc *SQLCursor) error {
+	if e.isSQLJSONMode() {
+		canonical := e.formatter.Mode == output.ModeCanonical
+		return e.writeSQLStream(sc, output.NewJSONStreamWriter(e.out, canonical))
 	}
 
 	switch sc.format {
 	case "csv":
-		defer sc.Close()
-		cw := output.NewCSVStreamWriter(e.out, sc.columns)
-		for {
-			doc, ok, err := sc.nextDoc()
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
-			if err := cw.Write(doc); err != nil {
-				return err
-			}
-		}
-		if err := cw.Close(); err != nil {
-			return err
-		}
-		if sc.truncated {
-			e.printTruncationWarning(sc.maxRows)
-		}
-		e.printPlanWarnings(sc.warnings)
-		return nil
+		return e.writeSQLStream(sc, output.NewCSVStreamWriter(e.out, sc.columns))
 	case "tsv":
-		defer sc.Close()
-		tw := output.NewTSVStreamWriter(e.out, sc.columns)
-		for {
-			doc, ok, err := sc.nextDoc()
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
-			if err := tw.Write(doc); err != nil {
-				return err
-			}
-		}
-		if err := tw.Close(); err != nil {
-			return err
-		}
-		if sc.truncated {
-			e.printTruncationWarning(sc.maxRows)
-		}
-		e.printPlanWarnings(sc.warnings)
-		return nil
+		return e.writeSQLStream(sc, output.NewTSVStreamWriter(e.out, sc.columns))
 	case "markdown":
 		if e.interactive && e.outFile == nil {
 			e.closeActiveCursors()
 			e.lastSQLCursor = sc
 			return e.printSQLCursorPage(sc)
 		}
-		defer sc.Close()
-		mw := output.NewMarkdownStreamWriter(e.out, sc.columns)
-		for {
-			doc, ok, err := sc.nextDoc()
-			if err != nil {
-				return err
-			}
-			if !ok {
-				break
-			}
-			if err := mw.Write(doc); err != nil {
-				return err
-			}
-		}
-		if err := mw.Close(); err != nil {
-			return err
-		}
-		if sc.truncated {
-			e.printTruncationWarning(sc.maxRows)
-		}
-		e.printPlanWarnings(sc.warnings)
-		return nil
+		return e.writeSQLStream(sc, output.NewMarkdownStreamWriter(e.out, sc.columns))
 	default:
 		if e.interactive && e.outFile == nil {
 			e.closeActiveCursors()
