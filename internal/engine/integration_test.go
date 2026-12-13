@@ -684,3 +684,71 @@ func TestIntegrationSQLUnnest(t *testing.T) {
 		}
 	}
 }
+
+func TestIntegrationSQLUpsert(t *testing.T) {
+	_, eng, buf, _ := setupIntegrationEngine(t)
+
+	// 1. Single-row ON CONFLICT (_id) DO NOTHING: first inserts, second is ignored
+	out := mustEval(t, eng, buf, `INSERT INTO upsert_users (_id, name, role, visits) VALUES (1, 'Alice', 'member', 1) ON CONFLICT (_id) DO NOTHING`)
+	if !strings.Contains(out, "upsertedCount: 1") {
+		t.Fatalf("expected upsertedCount: 1 on first DO NOTHING:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `INSERT INTO upsert_users (_id, name, role, visits) VALUES (1, 'Alice-Overwrite', 'admin', 99) ON CONFLICT (_id) DO NOTHING`)
+	if !strings.Contains(out, "matchedCount: 1") || !strings.Contains(out, "modifiedCount: 0") || !strings.Contains(out, "upsertedCount: 0") {
+		t.Fatalf("expected no-op on conflicting DO NOTHING:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `SELECT _id, name, role, visits FROM upsert_users WHERE _id = 1`)
+	for _, want := range []string{"| Alice", "| member", "| 1", "(1 row)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected original row preserved after DO NOTHING (%q):\n%s", want, out)
+		}
+	}
+
+	// 2. DO UPDATE SET with EXCLUDED.<col>, literal, $inc, and $setOnInsert preservation
+	out = mustEval(t, eng, buf, `
+		INSERT INTO upsert_users (_id, name, role, visits)
+		VALUES (1, 'Alice v2', 'should_not_change', 2)
+		ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.name, visits = visits + EXCLUDED.visits, status = 'active'
+	`)
+	if !strings.Contains(out, "matchedCount: 1") || !strings.Contains(out, "modifiedCount: 1") {
+		t.Fatalf("expected matchedCount: 1 modifiedCount: 1 on DO UPDATE:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `SELECT _id, name, role, visits, status FROM upsert_users WHERE _id = 1`)
+	for _, want := range []string{"| Alice v2", "| member", "| 3", "| active"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected updated fields + preserved role (%q):\n%s", want, out)
+		}
+	}
+
+	// 3. Multi-row batch UPSERT (1 update + 1 insert)
+	out = mustEval(t, eng, buf, `
+		INSERT INTO upsert_users (_id, name, role, visits)
+		VALUES (1, 'Alice v3', 'ignored', 1), (2, 'Bob', 'editor', 5)
+		ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.name, visits = visits + EXCLUDED.visits
+	`)
+	if !strings.Contains(out, "matchedCount: 1") || !strings.Contains(out, "upsertedCount: 1") {
+		t.Fatalf("expected 1 match + 1 upsert in batch UPSERT:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `SELECT _id, name, role, visits FROM upsert_users ORDER BY _id ASC`)
+	for _, want := range []string{"| Alice v3", "| member", "| 4", "| Bob", "| editor", "| 5", "(2 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q after batch UPSERT:\n%s", want, out)
+		}
+	}
+
+	// 4. Mismatched initial value with hits = hits + 1 (pipeline upsert preserves initial 10 on insert, then increments to 11)
+	mustEval(t, eng, buf, `INSERT INTO upsert_counters (_id, hits, label) VALUES ('home', 10, 'main') ON CONFLICT (_id) DO UPDATE SET hits = hits + 1`)
+	out = mustEval(t, eng, buf, `SELECT _id, hits, label FROM upsert_counters WHERE _id = 'home'`)
+	for _, want := range []string{"| home", "| 10", "| main"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected initial hits=10 on first pipeline upsert (%q):\n%s", want, out)
+		}
+	}
+	mustEval(t, eng, buf, `INSERT INTO upsert_counters (_id, hits, label) VALUES ('home', 10, 'other') ON CONFLICT (_id) DO UPDATE SET hits = hits + 1`)
+	out = mustEval(t, eng, buf, `SELECT _id, hits, label FROM upsert_counters WHERE _id = 'home'`)
+	for _, want := range []string{"| home", "| 11", "| main"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected incremented hits=11 and preserved label=main (%q):\n%s", want, out)
+		}
+	}
+}

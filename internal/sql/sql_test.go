@@ -1038,3 +1038,123 @@ func TestCompileUnnest(t *testing.T) {
 		}
 	}
 }
+
+func TestCompileUpsert(t *testing.T) {
+	// 1. Single-row ON CONFLICT (_id) DO NOTHING
+	stmt, err := ParseStmt(`EXPLAIN INSERT INTO users (_id, name, role) VALUES (1, 'Alice', 'member') ON CONFLICT (_id) DO NOTHING`)
+	if err != nil {
+		t.Fatalf("ParseStmt DO NOTHING failed: %v", err)
+	}
+	plan, err := CompileStmt(stmt)
+	if err != nil {
+		t.Fatalf("CompileStmt DO NOTHING failed: %v", err)
+	}
+	if plan.Kind != PlanUpsert || len(plan.UpsertOps) != 1 {
+		t.Fatalf("unexpected DO NOTHING plan: %#v", plan)
+	}
+	exp := plan.FormatExplain()
+	for _, want := range []string{
+		`db.users.updateOne(`,
+		`{"_id":1}`,
+		`"$setOnInsert":{"_id":1,"name":"Alice","role":"member"}`,
+		`{"upsert":true}`,
+	} {
+		if !strings.Contains(exp, want) {
+			t.Fatalf("expected %s in DO NOTHING explain:\n%s", want, exp)
+		}
+	}
+
+	// 2. Shorthand ON CONFLICT DO NOTHING defaults target to _id
+	stmtShort, err := ParseStmt(`INSERT INTO users (_id, name) VALUES (1, 'Alice') ON CONFLICT DO NOTHING`)
+	if err != nil {
+		t.Fatalf("ParseStmt shorthand DO NOTHING failed: %v", err)
+	}
+	planShort, err := CompileStmt(stmtShort)
+	if err != nil {
+		t.Fatalf("CompileStmt shorthand DO NOTHING failed: %v", err)
+	}
+	if !strings.Contains(planShort.FormatExplain(), `{"_id":1}`) {
+		t.Fatalf("expected default _id conflict filter:\n%s", planShort.FormatExplain())
+	}
+
+	// 3. Single-row DO UPDATE SET with EXCLUDED.<col>, literal, $inc, and $setOnInsert
+	stmtUpd, err := ParseStmt(`INSERT INTO users (_id, name, role, visits) VALUES (1, 'Alice', 'member', 1) ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.name, status = 'active', visits = visits + EXCLUDED.visits`)
+	if err != nil {
+		t.Fatalf("ParseStmt DO UPDATE failed: %v", err)
+	}
+	planUpd, err := CompileStmt(stmtUpd)
+	if err != nil {
+		t.Fatalf("CompileStmt DO UPDATE failed: %v", err)
+	}
+	expUpd := planUpd.FormatExplain()
+	for _, want := range []string{
+		`db.users.updateOne({"_id":1}`,
+		`"$set":{"name":"Alice","status":"active"}`,
+		`"$inc":{"visits":1}`,
+		`"$setOnInsert":{"role":"member"}`,
+		`{"upsert":true}`,
+	} {
+		if !strings.Contains(expUpd, want) {
+			t.Fatalf("expected %s in DO UPDATE explain:\n%s", want, expUpd)
+		}
+	}
+
+	// 4. Mismatched initial value for $inc field uses update pipeline to preserve INSERT initial value
+	stmtPipe, err := ParseStmt(`INSERT INTO counters (_id, hits, label) VALUES ('home', 10, 'main') ON CONFLICT (_id) DO UPDATE SET hits = hits + 1`)
+	if err != nil {
+		t.Fatalf("ParseStmt pipeline upsert failed: %v", err)
+	}
+	planPipe, err := CompileStmt(stmtPipe)
+	if err != nil {
+		t.Fatalf("CompileStmt pipeline upsert failed: %v", err)
+	}
+	expPipe := planPipe.FormatExplain()
+	for _, want := range []string{`[{"$set":`, `"$type":"$hits"`, `"missing"`, `10`, `"$add"`} {
+		if !strings.Contains(expPipe, want) {
+			t.Fatalf("expected %s in pipeline upsert explain:\n%s", want, expPipe)
+		}
+	}
+
+	// 5. Multi-row batch UPSERT compiles to bulkWrite with composite conflict key
+	stmtBatch, err := ParseStmt(`INSERT INTO memberships (tenantId, email, role) VALUES ('t1', 'a@x.io', 'admin'), ('t1', 'b@x.io', 'user') ON CONFLICT (tenantId, email) DO UPDATE SET role = EXCLUDED.role`)
+	if err != nil {
+		t.Fatalf("ParseStmt batch upsert failed: %v", err)
+	}
+	planBatch, err := CompileStmt(stmtBatch)
+	if err != nil {
+		t.Fatalf("CompileStmt batch upsert failed: %v", err)
+	}
+	if planBatch.Kind != PlanUpsert || len(planBatch.UpsertOps) != 2 {
+		t.Fatalf("expected 2 upsert ops, got %#v", planBatch)
+	}
+	expBatch := planBatch.FormatExplain()
+	for _, want := range []string{
+		`db.memberships.bulkWrite([`,
+		`"tenantId":"t1","email":"a@x.io"`,
+		`"tenantId":"t1","email":"b@x.io"`,
+		`"role":"admin"`,
+		`"role":"user"`,
+	} {
+		if !strings.Contains(expBatch, want) {
+			t.Fatalf("expected %s in batch upsert explain:\n%s", want, expBatch)
+		}
+	}
+
+	// 6. Error cases
+	for _, bad := range []string{
+		`INSERT INTO users (name) VALUES ('Alice') ON CONFLICT DO NOTHING`,
+		`INSERT INTO users (name) VALUES ('Alice') ON CONFLICT (email) DO NOTHING`,
+		`INSERT INTO users (_id, name) VALUES (1, 'Alice') ON CONFLICT (_id, _id) DO NOTHING`,
+		`INSERT INTO users (_id, name) VALUES (1, 'Alice') ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.missing`,
+		`INSERT INTO users (_id, name) VALUES (1, 'Alice') ON CONFLICT (_id) DO UPDATE SET name = 'a', name = 'b'`,
+		`INSERT INTO users (_id, name) VALUES (1, 'Alice') ON CONFLICT (_id) DO UPDATE SET visits = other + 1`,
+	} {
+		s, err := ParseStmt(bad)
+		if err == nil {
+			_, err = CompileStmt(s)
+		}
+		if err == nil {
+			t.Fatalf("expected error for invalid UPSERT SQL %q", bad)
+		}
+	}
+}
