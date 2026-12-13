@@ -172,10 +172,15 @@ GROUP BY o.id, item.sku;
 -- Preview the compiled MongoDB Find / Aggregation Pipeline (works in --nodb too)
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 
--- DML: INSERT (single/multi-row, nested paths, ObjectId/ISODate), UPDATE ($set/$inc), DELETE
+-- DML: INSERT (single/multi-row, nested paths, ObjectId/ISODate), UPSERT (ON CONFLICT), UPDATE ($set/$inc), DELETE
 INSERT INTO users (name, age, profile.city, createdAt)
 VALUES ('Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')),
        ('Bob', 24, 'Shanghai', ISODate());
+
+-- Conflict targets should be backed by a unique index (multi-row upserts run via bulkWrite sequentially)
+INSERT INTO users (_id, name, visits)
+VALUES (1, 'Alice', 1)
+ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.name, visits = visits + 1;
 
 UPDATE users SET profile.city = 'Shenzhen', age = age + 1 WHERE name = 'Alice';
 

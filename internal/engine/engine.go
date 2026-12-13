@@ -13,6 +13,7 @@ import (
 
 	"github.com/dop251/goja"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/wgzhao/mongo-go/internal/bsonconv"
@@ -553,6 +554,43 @@ func (e *Engine) handleSQL(query string) error {
 			{Key: "acknowledged", Value: res.Acknowledged},
 			{Key: "insertedCount", Value: countVal(int64(len(res.InsertedIDs)))},
 			{Key: "insertedIds", Value: ids},
+		})
+		e.printPlanWarnings(plan.Warnings)
+		return nil
+	case sql.PlanUpsert:
+		if len(plan.UpsertOps) == 1 {
+			op := plan.UpsertOps[0]
+			res, err := coll.UpdateOne(ctx, op.Filter, op.Update, options.UpdateOne().SetUpsert(true))
+			if err != nil {
+				return err
+			}
+			e.printSQLValue(updateResultDoc(res))
+			e.printPlanWarnings(plan.Warnings)
+			return nil
+		}
+		models := make([]mongo.WriteModel, 0, len(plan.UpsertOps))
+		for _, op := range plan.UpsertOps {
+			models = append(models, mongo.NewUpdateOneModel().SetFilter(op.Filter).SetUpdate(op.Update).SetUpsert(true))
+		}
+		res, err := coll.BulkWrite(ctx, models)
+		if err != nil {
+			return err
+		}
+		upsertedIDs := make(bson.D, 0, len(res.UpsertedIDs))
+		idxs := make([]int64, 0, len(res.UpsertedIDs))
+		for idx := range res.UpsertedIDs {
+			idxs = append(idxs, idx)
+		}
+		sort.Slice(idxs, func(i, j int) bool { return idxs[i] < idxs[j] })
+		for _, idx := range idxs {
+			upsertedIDs = append(upsertedIDs, bson.E{Key: strconv.FormatInt(idx, 10), Value: res.UpsertedIDs[idx]})
+		}
+		e.printSQLValue(bson.D{
+			{Key: "acknowledged", Value: res.Acknowledged},
+			{Key: "matchedCount", Value: countVal(res.MatchedCount)},
+			{Key: "modifiedCount", Value: countVal(res.ModifiedCount)},
+			{Key: "upsertedCount", Value: countVal(res.UpsertedCount)},
+			{Key: "upsertedIds", Value: upsertedIDs},
 		})
 		e.printPlanWarnings(plan.Warnings)
 		return nil

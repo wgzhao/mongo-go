@@ -24,12 +24,20 @@ type SelectStmt struct {
 func (*SelectStmt) stmtNode()         {}
 func (s *SelectStmt) IsExplain() bool { return s.Explain }
 
-// InsertStmt represents `INSERT INTO <coll> (col1, ...) VALUES (...), (...)`.
+// OnConflictClause represents `ON CONFLICT [(col1, ...)] DO NOTHING | DO UPDATE SET ...`.
+type OnConflictClause struct {
+	TargetColumns []string
+	DoNothing     bool
+	Assignments   []Assignment
+}
+
+// InsertStmt represents `INSERT INTO <coll> (col1, ...) VALUES (...), (...) [ON CONFLICT ...]`.
 type InsertStmt struct {
 	Explain    bool
 	Collection string
 	Columns    []string
 	Rows       [][]Expr
+	OnConflict *OnConflictClause
 }
 
 func (*InsertStmt) stmtNode()         {}

@@ -182,10 +182,15 @@ GROUP BY o.id, item.sku;
 -- 预览生成的 MongoDB Find / Pipeline（在 --nodb 离线模式下也可用）
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 
--- DML 写入与修改：INSERT（单/多行、嵌套字段、ObjectId/ISODate）、UPDATE（$set/$inc）、DELETE
+-- DML 写入与修改：INSERT（单/多行、嵌套字段、ObjectId/ISODate）、UPSERT（ON CONFLICT）、UPDATE（$set/$inc）、DELETE
 INSERT INTO users (name, age, profile.city, createdAt)
 VALUES ('Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')),
        ('Bob', 24, 'Shanghai', ISODate());
+
+-- 建议为冲突列建立唯一索引（多行 UPSERT 通过 bulkWrite 顺序执行，非单事务原子操作）
+INSERT INTO users (_id, name, visits)
+VALUES (1, 'Alice', 1)
+ON CONFLICT (_id) DO UPDATE SET name = EXCLUDED.name, visits = visits + 1;
 
 UPDATE users SET profile.city = 'Shenzhen', age = age + 1 WHERE name = 'Alice';
 

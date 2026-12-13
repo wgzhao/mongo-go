@@ -376,6 +376,63 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 		p.advance()
 	}
 
+	if p.matchKeyword("ON") {
+		if err := p.expectKeyword("CONFLICT"); err != nil {
+			return nil, err
+		}
+		oc := &OnConflictClause{}
+		if p.cur().kind == tokLParen {
+			p.advance()
+			for {
+				if p.cur().kind != tokIdent {
+					return nil, fmt.Errorf("expected column name in ON CONFLICT target, got %q", p.cur().lit)
+				}
+				oc.TargetColumns = append(oc.TargetColumns, p.advance().lit)
+				if p.cur().kind != tokComma {
+					break
+				}
+				p.advance()
+			}
+			if p.cur().kind != tokRParen {
+				return nil, fmt.Errorf("expected ')' after ON CONFLICT target columns, got %q", p.cur().lit)
+			}
+			p.advance()
+		}
+		if err := p.expectKeyword("DO"); err != nil {
+			return nil, err
+		}
+		switch {
+		case p.matchKeyword("NOTHING"):
+			oc.DoNothing = true
+		case p.matchKeyword("UPDATE"):
+			if err := p.expectKeyword("SET"); err != nil {
+				return nil, err
+			}
+			for {
+				if p.cur().kind != tokIdent {
+					return nil, fmt.Errorf("expected field name in ON CONFLICT DO UPDATE SET, got %q", p.cur().lit)
+				}
+				field := p.advance().lit
+				if p.cur().kind != tokEq {
+					return nil, fmt.Errorf("expected '=' after field %q in ON CONFLICT DO UPDATE SET, got %q", field, p.cur().lit)
+				}
+				p.advance()
+				val, err := p.parseValueExpr()
+				if err != nil {
+					return nil, err
+				}
+				oc.Assignments = append(oc.Assignments, Assignment{Field: field, Value: val})
+				if p.cur().kind != tokComma {
+					break
+				}
+				p.advance()
+			}
+		default:
+			return nil, fmt.Errorf("expected NOTHING or UPDATE after ON CONFLICT DO, got %q", p.cur().lit)
+		}
+		stmt.OnConflict = oc
+	}
+
 	return stmt, nil
 }
 
