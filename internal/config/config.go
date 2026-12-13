@@ -227,7 +227,7 @@ func (o *Options) applySavedProfile(fs *pflag.FlagSet) error {
 
 // applyURIWithOverrides loads a saved URI and merges any explicit CLI flag overrides
 // (--host, --port, -u, -p, --authenticationDatabase, --authenticationMechanism, --tls*)
-// while preserving existing credentials, authSource, TLS, and other query options.
+// while keeping o.URI authoritative for URI credentials, implied authSource, and query options.
 func (o *Options) applyURIWithOverrides(rawURI string, fs *pflag.FlagSet) error {
 	u, err := url.Parse(rawURI)
 	if err != nil {
@@ -237,78 +237,65 @@ func (o *Options) applyURIWithOverrides(rawURI string, fs *pflag.FlagSet) error 
 	if db := strings.TrimPrefix(u.Path, "/"); db != "" {
 		o.Database = db
 	}
-	if !strings.Contains(u.Host, ",") {
-		if h := u.Hostname(); h != "" && !fs.Changed("host") {
-			o.Host = h
-		}
-		if pStr := u.Port(); pStr != "" && !fs.Changed("port") {
-			if p, perr := strconv.Atoi(pStr); perr == nil && p > 0 {
-				o.Port = p
-			}
-		}
-	}
-	if u.User != nil {
-		if !fs.Changed("username") && u.User.Username() != "" {
-			o.Username = u.User.Username()
-		}
-		if pw, hasPass := u.User.Password(); hasPass && !fs.Changed("password") {
-			o.Password = pw
-			o.PromptPassword = false
-		}
-	}
 
 	q := u.Query()
-	if v := q.Get("authSource"); v != "" && !fs.Changed("authenticationDatabase") {
-		o.AuthDB = v
-	}
-	if v := q.Get("authMechanism"); v != "" && !fs.Changed("authenticationMechanism") {
-		o.AuthMech = v
-	}
-	if (strings.EqualFold(q.Get("tls"), "true") || strings.EqualFold(q.Get("ssl"), "true")) && !fs.Changed("tls") {
-		o.TLS = true
-	}
-	if strings.EqualFold(q.Get("tlsAllowInvalidCertificates"), "true") && !fs.Changed("tlsAllowInvalidCertificates") {
-		o.TLSAllowInvalidCerts = true
-	}
-	if strings.EqualFold(q.Get("tlsAllowInvalidHostnames"), "true") && !fs.Changed("tlsAllowInvalidHostnames") {
-		o.TLSAllowInvalidHostnames = true
-	}
-
 	mutated := false
+	isMultiHost := strings.Contains(u.Host, ",")
+
 	if fs.Changed("host") || fs.Changed("port") {
 		mutated = true
-		host := o.Host
-		if !fs.Changed("host") {
-			if h := u.Hostname(); h != "" {
-				host = h
-			}
-		}
 		if fs.Changed("port") {
 			// mongodb+srv URIs do not allow explicit port numbers.
 			if u.Scheme == "mongodb+srv" {
 				u.Scheme = "mongodb"
 			}
-			u.Host = net.JoinHostPort(host, strconv.Itoa(o.Port))
-		} else if u.Scheme == "mongodb+srv" {
-			u.Host = host
-		} else {
-			port := u.Port()
-			if port == "" {
-				port = strconv.Itoa(o.Port)
+			if fs.Changed("host") {
+				u.Host = net.JoinHostPort(o.Host, strconv.Itoa(o.Port))
+			} else if isMultiHost {
+				u.Host = replaceSeedPorts(u.Host, o.Port)
+			} else {
+				host := o.Host
+				if h := u.Hostname(); h != "" {
+					host = h
+				}
+				u.Host = net.JoinHostPort(host, strconv.Itoa(o.Port))
 			}
-			u.Host = net.JoinHostPort(host, port)
+		} else {
+			// Only --host changed.
+			if u.Scheme == "mongodb+srv" {
+				u.Host = o.Host
+			} else if isMultiHost {
+				u.Host = net.JoinHostPort(o.Host, strconv.Itoa(o.Port))
+			} else {
+				port := u.Port()
+				if port == "" {
+					port = strconv.Itoa(o.Port)
+				}
+				u.Host = net.JoinHostPort(o.Host, port)
+			}
 		}
 	}
+
 	if fs.Changed("username") || fs.Changed("password") {
 		mutated = true
-		if o.Username != "" {
-			if o.Password != "" && o.Password != "__PROMPT__" {
-				u.User = url.UserPassword(o.Username, o.Password)
+		user := o.Username
+		if !fs.Changed("username") && u.User != nil {
+			user = u.User.Username()
+		}
+		if user != "" {
+			if fs.Changed("password") && o.Password != "__PROMPT__" {
+				u.User = url.UserPassword(user, o.Password)
+				// Credentials are merged into o.URI; clear Options fields so client.Connect
+				// relies on ApplyURI and preserves the URI's effective authSource.
+				o.Username = ""
+				o.Password = ""
 			} else {
-				u.User = url.User(o.Username)
+				u.User = url.User(user)
+				o.Username = user
 			}
 		}
 	}
+
 	if fs.Changed("authenticationDatabase") {
 		mutated = true
 		q.Set("authSource", o.AuthDB)
@@ -337,6 +324,26 @@ func (o *Options) applyURIWithOverrides(rawURI string, fs *pflag.FlagSet) error 
 		o.URI = rawURI
 	}
 	return nil
+}
+
+func replaceSeedPorts(hostList string, port int) string {
+	portStr := strconv.Itoa(port)
+	seeds := strings.Split(hostList, ",")
+	out := make([]string, 0, len(seeds))
+	for _, seed := range seeds {
+		seed = strings.TrimSpace(seed)
+		if seed == "" {
+			continue
+		}
+		host := seed
+		if h, _, err := net.SplitHostPort(seed); err == nil {
+			host = h
+		} else {
+			host = strings.TrimSuffix(strings.TrimPrefix(seed, "["), "]")
+		}
+		out = append(out, net.JoinHostPort(host, portStr))
+	}
+	return strings.Join(out, ",")
 }
 
 func (o *Options) applyPositionalTarget(target string) error {

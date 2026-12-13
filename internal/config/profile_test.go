@@ -223,3 +223,118 @@ func TestURIBackedProfileHostPortAndFlagOverrides(t *testing.T) {
 		t.Fatalf("expected authSource=custom and tls=true, got %q", u2.RawQuery)
 	}
 }
+
+func TestURIBackedProfilePreservesAuthSemantics(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+
+	appDBURI := (&url.URL{
+		Scheme: "mongodb",
+		User:   url.UserPassword("alice", "pw"),
+		Host:   "db.local",
+		Path:   "/mydb",
+	}).String()
+	x509URI := (&url.URL{
+		Scheme:   "mongodb",
+		User:     url.User("CN=client"),
+		Host:     "db.local",
+		Path:     "/$external",
+		RawQuery: "authMechanism=MONGODB-X509",
+	}).String()
+
+	store := &ProfileStore{
+		Profiles: map[string]Profile{
+			"appdb": {URI: appDBURI},
+			"x509":  {URI: x509URI},
+		},
+	}
+	if err := SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatalf("SaveProfileStore: %v", err)
+	}
+
+	// URI with credentials and no authSource must keep Username/AuthDB empty so ApplyURI
+	// uses the path database ("mydb") rather than client.Connect forcing authSource=admin.
+	opts, _, err := Parse([]string{"--config", cfgPath, "--profile", "appdb"})
+	if err != nil {
+		t.Fatalf("Parse(--profile appdb): %v", err)
+	}
+	if opts.Username != "" || opts.Password != "" || opts.AuthDB != "" {
+		t.Fatalf("expected URI auth kept authoritative, got user=%q authDB=%q", opts.Username, opts.AuthDB)
+	}
+	if opts.PromptPassword {
+		t.Fatal("expected PromptPassword=false for URI with embedded password")
+	}
+	if opts.Database != "mydb" || opts.URI != appDBURI {
+		t.Fatalf("unexpected db=%q uri=%q", opts.Database, opts.URI)
+	}
+
+	// Passwordless X.509 URI must not trigger PromptPassword or override authSource to admin.
+	optsX509, _, err := Parse([]string{"--config", cfgPath, "--profile", "x509"})
+	if err != nil {
+		t.Fatalf("Parse(--profile x509): %v", err)
+	}
+	if optsX509.Username != "" || optsX509.AuthDB != "" || optsX509.PromptPassword {
+		t.Fatalf("expected X.509 URI left to ApplyURI without prompt, got user=%q authDB=%q prompt=%v",
+			optsX509.Username, optsX509.AuthDB, optsX509.PromptPassword)
+	}
+	if optsX509.URI != x509URI {
+		t.Fatalf("expected X.509 URI preserved verbatim, got %q", optsX509.URI)
+	}
+}
+
+func TestURIBackedProfileMultiHostOverrides(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	rsURI := (&url.URL{
+		Scheme:   "mongodb",
+		User:     url.UserPassword("alice", "pw"),
+		Host:     "h1:27017,h2:27018",
+		Path:     "/app",
+		RawQuery: "replicaSet=rs0&authSource=admin",
+	}).String()
+	store := &ProfileStore{
+		Profiles: map[string]Profile{
+			"rs": {URI: rsURI},
+		},
+	}
+	if err := SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatalf("SaveProfileStore: %v", err)
+	}
+
+	// --port override on a multi-host seed list must update every seed's port cleanly.
+	opts, _, err := Parse([]string{"--config", cfgPath, "--profile", "rs", "--port", "27019"})
+	if err != nil {
+		t.Fatalf("Parse(multi-host --port): %v", err)
+	}
+	u, err := url.Parse(opts.URI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", opts.URI, err)
+	}
+	if u.Host != "h1:27019,h2:27019" || !strings.Contains(opts.URI, "h1:27019,h2:27019") {
+		t.Fatalf("expected every seed updated to port 27019, got host=%q uri=%q", u.Host, opts.URI)
+	}
+	if u.User == nil || u.User.Username() != "alice" {
+		t.Fatalf("expected credentials preserved, got %v", u.User)
+	}
+	if u.Query().Get("replicaSet") != "rs0" || u.Query().Get("authSource") != "admin" {
+		t.Fatalf("expected query options preserved, got %q", u.RawQuery)
+	}
+
+	// --host override on a multi-host seed list must replace the seed list with host:27017
+	// instead of inheriting the last seed's port (27018).
+	opts2, _, err := Parse([]string{"--config", cfgPath, "--profile", "rs", "--host", "h3"})
+	if err != nil {
+		t.Fatalf("Parse(multi-host --host): %v", err)
+	}
+	u2, err := url.Parse(opts2.URI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", opts2.URI, err)
+	}
+	if u2.Host != "h3:27017" {
+		t.Fatalf("expected host replaced with h3:27017, got %q", u2.Host)
+	}
+	if u2.User == nil || u2.User.Username() != "alice" {
+		t.Fatalf("expected credentials preserved, got %v", u2.User)
+	}
+	if u2.Query().Get("replicaSet") != "rs0" || u2.Query().Get("authSource") != "admin" {
+		t.Fatalf("expected query options preserved, got %q", u2.RawQuery)
+	}
+}
