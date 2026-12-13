@@ -267,12 +267,13 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--timeout` | Default timeout per database operation | `30s` |
 | `--connect-timeout` | Timeout for initial connection and server selection | `10s` |
 | `--slow-query` | Warn when a query takes at least this duration (e.g. `500ms`, `1s`) | `0` (disabled) |
+| `--max-rows` | Default row cap for SQL `SELECT` without `LIMIT` (`0` = unlimited) | `1000` (interactive) / `0` (non-interactive) |
 | `-v, --version` | Show version information | |
 | `-h, --help` | Show help message | |
 
 ## Supported Shell API
 
-- **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it`, `cls`, `help`, `exit`, `quit`, `\format [table|json|csv|tsv|markdown]`, `\timing [on|off]`, `\out [file]` / `\o [file]`, `\sql`
+- **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it` (paginate JS & interactive SQL cursors), `cls`, `help`, `exit`, `quit`, `\format [table|json|csv|tsv|markdown]`, `\limit [N|off]`, `\timing [on|off]`, `\out [file]` / `\o [file]`, `\sql`
 - **SQL Queries**: `WITH ... AS (...)` CTEs, `SELECT [DISTINCT]`, `FROM` (collections, CTEs, or `(SELECT ...)` derived tables), `INNER JOIN` / `LEFT JOIN ... ON` (collections, CTEs, or derived tables), `UNNEST(array_expr)` (comma, `CROSS JOIN`, `INNER JOIN`, `LEFT JOIN`, `WITH ORDINALITY` / `WITH OFFSET`), `WHERE` (`AND`/`OR`/`NOT`, `[NOT] IN (values | SELECT ...)`, `BETWEEN`, `LIKE`/`ILIKE`, `IS NULL`), `CASE WHEN ... THEN ... ELSE ... END`, string/date/null/math scalar functions (`LOWER`/`UPPER`/`TRIM`/`LENGTH`/`CONCAT`/`SUBSTR`/`LEFT`/`RIGHT`/`REPLACE`/`SPLIT`/`STRPOS`, `YEAR`/`MONTH`/`DAY`/`HOUR`/`MINUTE`/`SECOND`/`DATE_FORMAT` (MongoDB `$dateToString` format specifiers, e.g. `%Y-%m-%d %H:%M:%S`)/`DATE_TRUNC`/`DATE_ADD`/`DATE_SUB`/`DATE_DIFF`/`NOW`/`TO_DATE`, `COALESCE`/`IFNULL`/`NULLIF`/`ABS`/`CEIL`/`FLOOR`/`ROUND`), `GROUP BY` (columns, expressions, or aliases), `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY`, `LIMIT`/`OFFSET`, `INSERT ... [ON CONFLICT ... DO NOTHING | DO UPDATE SET ...]`, `UPDATE`, `DELETE`, `EXPLAIN`
 - **Global Helpers**: `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`/`Long`, `NumberDecimal`/`Decimal128`, `UUID`, `BinData`, `Timestamp`, `print`, `printjson`, `sleep`, `load`, `pwd`, `ls`, `cat`, `version`
 - **Database (`db.*`)**: `getName`, `getSiblingDB`, `getCollection`, `getCollectionNames`, `getCollectionInfos`, `createCollection`, `dropDatabase`, `runCommand`, `adminCommand`, `stats`, `version`, `serverStatus`, `hostInfo`, `hello`, `currentOp`, `killOp`, `getProfilingStatus`, `setProfilingLevel`, `getUsers`, `createUser`, `dropUser`

@@ -27,6 +27,8 @@ type Options struct {
 	Timeout          time.Duration
 	ConnTimout       time.Duration
 	SlowQuery        time.Duration
+	MaxRows          int64
+	MaxRowsSet       bool
 
 	Profile       string
 	SaveProfile   string
@@ -95,11 +97,19 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	fs.DurationVar(&opts.Timeout, "timeout", opts.Timeout, "Default timeout per database operation")
 	fs.DurationVar(&opts.ConnTimout, "connect-timeout", opts.ConnTimout, "Timeout for initial connection and server selection")
 	fs.DurationVar(&opts.SlowQuery, "slow-query", 0, "Warn when a query takes at least this duration (e.g. 500ms, 1s)")
+	fs.Int64Var(&opts.MaxRows, "max-rows", 0, "Default row cap for SQL SELECT without LIMIT (0 = unlimited; interactive default: 1000)")
 	fs.BoolVarP(&opts.Version, "version", "v", false, "Show version information")
 	fs.BoolVarP(&opts.Help, "help", "h", false, "Show help message")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, fs, err
+	}
+
+	if fs.Changed("max-rows") {
+		if opts.MaxRows < 0 {
+			return nil, fs, fmt.Errorf("invalid --max-rows value %d: must be >= 0", opts.MaxRows)
+		}
+		opts.MaxRowsSet = true
 	}
 
 	if fs.Changed("directConnection") {

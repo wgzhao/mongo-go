@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -53,6 +54,15 @@ func extractTableData(docs []bson.D, columns []string, preserveNewlines bool) ([
 // If columns is non-empty, those columns are displayed in order; otherwise
 // columns are discovered in first-seen document order.
 func FormatTable(docs []bson.D, columns []string) string {
+	footer := fmt.Sprintf("(%d rows)", len(docs))
+	if len(docs) == 1 {
+		footer = "(1 row)"
+	}
+	return FormatTableWithFooter(docs, columns, footer)
+}
+
+// FormatTableWithFooter renders docs as an aligned ASCII table with a custom footer line.
+func FormatTableWithFooter(docs []bson.D, columns []string, footer string) string {
 	if len(docs) == 0 {
 		return "(0 rows)"
 	}
@@ -106,10 +116,8 @@ func FormatTable(docs []bson.D, columns []string) string {
 	}
 	writeBorder()
 
-	if len(docs) == 1 {
-		buf.WriteString("(1 row)")
-	} else {
-		buf.WriteString(fmt.Sprintf("(%d rows)", len(docs)))
+	if footer != "" {
+		buf.WriteString(footer)
 	}
 	return buf.String()
 }
@@ -181,6 +189,222 @@ func FormatMarkdown(docs []bson.D, columns []string) string {
 		writeRow(row)
 	}
 	return buf.String()
+}
+
+const defaultHeaderSampleSize = 100
+
+func extractRowCells(doc bson.D, cols []string, preserveNewlines bool) []string {
+	row := make([]string, len(cols))
+	for i, col := range cols {
+		val, ok := lookupDocField(doc, col)
+		if !ok {
+			row[i] = ""
+		} else if preserveNewlines {
+			row[i] = formatRawCellValue(val)
+		} else {
+			row[i] = formatCellValue(val)
+		}
+	}
+	return row
+}
+
+func discoverColumns(docs []bson.D) []string {
+	var cols []string
+	seen := make(map[string]bool)
+	for _, doc := range docs {
+		for _, elem := range doc {
+			if !seen[elem.Key] {
+				seen[elem.Key] = true
+				cols = append(cols, elem.Key)
+			}
+		}
+	}
+	return cols
+}
+
+// tabularStreamWriter handles bounded header-discovery sampling and row-by-row
+// streaming for CSV, TSV, and Markdown stream writers.
+type tabularStreamWriter struct {
+	columns          []string
+	preserveNewlines bool
+	headerWritten    bool
+	samplingDone     bool
+	buf              []bson.D
+	sampleSize       int
+	writeHeader      func([]string) error
+	writeRow         func([]string) error
+}
+
+func newTabularStreamWriter(columns []string, preserveNewlines bool, writeHeader, writeRow func([]string) error) tabularStreamWriter {
+	return tabularStreamWriter{
+		columns:          append([]string(nil), columns...),
+		preserveNewlines: preserveNewlines,
+		sampleSize:       defaultHeaderSampleSize,
+		writeHeader:      writeHeader,
+		writeRow:         writeRow,
+	}
+}
+
+func (ts *tabularStreamWriter) flush() error {
+	if ts.samplingDone {
+		return nil
+	}
+	if len(ts.columns) == 0 {
+		ts.columns = discoverColumns(ts.buf)
+	}
+	ts.samplingDone = true
+	if len(ts.columns) == 0 {
+		ts.buf = nil
+		return nil
+	}
+	if err := ts.writeHeader(ts.columns); err != nil {
+		ts.buf = nil
+		return err
+	}
+	ts.headerWritten = true
+	for _, d := range ts.buf {
+		if err := ts.writeRow(extractRowCells(d, ts.columns, ts.preserveNewlines)); err != nil {
+			ts.buf = nil
+			return err
+		}
+	}
+	ts.buf = nil
+	return nil
+}
+
+func (ts *tabularStreamWriter) write(doc bson.D) error {
+	if !ts.samplingDone {
+		if len(ts.columns) == 0 {
+			ts.buf = append(ts.buf, doc)
+			if len(ts.buf) >= ts.sampleSize {
+				return ts.flush()
+			}
+			return nil
+		}
+		if err := ts.flush(); err != nil {
+			return err
+		}
+	}
+	if !ts.headerWritten {
+		return nil
+	}
+	return ts.writeRow(extractRowCells(doc, ts.columns, ts.preserveNewlines))
+}
+
+func (ts *tabularStreamWriter) close() error {
+	if !ts.samplingDone {
+		return ts.flush()
+	}
+	return nil
+}
+
+// CSVStreamWriter streams BSON documents as RFC 4180 CSV with bounded memory.
+type CSVStreamWriter struct {
+	w    *csv.Writer
+	base tabularStreamWriter
+}
+
+// NewCSVStreamWriter creates a streaming CSV writer. When columns is empty,
+// the first 100 rows are sampled to discover column headers before streaming.
+func NewCSVStreamWriter(w io.Writer, columns []string) *CSVStreamWriter {
+	cw := &CSVStreamWriter{w: csv.NewWriter(w)}
+	cw.base = newTabularStreamWriter(columns, true, cw.w.Write, cw.w.Write)
+	return cw
+}
+
+// Write streams one BSON document as a CSV row.
+func (cw *CSVStreamWriter) Write(doc bson.D) error { return cw.base.write(doc) }
+
+// Close flushes any buffered rows and the underlying csv.Writer.
+func (cw *CSVStreamWriter) Close() error {
+	if err := cw.base.close(); err != nil {
+		return err
+	}
+	cw.w.Flush()
+	return cw.w.Error()
+}
+
+// TSVStreamWriter streams BSON documents as tab-separated values with bounded memory.
+type TSVStreamWriter struct {
+	base tabularStreamWriter
+}
+
+// NewTSVStreamWriter creates a streaming TSV writer.
+func NewTSVStreamWriter(w io.Writer, columns []string) *TSVStreamWriter {
+	writeLine := func(cells []string) error {
+		_, err := io.WriteString(w, strings.Join(cells, "\t")+"\n")
+		return err
+	}
+	return &TSVStreamWriter{
+		base: newTabularStreamWriter(columns, false, writeLine, writeLine),
+	}
+}
+
+// Write streams one BSON document as a TSV row.
+func (tw *TSVStreamWriter) Write(doc bson.D) error { return tw.base.write(doc) }
+
+// Close flushes any buffered rows.
+func (tw *TSVStreamWriter) Close() error { return tw.base.close() }
+
+// MarkdownStreamWriter streams BSON documents as a GFM Markdown table with bounded memory.
+type MarkdownStreamWriter struct {
+	w     io.Writer
+	count int64
+	base  tabularStreamWriter
+}
+
+// NewMarkdownStreamWriter creates a streaming Markdown table writer.
+func NewMarkdownStreamWriter(w io.Writer, columns []string) *MarkdownStreamWriter {
+	replacer := strings.NewReplacer(`\`, `\\`, `|`, `\|`)
+	writeRow := func(cells []string) error {
+		var buf strings.Builder
+		buf.WriteString("| ")
+		for i, c := range cells {
+			if i > 0 {
+				buf.WriteString(" | ")
+			}
+			buf.WriteString(replacer.Replace(c))
+		}
+		buf.WriteString(" |\n")
+		_, err := io.WriteString(w, buf.String())
+		return err
+	}
+	writeHeader := func(cols []string) error {
+		if err := writeRow(cols); err != nil {
+			return err
+		}
+		seps := make([]string, len(cols))
+		for i := range seps {
+			seps[i] = "---"
+		}
+		return writeRow(seps)
+	}
+	return &MarkdownStreamWriter{
+		w:    w,
+		base: newTabularStreamWriter(columns, false, writeHeader, writeRow),
+	}
+}
+
+// Write streams one BSON document as a Markdown table row.
+func (mw *MarkdownStreamWriter) Write(doc bson.D) error {
+	mw.count++
+	return mw.base.write(doc)
+}
+
+// Close flushes any buffered rows or writes "(0 rows)" when empty.
+func (mw *MarkdownStreamWriter) Close() error {
+	if mw.count == 0 {
+		_, err := io.WriteString(mw.w, "(0 rows)\n")
+		return err
+	}
+	if err := mw.base.close(); err != nil {
+		return err
+	}
+	if !mw.base.headerWritten {
+		_, err := io.WriteString(mw.w, "(0 rows)\n")
+		return err
+	}
+	return nil
 }
 
 func formatRawCellValue(v any) string {

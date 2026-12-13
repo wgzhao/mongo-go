@@ -57,7 +57,7 @@ func TestExplainSQL(t *testing.T) {
 			query:        "SELECT YEAR(createdAt) AS yr, SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END) AS paid_total FROM orders GROUP BY yr;",
 			wantOK:       true,
 			wantKind:     "aggregate",
-			wantContains: "$cond",
+			wantContains: "$switch",
 		},
 		{
 			name:         "ObjectId auto-coercion warning",

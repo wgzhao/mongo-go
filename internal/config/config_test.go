@@ -37,3 +37,33 @@ func TestPromptPasswordWhenUserOnly(t *testing.T) {
 		t.Fatal("expected PromptPassword=true when -u is given without -p")
 	}
 }
+
+func TestParseMaxRows(t *testing.T) {
+	opts, _, err := Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("Parse default: %v", err)
+	}
+	if opts.MaxRows != 0 || opts.MaxRowsSet {
+		t.Fatalf("expected default MaxRows=0 MaxRowsSet=false, got %d %v", opts.MaxRows, opts.MaxRowsSet)
+	}
+
+	opts, _, err = Parse([]string{"--nodb", "--max-rows", "500"})
+	if err != nil {
+		t.Fatalf("Parse --max-rows 500: %v", err)
+	}
+	if opts.MaxRows != 500 || !opts.MaxRowsSet {
+		t.Fatalf("expected MaxRows=500 MaxRowsSet=true, got %d %v", opts.MaxRows, opts.MaxRowsSet)
+	}
+
+	opts, _, err = Parse([]string{"--nodb", "--max-rows", "0"})
+	if err != nil {
+		t.Fatalf("Parse --max-rows 0: %v", err)
+	}
+	if opts.MaxRows != 0 || !opts.MaxRowsSet {
+		t.Fatalf("expected MaxRows=0 MaxRowsSet=true, got %d %v", opts.MaxRows, opts.MaxRowsSet)
+	}
+
+	if _, _, err := Parse([]string{"--nodb", "--max-rows", "-1"}); err == nil {
+		t.Fatal("expected error for negative --max-rows")
+	}
+}

@@ -33,7 +33,7 @@ var (
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
 		"\\format table", "\\format json", "\\format csv", "\\format tsv", "\\format markdown",
-		"\\timing", "\\out ", "\\sql",
+		"\\limit ", "\\timing", "\\out ", "\\sql",
 		"db.", "rs.", "sh.",
 	}
 	sqlTopCommands = []string{
@@ -44,6 +44,7 @@ var (
 	}
 	formatTargets     = []string{"table", "json", "csv", "tsv", "markdown", "md"}
 	timingTargets     = []string{"on", "off"}
+	limitTargets      = []string{"off", "0", "100", "1000"}
 	sqlClauseKeywords = []string{
 		"FROM ", "WHERE ", "GROUP BY ", "ORDER BY ", "HAVING ", "LIMIT ", "OFFSET ",
 		"INNER JOIN ", "LEFT JOIN ", "LEFT OUTER JOIN ", "CROSS JOIN ", "JOIN ", "ON ",
@@ -105,6 +106,11 @@ func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
 	// Case-insensitive "\timing <on|off>"
 	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\timing"); ok {
 		return matchCandidates(timingTargets, rest, true)
+	}
+
+	// Case-insensitive "\limit <N|off>"
+	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\limit"); ok {
+		return matchCandidates(limitTargets, rest, true)
 	}
 
 	switch {

@@ -139,6 +139,62 @@ func formatExtJSON(v any, canonical bool) string {
 	return fmt.Sprintf("%v", v)
 }
 
+// JSONStreamWriter streams BSON documents as a valid Extended JSON array in O(1) memory.
+type JSONStreamWriter struct {
+	w         io.Writer
+	canonical bool
+	count     int64
+}
+
+// NewJSONStreamWriter creates a streaming Extended JSON array writer.
+func NewJSONStreamWriter(w io.Writer, canonical bool) *JSONStreamWriter {
+	return &JSONStreamWriter{w: w, canonical: canonical}
+}
+
+// Write emits a single BSON document into the JSON array.
+func (jw *JSONStreamWriter) Write(doc bson.D) error {
+	if jw.count == 0 {
+		if _, err := io.WriteString(jw.w, "[\n"); err != nil {
+			return err
+		}
+	} else {
+		if _, err := io.WriteString(jw.w, ",\n"); err != nil {
+			return err
+		}
+	}
+	b, err := bson.MarshalExtJSONIndent(doc, jw.canonical, false, "  ", "  ")
+	if err != nil {
+		if _, werr := fmt.Fprintf(jw.w, "  %v", doc); werr != nil {
+			return werr
+		}
+	} else {
+		if _, werr := io.WriteString(jw.w, "  "); werr != nil {
+			return werr
+		}
+		if !jw.canonical {
+			if _, werr := io.WriteString(jw.w, normalizeRelaxedExtJSONDates(string(b))); werr != nil {
+				return werr
+			}
+		} else {
+			if _, werr := jw.w.Write(b); werr != nil {
+				return werr
+			}
+		}
+	}
+	jw.count++
+	return nil
+}
+
+// Close finishes the JSON array with a trailing newline.
+func (jw *JSONStreamWriter) Close() error {
+	if jw.count == 0 {
+		_, err := io.WriteString(jw.w, "[]\n")
+		return err
+	}
+	_, err := io.WriteString(jw.w, "\n]\n")
+	return err
+}
+
 func formatExtJSONSlice(items []any, canonical bool) string {
 	if len(items) == 0 {
 		return "[]"

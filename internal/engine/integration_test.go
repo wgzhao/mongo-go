@@ -868,3 +868,140 @@ func TestIntegrationSQLCTEAndSubqueries(t *testing.T) {
 		t.Fatalf("expected synthesized cnt=0 row from empty ungrouped-aggregate derived table:\n%s", out)
 	}
 }
+
+func TestIntegrationSQLStreamingPaginationAndMaxRows(t *testing.T) {
+	_, eng, buf, _ := setupIntegrationEngine(t)
+	defer eng.Close()
+
+	mustEval(t, eng, buf, `
+		var docs = [];
+		for (var i = 1; i <= 12; i++) {
+			docs.push({ _id: i, n: i, label: "item-" + i });
+		}
+		db.stream_items.insertMany(docs);
+	`)
+
+	// 1. Interactive SQL pagination with "it" (pageSize=5 across 12 rows: 5 + 5 + 2)
+	eng.SetInteractive(true)
+	eng.SetSQLPageSize(5)
+	eng.SetMaxRows(0)
+
+	out := mustEval(t, eng, buf, `SELECT _id, label FROM stream_items ORDER BY _id ASC`)
+	if !strings.Contains(out, "| item-1") || !strings.Contains(out, "| item-5") || strings.Contains(out, "| item-6") {
+		t.Fatalf("unexpected page 1 rows:\n%s", out)
+	}
+	if !strings.Contains(out, "(rows 1-5)") || !strings.Contains(out, `Type "it" for more`) {
+		t.Fatalf("expected page 1 footer and it prompt:\n%s", out)
+	}
+
+	out = mustEval(t, eng, buf, `it`)
+	if !strings.Contains(out, "| item-6") || !strings.Contains(out, "| item-10") || !strings.Contains(out, "(rows 6-10)") || !strings.Contains(out, `Type "it" for more`) {
+		t.Fatalf("unexpected page 2 output:\n%s", out)
+	}
+
+	out = mustEval(t, eng, buf, `it`)
+	if !strings.Contains(out, "| item-11") || !strings.Contains(out, "| item-12") || !strings.Contains(out, "(rows 11-12, 12 total)") || strings.Contains(out, `Type "it" for more`) {
+		t.Fatalf("unexpected final page 3 output:\n%s", out)
+	}
+
+	// 2. Default row cap (\limit 5) truncates with explicit warning; explicit LIMIT overrides \limit
+	eng.SetInteractive(false)
+	mustEval(t, eng, buf, `\limit 5`)
+	out = mustEval(t, eng, buf, `SELECT _id, label FROM stream_items ORDER BY _id ASC`)
+	if !strings.Contains(out, "(5 rows)") || strings.Contains(out, "item-6") || !strings.Contains(out, "Warning: result truncated at 5 rows") {
+		t.Fatalf("expected truncation at 5 rows with warning:\n%s", out)
+	}
+
+	// Explicit LIMIT 8 overrides \limit 5 without truncation warning
+	out = mustEval(t, eng, buf, `SELECT _id, label FROM stream_items ORDER BY _id ASC LIMIT 8`)
+	if !strings.Contains(out, "(8 rows)") || !strings.Contains(out, "| item-8") || strings.Contains(out, "Warning: result truncated") {
+		t.Fatalf("expected explicit LIMIT 8 to override \\limit 5:\n%s", out)
+	}
+
+	// Aggregate query also respects \limit 5
+	out = mustEval(t, eng, buf, `SELECT _id, COUNT(*) AS cnt FROM stream_items GROUP BY _id ORDER BY _id ASC`)
+	if !strings.Contains(out, "(5 rows)") || !strings.Contains(out, "Warning: result truncated at 5 rows") {
+		t.Fatalf("expected aggregate query truncation at 5 rows:\n%s", out)
+	}
+
+	// 3. Streaming CSV, TSV, and JSON formats with \limit 0 (all 12 rows)
+	mustEval(t, eng, buf, `\limit 0`)
+	mustEval(t, eng, buf, `\format csv`)
+	out = mustEval(t, eng, buf, `SELECT _id, label FROM stream_items ORDER BY _id ASC`)
+	csvLines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(csvLines) != 13 || csvLines[0] != "_id,label" || csvLines[12] != "12,item-12" {
+		t.Fatalf("unexpected streaming CSV output (lines=%d):\n%s", len(csvLines), out)
+	}
+
+	mustEval(t, eng, buf, `\format json`)
+	out = mustEval(t, eng, buf, `SELECT _id, label FROM stream_items ORDER BY _id ASC`)
+	if !strings.HasPrefix(strings.TrimSpace(out), "[") || !strings.HasSuffix(strings.TrimSpace(out), "]") || !strings.Contains(out, `"item-12"`) {
+		t.Fatalf("unexpected streaming JSON output:\n%s", out)
+	}
+
+	// 4. Interactive markdown pagination emits page footers + "it" prompt
+	eng.SetInteractive(true)
+	eng.SetSQLPageSize(5)
+	mustEval(t, eng, buf, `\format markdown`)
+	out = mustEval(t, eng, buf, `SELECT _id, label FROM stream_items ORDER BY _id ASC`)
+	if !strings.Contains(out, "| 1 | item-1 |") || !strings.Contains(out, "(rows 1-5)") || !strings.Contains(out, `Type "it" for more`) {
+		t.Fatalf("unexpected interactive markdown page 1:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `it`)
+	if !strings.Contains(out, "| 6 | item-6 |") || !strings.Contains(out, "(rows 6-10)") || !strings.Contains(out, `Type "it" for more`) {
+		t.Fatalf("unexpected interactive markdown page 2:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `it`)
+	if !strings.Contains(out, "| 12 | item-12 |") || !strings.Contains(out, "(rows 11-12, 12 total)") || strings.Contains(out, `Type "it" for more`) {
+		t.Fatalf("unexpected interactive markdown final page:\n%s", out)
+	}
+	mustEval(t, eng, buf, `\format table`)
+	eng.SetInteractive(false)
+
+	// 5. ShellCursor.count() must NOT consume the cursor (find and aggregate)
+	out = mustEval(t, eng, buf, `
+		var c = db.stream_items.find().sort({ _id: 1 }).limit(5);
+		[c.count(), c.toArray().length]
+	`)
+	if !strings.Contains(out, "[ 5, 5 ]") {
+		t.Fatalf("expected find cursor count() to preserve toArray() (got [ 5, 5 ]):\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `
+		var c = db.stream_items.aggregate([{ $match: { _id: { $lte: 4 } } }]);
+		[c.count(), c.toArray().length]
+	`)
+	if !strings.Contains(out, "[ 4, 4 ]") {
+		t.Fatalf("expected aggregate cursor count() to preserve toArray() (got [ 4, 4 ]):\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `
+		db.stream_items.aggregate([{ $match: { _id: { $lte: 2 } } }, { $out: "stream_items_out" }]).count()
+	`)
+	if strings.TrimSpace(out) != "0" {
+		t.Fatalf("expected aggregate $out cursor count() to return 0 without error, got:\n%s", out)
+	}
+
+	// 6. Terminal-write ($merge) aggregate executes at most once across count()->toArray() and toArray()->count()
+	mustEval(t, eng, buf, `db.merge_target.insertOne({ _id: 1, runs: 0 })`)
+	out = mustEval(t, eng, buf, `
+		var c1 = db.stream_items.aggregate([
+			{ $match: { _id: 1 } },
+			{ $project: { _id: 1 } },
+			{ $merge: { into: "merge_target", on: "_id", whenMatched: [{ $set: { runs: { $add: ["$runs", 1] } } }], whenNotMatched: "discard" } }
+		]);
+		[c1.count(), c1.toArray().length, db.merge_target.findOne({ _id: 1 }).runs]
+	`)
+	if !strings.Contains(out, "[ 0, 0, 1 ]") {
+		t.Fatalf("expected count()->toArray() on $merge to run exactly once ([ 0, 0, 1 ]):\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `
+		var c2 = db.stream_items.aggregate([
+			{ $match: { _id: 1 } },
+			{ $project: { _id: 1 } },
+			{ $merge: { into: "merge_target", on: "_id", whenMatched: [{ $set: { runs: { $add: ["$runs", 1] } } }], whenNotMatched: "discard" } }
+		]);
+		[c2.toArray().length, c2.count(), db.merge_target.findOne({ _id: 1 }).runs]
+	`)
+	if !strings.Contains(out, "[ 0, 0, 2 ]") {
+		t.Fatalf("expected toArray()->count() on $merge to run exactly once ([ 0, 0, 2 ]):\n%s", out)
+	}
+}

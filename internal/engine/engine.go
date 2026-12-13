@@ -22,7 +22,14 @@ import (
 	"github.com/wgzhao/mongo-go/internal/sql"
 )
 
-const cacheTTL = 5 * time.Second
+const (
+	cacheTTL = 5 * time.Second
+
+	// DefaultInteractiveMaxRows is the default SQL SELECT row cap in interactive REPL mode.
+	DefaultInteractiveMaxRows int64 = 1000
+
+	nonInteractiveTableChunkSize = 1000
+)
 
 type Engine struct {
 	session       *client.Session
@@ -33,7 +40,11 @@ type Engine struct {
 	out           io.Writer
 	outFile       *os.File
 	lastCursor    *ShellCursor
+	lastSQLCursor *SQLCursor
 	sqlFormat     string
+	interactive   bool
+	maxRows       int64
+	sqlPageSize   int
 	timing        bool
 	slowThreshold time.Duration
 	exitReq       bool
@@ -50,13 +61,14 @@ type Engine struct {
 func New(session *client.Session, formatter *output.Formatter) *Engine {
 	vm := goja.New()
 	e := &Engine{
-		session:   session,
-		vm:        vm,
-		formatter: formatter,
-		baseOut:   formatter.Out,
-		baseColor: formatter.Color,
-		out:       formatter.Out,
-		sqlFormat: "table",
+		session:     session,
+		vm:          vm,
+		formatter:   formatter,
+		baseOut:     formatter.Out,
+		baseColor:   formatter.Color,
+		out:         formatter.Out,
+		sqlFormat:   "table",
+		sqlPageSize: defaultSQLPageSize,
 	}
 	e.registerGlobals()
 	return e
@@ -67,8 +79,43 @@ func (e *Engine) SetSlowThreshold(d time.Duration) {
 	e.slowThreshold = d
 }
 
-// Close flushes and closes any active \out output file.
-func (e *Engine) Close() error {
+// SetInteractive enables or disables interactive pagination for SQL table/markdown output.
+func (e *Engine) SetInteractive(v bool) {
+	e.interactive = v
+}
+
+// SetMaxRows configures the default row cap for SQL SELECT queries without an explicit LIMIT (0 = unlimited).
+func (e *Engine) SetMaxRows(n int64) {
+	if n < 0 {
+		n = 0
+	}
+	e.maxRows = n
+}
+
+// MaxRows returns the current default SQL SELECT row cap (0 = unlimited).
+func (e *Engine) MaxRows() int64 {
+	return e.maxRows
+}
+
+// SetSQLPageSize configures the page size used for interactive SQL "it" pagination.
+func (e *Engine) SetSQLPageSize(n int) {
+	if n > 0 {
+		e.sqlPageSize = n
+	}
+}
+
+func (e *Engine) closeActiveCursors() {
+	if e.lastCursor != nil {
+		e.lastCursor.Close()
+		e.lastCursor = nil
+	}
+	if e.lastSQLCursor != nil {
+		e.lastSQLCursor.Close()
+		e.lastSQLCursor = nil
+	}
+}
+
+func (e *Engine) closeOutFile() error {
 	if e.outFile != nil {
 		err := e.outFile.Close()
 		e.outFile = nil
@@ -78,6 +125,12 @@ func (e *Engine) Close() error {
 		return err
 	}
 	return nil
+}
+
+// Close releases any open cursors and flushes/closes any active \out output file.
+func (e *Engine) Close() error {
+	e.closeActiveCursors()
+	return e.closeOutFile()
 }
 
 func (e *Engine) registerGlobals() {
@@ -256,6 +309,7 @@ func (e *Engine) evalSingle(trimmed string) (bool, error) {
 	}
 
 	if cur := extractCursor(val); cur != nil {
+		e.closeActiveCursors()
 		e.lastCursor = cur
 		err = e.printCursorBatch(cur)
 		if err == nil {
@@ -315,6 +369,61 @@ func (e *Engine) printCursorBatch(cur *ShellCursor) error {
 	return nil
 }
 
+func (e *Engine) printSQLCursorPage(sc *SQLCursor) error {
+	docs, startRow, endRow, hasMore, truncated, err := sc.NextPage()
+	if err != nil {
+		sc.Close()
+		if e.lastSQLCursor == sc {
+			e.lastSQLCursor = nil
+		}
+		return err
+	}
+	if startRow == 1 && !hasMore {
+		if sc.format == "markdown" {
+			fmt.Fprintln(e.out, output.FormatMarkdown(docs, sc.columns))
+			if len(docs) == 1 {
+				fmt.Fprintln(e.out, "(1 row)")
+			} else if len(docs) > 1 {
+				fmt.Fprintf(e.out, "(%d rows)\n", len(docs))
+			}
+		} else {
+			fmt.Fprintln(e.out, output.FormatTable(docs, sc.columns))
+		}
+	} else {
+		footer := fmt.Sprintf("(rows %d-%d)", startRow, endRow)
+		if !hasMore {
+			footer = fmt.Sprintf("(rows %d-%d, %d total)", startRow, endRow, endRow)
+		}
+		if sc.format == "markdown" {
+			fmt.Fprintln(e.out, output.FormatMarkdown(docs, sc.columns))
+			fmt.Fprintln(e.out, footer)
+		} else {
+			fmt.Fprintln(e.out, output.FormatTableWithFooter(docs, sc.columns, footer))
+		}
+	}
+	if hasMore {
+		e.emitPlanWarnings(sc)
+		fmt.Fprintln(e.out, `Type "it" for more`)
+		return nil
+	}
+	sc.Close()
+	if e.lastSQLCursor == sc {
+		e.lastSQLCursor = nil
+	}
+	if truncated {
+		e.printTruncationWarning(sc.maxRows)
+	}
+	e.emitPlanWarnings(sc)
+	return nil
+}
+
+func (e *Engine) emitPlanWarnings(sc *SQLCursor) {
+	if len(sc.warnings) > 0 {
+		e.printPlanWarnings(sc.warnings)
+		sc.warnings = nil
+	}
+}
+
 func (e *Engine) handleShellCommand(line string) (bool, error) {
 	if sql.IsSQLQuery(line) {
 		return true, e.handleSQL(line)
@@ -333,6 +442,8 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 		return true, e.handleSQLMetaCommand(fields[1:])
 	case "\\timing":
 		return true, e.handleTimingCommand(fields[1:])
+	case "\\limit":
+		return true, e.handleLimitCommand(fields[1:])
 	case "\\out", "\\o":
 		return true, e.handleOutCommand(strings.TrimSpace(clean[len(fields[0]):]))
 	case "exit", "quit":
@@ -350,6 +461,9 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 		e.printHelp()
 		return true, nil
 	case "it":
+		if e.lastSQLCursor != nil {
+			return true, e.printSQLCursorPage(e.lastSQLCursor)
+		}
 		if e.lastCursor == nil {
 			fmt.Fprintln(e.baseOut, "no cursor")
 			return true, nil
@@ -484,47 +598,58 @@ func (e *Engine) handleSQL(query string) error {
 	defer cancel()
 
 	coll := e.session.Database().Collection(plan.Collection)
-	var docs []bson.D
 
 	switch plan.Kind {
-	case sql.PlanFind:
+	case sql.PlanFind, sql.PlanAggregate:
+		var (
+			mc               *mongo.Cursor
+			effectiveMaxRows int64
+			emptyRow         bson.D
+		)
 		if plan.Limit == nil || *plan.Limit > 0 {
-			findOpts := options.Find()
-			if len(plan.Projection) > 0 {
-				findOpts.SetProjection(plan.Projection)
+			if plan.Limit == nil && e.maxRows > 0 {
+				effectiveMaxRows = e.maxRows
 			}
-			if len(plan.Sort) > 0 {
-				findOpts.SetSort(plan.Sort)
-			}
-			if plan.Skip != nil {
-				findOpts.SetSkip(*plan.Skip)
-			}
-			if plan.Limit != nil {
-				findOpts.SetLimit(*plan.Limit)
-			}
-			cur, err := coll.Find(ctx, plan.Filter, findOpts)
-			if err != nil {
-				return err
-			}
-			defer cur.Close(ctx)
-			if err := cur.All(ctx, &docs); err != nil {
-				return err
+			if plan.Kind == sql.PlanFind {
+				findOpts := options.Find()
+				if len(plan.Projection) > 0 {
+					findOpts.SetProjection(plan.Projection)
+				}
+				if len(plan.Sort) > 0 {
+					findOpts.SetSort(plan.Sort)
+				}
+				if plan.Skip != nil {
+					findOpts.SetSkip(*plan.Skip)
+				}
+				if plan.Limit != nil {
+					findOpts.SetLimit(*plan.Limit)
+				} else if effectiveMaxRows > 0 {
+					findOpts.SetLimit(effectiveMaxRows + 1)
+				}
+				mc, err = coll.Find(ctx, plan.Filter, findOpts)
+				if err != nil {
+					return err
+				}
+			} else {
+				pipeline := plan.Pipeline
+				if effectiveMaxRows > 0 {
+					pipeline = append(append([]bson.D(nil), plan.Pipeline...), bson.D{{Key: "$limit", Value: effectiveMaxRows + 1}})
+				}
+				mc, err = coll.Aggregate(ctx, pipeline)
+				if err != nil {
+					return err
+				}
+				if len(plan.EmptyAggregateRow) > 0 && (plan.Skip == nil || *plan.Skip == 0) {
+					emptyRow = plan.EmptyAggregateRow
+				}
 			}
 		}
-	case sql.PlanAggregate:
-		if plan.Limit == nil || *plan.Limit > 0 {
-			cur, err := coll.Aggregate(ctx, plan.Pipeline)
-			if err != nil {
-				return err
-			}
-			defer cur.Close(ctx)
-			if err := cur.All(ctx, &docs); err != nil {
-				return err
-			}
-			if len(docs) == 0 && len(plan.EmptyAggregateRow) > 0 && (plan.Skip == nil || *plan.Skip == 0) {
-				docs = []bson.D{plan.EmptyAggregateRow}
-			}
+		var iter docIterator
+		if mc != nil {
+			iter = mc
 		}
+		sqlCur := newSQLCursor(e, iter, plan.Columns, e.sqlFormat, e.sqlPageSize, effectiveMaxRows, emptyRow, plan.Warnings)
+		return e.streamSQLCursor(sqlCur)
 	case sql.PlanInsert:
 		if len(plan.Documents) == 1 {
 			res, err := coll.InsertOne(ctx, plan.Documents[0])
@@ -615,32 +740,109 @@ func (e *Engine) handleSQL(query string) error {
 		return nil
 	}
 
-	if docs == nil {
-		docs = []bson.D{}
+	return nil
+}
+
+type rowStreamWriter interface {
+	Write(bson.D) error
+	Close() error
+}
+
+func (e *Engine) writeSQLStream(sc *SQLCursor, w rowStreamWriter) error {
+	defer sc.Close()
+	for {
+		doc, ok, err := sc.nextDoc()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			break
+		}
+		if err := w.Write(doc); err != nil {
+			return err
+		}
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	if sc.truncated {
+		e.printTruncationWarning(sc.maxRows)
+	}
+	e.printPlanWarnings(sc.warnings)
+	return nil
+}
+
+func (e *Engine) streamSQLCursor(sc *SQLCursor) error {
+	if e.isSQLJSONMode() {
+		canonical := e.formatter.Mode == output.ModeCanonical
+		return e.writeSQLStream(sc, output.NewJSONStreamWriter(e.out, canonical))
 	}
 
-	if e.isSQLJSONMode() {
-		e.printSQLValue(docs)
-		e.printPlanWarnings(plan.Warnings)
+	switch sc.format {
+	case "csv":
+		return e.writeSQLStream(sc, output.NewCSVStreamWriter(e.out, sc.columns))
+	case "tsv":
+		return e.writeSQLStream(sc, output.NewTSVStreamWriter(e.out, sc.columns))
+	case "markdown":
+		if e.interactive && e.outFile == nil {
+			e.closeActiveCursors()
+			e.lastSQLCursor = sc
+			return e.printSQLCursorPage(sc)
+		}
+		return e.writeSQLStream(sc, output.NewMarkdownStreamWriter(e.out, sc.columns))
+	default:
+		if e.interactive && e.outFile == nil {
+			e.closeActiveCursors()
+			e.lastSQLCursor = sc
+			return e.printSQLCursorPage(sc)
+		}
+		defer sc.Close()
+		var total int64
+		chunkNum := 0
+		for {
+			chunk := make([]bson.D, 0, nonInteractiveTableChunkSize)
+			for len(chunk) < nonInteractiveTableChunkSize {
+				doc, ok, err := sc.nextDoc()
+				if err != nil {
+					return err
+				}
+				if !ok {
+					break
+				}
+				chunk = append(chunk, doc)
+			}
+			if len(chunk) == 0 {
+				if chunkNum == 0 {
+					fmt.Fprintln(e.out, "(0 rows)")
+				}
+				break
+			}
+			startRow := total + 1
+			total += int64(len(chunk))
+			chunkNum++
+			more, err := sc.hasMore()
+			if err != nil {
+				return err
+			}
+			if chunkNum == 1 && !more {
+				fmt.Fprintln(e.out, output.FormatTable(chunk, sc.columns))
+			} else {
+				footer := fmt.Sprintf("(rows %d-%d)", startRow, total)
+				if !more {
+					footer = fmt.Sprintf("(rows %d-%d, %d total)", startRow, total, total)
+				}
+				fmt.Fprintln(e.out, output.FormatTableWithFooter(chunk, sc.columns, footer))
+			}
+			if !more {
+				break
+			}
+		}
+		if sc.truncated {
+			e.printTruncationWarning(sc.maxRows)
+		}
+		e.printPlanWarnings(sc.warnings)
 		return nil
 	}
-
-	switch e.sqlFormat {
-	case "csv":
-		if s := output.FormatCSV(docs, plan.Columns); s != "" {
-			fmt.Fprintln(e.out, s)
-		}
-	case "tsv":
-		if s := output.FormatTSV(docs, plan.Columns); s != "" {
-			fmt.Fprintln(e.out, s)
-		}
-	case "markdown":
-		fmt.Fprintln(e.out, output.FormatMarkdown(docs, plan.Columns))
-	default:
-		fmt.Fprintln(e.out, output.FormatTable(docs, plan.Columns))
-	}
-	e.printPlanWarnings(plan.Warnings)
-	return nil
 }
 
 func (e *Engine) isSQLJSONMode() bool {
@@ -674,6 +876,43 @@ func (e *Engine) printPlanWarnings(warnings []string) {
 	for _, msg := range warnings {
 		fmt.Fprintln(w, msg)
 	}
+}
+
+func (e *Engine) printTruncationWarning(limit int64) {
+	msg := fmt.Sprintf("Warning: result truncated at %d rows (use explicit LIMIT or \\limit 0 for all rows).", limit)
+	w := e.out
+	if e.isStructuredSQLMode() {
+		w = os.Stderr
+	}
+	fmt.Fprintln(w, msg)
+}
+
+func (e *Engine) handleLimitCommand(args []string) error {
+	if len(args) == 0 {
+		if e.maxRows == 0 {
+			fmt.Fprintln(e.baseOut, "SQL default row limit: unlimited (0)")
+		} else {
+			fmt.Fprintf(e.baseOut, "SQL default row limit: %d (0 = unlimited)\n", e.maxRows)
+		}
+		return nil
+	}
+	arg := strings.ToLower(args[0])
+	if arg == "off" || arg == "none" || arg == "unlimited" {
+		e.maxRows = 0
+		fmt.Fprintln(e.baseOut, "SQL default row limit set to unlimited (0)")
+		return nil
+	}
+	n, err := strconv.ParseInt(arg, 10, 64)
+	if err != nil || n < 0 {
+		return fmt.Errorf("invalid limit %q: expected a non-negative integer or 'off'", args[0])
+	}
+	e.maxRows = n
+	if n == 0 {
+		fmt.Fprintln(e.baseOut, "SQL default row limit set to unlimited (0)")
+	} else {
+		fmt.Fprintf(e.baseOut, "SQL default row limit set to %d\n", n)
+	}
+	return nil
 }
 
 func (e *Engine) handleFormatCommand(args []string) error {
@@ -726,7 +965,7 @@ func (e *Engine) handleOutCommand(rawPath string) error {
 			fmt.Fprintln(e.baseOut, "Output is already stdout")
 			return nil
 		}
-		err := e.Close()
+		err := e.closeOutFile()
 		fmt.Fprintln(e.baseOut, "Output restored to stdout")
 		return err
 	}
@@ -780,6 +1019,7 @@ SQL Queries & DML:
   DELETE FROM <coll> WHERE ... Delete documents (WHERE required; use WHERE 1 = 1 for all)
   EXPLAIN <SQL>                Print the compiled MongoDB command / Aggregation Pipeline
   \format [table|json|csv|tsv|markdown]  Switch SQL output format (alias: md)
+  \limit [N|off]               Set default row cap for SQL SELECT without LIMIT (0/off = unlimited)
   \timing [on|off]             Toggle execution timing for queries and commands
   \out [file] / \o [file]      Redirect query output to a file (omit file to restore stdout)
 
@@ -994,7 +1234,7 @@ func isShellCommand(stmt string) bool {
 		return false
 	}
 	switch strings.ToLower(fields[0]) {
-	case "show", "use", "it", "cls", "help", "exit", "quit", "\\format", "\\sql", "\\timing", "\\out", "\\o":
+	case "show", "use", "it", "cls", "help", "exit", "quit", "\\format", "\\sql", "\\timing", "\\limit", "\\out", "\\o":
 		return true
 	}
 	return false
@@ -1007,7 +1247,7 @@ func isTimingSkippedCommand(stmt string) bool {
 		return true
 	}
 	switch strings.ToLower(fields[0]) {
-	case "\\timing", "\\format", "\\sql", "\\out", "\\o", "help", "cls", "exit", "quit":
+	case "\\timing", "\\format", "\\sql", "\\limit", "\\out", "\\o", "help", "cls", "exit", "quit":
 		return true
 	}
 	return false
