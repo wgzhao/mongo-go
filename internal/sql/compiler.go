@@ -75,11 +75,48 @@ func CompileStmt(stmt Statement) (*Plan, error) {
 
 // Compile compiles a parsed SelectStmt into a MongoDB execution Plan.
 func Compile(stmt *SelectStmt) (*Plan, error) {
+	return compileSelect(stmt, nil, false)
+}
+
+type compiledSubquery struct {
+	Collection string
+	Pipeline   []bson.D
+	Columns    []string
+	HasStar    bool
+	Warnings   []string
+}
+
+func compileSelect(stmt *SelectStmt, outerCTEs map[string]*compiledSubquery, forcePipeline bool) (*Plan, error) {
+	visibleCTEs := make(map[string]*compiledSubquery, len(outerCTEs)+len(stmt.CTEs))
+	for k, v := range outerCTEs {
+		visibleCTEs[k] = v
+	}
+	var cteWarnings []string
+	localCTEs := make(map[string]bool, len(stmt.CTEs))
+	for _, cte := range stmt.CTEs {
+		if localCTEs[cte.Name] {
+			return nil, fmt.Errorf("duplicate CTE name %q", cte.Name)
+		}
+		localCTEs[cte.Name] = true
+		sub, err := compileToSubquery(cte.Query, visibleCTEs)
+		if err != nil {
+			return nil, fmt.Errorf("CTE %q: %w", cte.Name, err)
+		}
+		visibleCTEs[cte.Name] = sub
+		cteWarnings = append(cteWarnings, sub.Warnings...)
+	}
+
 	c := &compiler{
 		stmt:               stmt,
-		baseAliases:        map[string]bool{stmt.From.Name: true},
+		baseAliases:        make(map[string]bool),
 		joinAliases:        make(map[string]string),
 		unnestTableAliases: make(map[string]bool),
+		ctes:               visibleCTEs,
+		subqueryLookup:     make(map[*InSubqueryExpr]string),
+		warnings:           cteWarnings,
+	}
+	if stmt.From.Name != "" {
+		c.baseAliases[stmt.From.Name] = true
 	}
 	if stmt.From.Alias != "" {
 		c.baseAliases[stmt.From.Alias] = true
@@ -91,15 +128,51 @@ func Compile(stmt *SelectStmt) (*Plan, error) {
 			}
 			continue
 		}
+		if j.Table.Subquery != nil && j.Table.Alias == "" {
+			return nil, fmt.Errorf("subquery in JOIN requires an alias")
+		}
 		eff := j.Table.EffectiveName()
 		c.joinAliases[eff] = eff
-		c.joinAliases[j.Table.Name] = eff
+		if j.Table.Name != "" {
+			c.joinAliases[j.Table.Name] = eff
+		}
 	}
 
-	if c.needsPipeline() {
+	if forcePipeline || c.needsPipeline() {
 		return c.compileAggregate()
 	}
 	return c.compileFind()
+}
+
+func compileToSubquery(stmt *SelectStmt, outerCTEs map[string]*compiledSubquery) (*compiledSubquery, error) {
+	plan, err := compileSelect(stmt, outerCTEs, true)
+	if err != nil {
+		return nil, err
+	}
+	p := append([]bson.D(nil), plan.Pipeline...)
+	if plan.Limit != nil && *plan.Limit == 0 {
+		p = append(p, bson.D{{Key: "$match", Value: bson.D{{Key: "$expr", Value: false}}}})
+	}
+	hasStar := false
+	for _, col := range stmt.Columns {
+		if col.Star {
+			hasStar = true
+			break
+		}
+	}
+	return &compiledSubquery{
+		Collection: plan.Collection,
+		Pipeline:   p,
+		Columns:    plan.Columns,
+		HasStar:    hasStar,
+		Warnings:   plan.Warnings,
+	}, nil
+}
+
+func clonePipeline(p []bson.D) []bson.D {
+	out := make([]bson.D, len(p))
+	copy(out, p)
+	return out
 }
 
 func compileInsert(stmt *InsertStmt) (*Plan, error) {
@@ -657,6 +730,9 @@ type compiler struct {
 	baseAliases        map[string]bool
 	joinAliases        map[string]string
 	unnestTableAliases map[string]bool
+	ctes               map[string]*compiledSubquery
+	subqueryLookup     map[*InSubqueryExpr]string
+	subqueryFields     bson.A
 	warnings           []string
 }
 
@@ -687,7 +763,13 @@ func (c *compiler) maybeCoerceObjectIDIn(clause, field string, val any) any {
 }
 
 func (c *compiler) needsPipeline() bool {
+	if c.stmt.From.Subquery != nil || c.ctes[c.stmt.From.Name] != nil {
+		return true
+	}
 	if len(c.stmt.Joins) > 0 || len(c.stmt.GroupBy) > 0 || c.stmt.Having != nil || c.stmt.Distinct {
+		return true
+	}
+	if containsSubquery(c.stmt.Where) {
 		return true
 	}
 	for _, col := range c.stmt.Columns {
@@ -706,6 +788,21 @@ func (c *compiler) needsPipeline() bool {
 		if _, ok := ord.Expr.(*IdentExpr); !ok {
 			return true
 		}
+	}
+	return false
+}
+
+func containsSubquery(e Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch node := e.(type) {
+	case *InSubqueryExpr:
+		return true
+	case *BinaryExpr:
+		return containsSubquery(node.Left) || containsSubquery(node.Right)
+	case *UnaryExpr:
+		return containsSubquery(node.Expr)
 	}
 	return false
 }
@@ -799,7 +896,22 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 		Limit:      c.stmt.Limit,
 	}
 
+	// 0. Derived table or CTE in FROM -> prepend inner pipeline
+	if c.stmt.From.Subquery != nil {
+		sub, err := compileToSubquery(c.stmt.From.Subquery, c.ctes)
+		if err != nil {
+			return nil, fmt.Errorf("FROM subquery: %w", err)
+		}
+		plan.Collection = sub.Collection
+		plan.Pipeline = append(plan.Pipeline, sub.Pipeline...)
+		c.warnings = append(c.warnings, sub.Warnings...)
+	} else if cte, ok := c.ctes[c.stmt.From.Name]; ok {
+		plan.Collection = cte.Collection
+		plan.Pipeline = append(plan.Pipeline, clonePipeline(cte.Pipeline)...)
+	}
+
 	// 1. JOINs ($lookup + $unwind) & UNNESTs ($addFields + $unwind) in FROM-clause order
+	joinSubIdx := 0
 	for _, j := range c.stmt.Joins {
 		if j.Unnest != nil {
 			u := j.Unnest
@@ -849,15 +961,54 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 		if err != nil {
 			return nil, err
 		}
-		plan.Pipeline = append(plan.Pipeline, bson.D{{
-			Key: "$lookup",
-			Value: bson.D{
-				{Key: "from", Value: j.Table.Name},
-				{Key: "localField", Value: localField},
-				{Key: "foreignField", Value: foreignField},
-				{Key: "as", Value: joinAlias},
-			},
-		}})
+		var joinSub *compiledSubquery
+		if j.Table.Subquery != nil {
+			joinSub, err = compileToSubquery(j.Table.Subquery, c.ctes)
+			if err != nil {
+				return nil, fmt.Errorf("JOIN subquery: %w", err)
+			}
+			c.warnings = append(c.warnings, joinSub.Warnings...)
+		} else if cte, ok := c.ctes[j.Table.Name]; ok {
+			joinSub = cte
+		}
+		if joinSub != nil {
+			letVar := fmt.Sprintf("__join_%d", joinSubIdx)
+			joinSubIdx++
+			lookupPipe := clonePipeline(joinSub.Pipeline)
+			lookupPipe = append(lookupPipe, bson.D{{
+				Key: "$match",
+				Value: bson.D{{
+					Key: "$expr",
+					Value: bson.D{{
+						Key: "$and",
+						Value: bson.A{
+							bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: "$$" + letVar}}, "missing"}}},
+							bson.D{{Key: "$ne", Value: bson.A{"$$" + letVar, nil}}},
+							bson.D{{Key: "$eq", Value: bson.A{"$" + foreignField, "$$" + letVar}}},
+						},
+					}},
+				}},
+			}})
+			plan.Pipeline = append(plan.Pipeline, bson.D{{
+				Key: "$lookup",
+				Value: bson.D{
+					{Key: "from", Value: joinSub.Collection},
+					{Key: "let", Value: bson.D{{Key: letVar, Value: "$" + localField}}},
+					{Key: "pipeline", Value: lookupPipe},
+					{Key: "as", Value: joinAlias},
+				},
+			}})
+		} else {
+			plan.Pipeline = append(plan.Pipeline, bson.D{{
+				Key: "$lookup",
+				Value: bson.D{
+					{Key: "from", Value: j.Table.Name},
+					{Key: "localField", Value: localField},
+					{Key: "foreignField", Value: foreignField},
+					{Key: "as", Value: joinAlias},
+				},
+			}})
+		}
 		plan.Pipeline = append(plan.Pipeline, bson.D{{
 			Key: "$unwind",
 			Value: bson.D{
@@ -867,8 +1018,11 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 		}})
 	}
 
-	// 2. WHERE -> $match
+	// 2. Hoist WHERE IN (SELECT ...) subqueries into $lookup stages, then emit $match
 	if c.stmt.Where != nil {
+		if err := c.hoistWhereSubqueries(c.stmt.Where, plan); err != nil {
+			return nil, err
+		}
 		filter, err := c.compileFilter(c.stmt.Where, c.resolveField)
 		if err != nil {
 			return nil, err
@@ -899,11 +1053,72 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 	return plan, nil
 }
 
+func (c *compiler) hoistWhereSubqueries(e Expr, plan *Plan) error {
+	if e == nil {
+		return nil
+	}
+	switch node := e.(type) {
+	case *BinaryExpr:
+		if err := c.hoistWhereSubqueries(node.Left, plan); err != nil {
+			return err
+		}
+		return c.hoistWhereSubqueries(node.Right, plan)
+	case *UnaryExpr:
+		return c.hoistWhereSubqueries(node.Expr, plan)
+	case *InSubqueryExpr:
+		sub, err := compileToSubquery(node.Subquery, c.ctes)
+		if err != nil {
+			return fmt.Errorf("IN subquery: %w", err)
+		}
+		if sub.HasStar || len(sub.Columns) != 1 {
+			return fmt.Errorf("IN subquery must return exactly 1 column")
+		}
+		lhsExpr, err := c.compileAggExpr(node.Expr, c.resolveField)
+		if err != nil {
+			return fmt.Errorf("IN subquery LHS: %w", err)
+		}
+		idx := len(c.subqueryFields)
+		tmpField := fmt.Sprintf("__sub_%d", idx)
+		letVar := fmt.Sprintf("__in_%d", idx)
+		lookupPipe := clonePipeline(sub.Pipeline)
+		lookupPipe = append(lookupPipe,
+			bson.D{{
+				Key: "$match",
+				Value: bson.D{{
+					Key: "$expr",
+					Value: bson.D{{
+						Key: "$and",
+						Value: bson.A{
+							bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: "$$" + letVar}}, "missing"}}},
+							bson.D{{Key: "$ne", Value: bson.A{"$$" + letVar, nil}}},
+							bson.D{{Key: "$eq", Value: bson.A{"$" + sub.Columns[0], "$$" + letVar}}},
+						},
+					}},
+				}},
+			}},
+			bson.D{{Key: "$limit", Value: int64(1)}},
+		)
+		plan.Pipeline = append(plan.Pipeline, bson.D{{
+			Key: "$lookup",
+			Value: bson.D{
+				{Key: "from", Value: sub.Collection},
+				{Key: "let", Value: bson.D{{Key: letVar, Value: lhsExpr}}},
+				{Key: "pipeline", Value: lookupPipe},
+				{Key: "as", Value: tmpField},
+			},
+		}})
+		c.subqueryLookup[node] = tmpField
+		c.subqueryFields = append(c.subqueryFields, tmpField)
+		c.warnings = append(c.warnings, sub.Warnings...)
+	}
+	return nil
+}
+
 func (c *compiler) resolveJoinFields(j JoinClause, joinAlias string) (localField, foreignField string, err error) {
 	isJoinSide := func(f string) (string, bool) {
 		if dot := strings.IndexByte(f, '.'); dot > 0 {
 			prefix := f[:dot]
-			if prefix == joinAlias || prefix == j.Table.Name {
+			if prefix == joinAlias || (j.Table.Name != "" && prefix == j.Table.Name) {
 				return f[dot+1:], true
 			}
 		}
@@ -1490,6 +1705,9 @@ func (c *compiler) appendNonGroupStages(plan *Plan) error {
 		if len(starAddFields) > 0 {
 			plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$addFields", Value: starAddFields}})
 		}
+		if len(c.subqueryFields) > 0 {
+			plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$unset", Value: c.subqueryFields}})
+		}
 	} else if len(projectDoc) > 0 {
 		if !explicitID {
 			projectDoc = append(bson.D{{Key: "_id", Value: int32(0)}}, projectDoc...)
@@ -1739,6 +1957,30 @@ func (c *compiler) compileHavingFilterWithHook(
 			op = "$nin"
 		}
 		return bson.D{{Key: field, Value: bson.D{{Key: op, Value: vals}}}}, nil
+
+	case *InSubqueryExpr:
+		tmpField, ok := c.subqueryLookup[node]
+		if !ok {
+			return nil, fmt.Errorf("IN (SELECT ...) subquery is only supported in WHERE clauses")
+		}
+		if !node.Not {
+			return bson.D{{Key: tmpField + ".0", Value: bson.D{{Key: "$exists", Value: true}}}}, nil
+		}
+		lhsExpr, err := c.compileAggExpr(node.Expr, c.resolveField)
+		if err != nil {
+			return nil, err
+		}
+		return bson.D{{
+			Key: "$expr",
+			Value: bson.D{{
+				Key: "$and",
+				Value: bson.A{
+					bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: lhsExpr}}, "missing"}}},
+					bson.D{{Key: "$ne", Value: bson.A{lhsExpr, nil}}},
+					bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$size", Value: "$" + tmpField}}, int32(0)}}},
+				},
+			}},
+		}}, nil
 
 	case *BetweenExpr:
 		field, isSimpleLHS, err := resolveLHS(node.Expr)

@@ -6,9 +6,16 @@ type Statement interface {
 	IsExplain() bool
 }
 
-// SelectStmt represents a parsed SELECT query (optionally prefixed with EXPLAIN).
+// CTEDef represents a single `name AS (SELECT ...)` entry in a WITH clause.
+type CTEDef struct {
+	Name  string
+	Query *SelectStmt
+}
+
+// SelectStmt represents a parsed SELECT query (optionally prefixed with EXPLAIN or WITH).
 type SelectStmt struct {
 	Explain  bool
+	CTEs     []CTEDef
 	Distinct bool
 	Columns  []SelectItem
 	From     TableRef
@@ -70,10 +77,11 @@ type DeleteStmt struct {
 func (*DeleteStmt) stmtNode()         {}
 func (s *DeleteStmt) IsExplain() bool { return s.Explain }
 
-// TableRef represents a collection reference with an optional alias.
+// TableRef represents a collection, CTE, or derived-table subquery reference with an optional alias.
 type TableRef struct {
-	Name  string
-	Alias string
+	Name     string
+	Alias    string
+	Subquery *SelectStmt // non-nil for derived tables: FROM/JOIN (SELECT ...) [AS] alias
 }
 
 // EffectiveName returns the alias if present, otherwise the table name.
@@ -209,6 +217,15 @@ type InExpr struct {
 }
 
 func (*InExpr) exprNode() {}
+
+// InSubqueryExpr represents `expr [NOT] IN (SELECT ...)`.
+type InSubqueryExpr struct {
+	Expr     Expr
+	Subquery *SelectStmt
+	Not      bool
+}
+
+func (*InSubqueryExpr) exprNode() {}
 
 // BetweenExpr represents `expr [NOT] BETWEEN low AND high`.
 type BetweenExpr struct {

@@ -169,6 +169,13 @@ FROM orders o
 CROSS JOIN UNNEST(o.items) AS item
 GROUP BY o.id, item.sku;
 
+-- CTEs (WITH ... AS (...)) and Subqueries (FROM/JOIN derived tables, WHERE [NOT] IN (SELECT ...))
+WITH paid AS (SELECT userId, SUM(amount) AS total FROM orders WHERE status = 'paid' GROUP BY userId)
+SELECT u.name, p.total
+FROM users u
+LEFT JOIN paid p ON u._id = p.userId
+WHERE u._id IN (SELECT userId FROM paid WHERE total >= 100);
+
 -- Preview the compiled MongoDB Find / Aggregation Pipeline (works in --nodb too)
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 
@@ -256,7 +263,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 ## Supported Shell API
 
 - **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it`, `cls`, `help`, `exit`, `quit`, `\format [table|json|csv|tsv|markdown]`, `\timing [on|off]`, `\out [file]` / `\o [file]`, `\sql`
-- **SQL Queries**: `SELECT [DISTINCT]`, `FROM`, `INNER JOIN` / `LEFT JOIN ... ON`, `UNNEST(array_expr)` (comma, `CROSS JOIN`, `INNER JOIN`, `LEFT JOIN`, `WITH ORDINALITY` / `WITH OFFSET`), `WHERE` (`AND`/`OR`/`NOT`, `IN`, `BETWEEN`, `LIKE`/`ILIKE`, `IS NULL`), `CASE WHEN ... THEN ... ELSE ... END`, string/date/null/math scalar functions (`LOWER`/`UPPER`/`TRIM`/`LENGTH`/`CONCAT`/`SUBSTR`/`LEFT`/`RIGHT`/`REPLACE`/`SPLIT`/`STRPOS`, `YEAR`/`MONTH`/`DAY`/`HOUR`/`MINUTE`/`SECOND`/`DATE_FORMAT` (MongoDB `$dateToString` format specifiers, e.g. `%Y-%m-%d %H:%M:%S`)/`DATE_TRUNC`/`DATE_ADD`/`DATE_SUB`/`DATE_DIFF`/`NOW`/`TO_DATE`, `COALESCE`/`IFNULL`/`NULLIF`/`ABS`/`CEIL`/`FLOOR`/`ROUND`), `GROUP BY` (columns, expressions, or aliases), `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY`, `LIMIT`/`OFFSET`, `EXPLAIN SELECT`
+- **SQL Queries**: `WITH ... AS (...)` CTEs, `SELECT [DISTINCT]`, `FROM` (collections, CTEs, or `(SELECT ...)` derived tables), `INNER JOIN` / `LEFT JOIN ... ON` (collections, CTEs, or derived tables), `UNNEST(array_expr)` (comma, `CROSS JOIN`, `INNER JOIN`, `LEFT JOIN`, `WITH ORDINALITY` / `WITH OFFSET`), `WHERE` (`AND`/`OR`/`NOT`, `[NOT] IN (values | SELECT ...)`, `BETWEEN`, `LIKE`/`ILIKE`, `IS NULL`), `CASE WHEN ... THEN ... ELSE ... END`, string/date/null/math scalar functions (`LOWER`/`UPPER`/`TRIM`/`LENGTH`/`CONCAT`/`SUBSTR`/`LEFT`/`RIGHT`/`REPLACE`/`SPLIT`/`STRPOS`, `YEAR`/`MONTH`/`DAY`/`HOUR`/`MINUTE`/`SECOND`/`DATE_FORMAT` (MongoDB `$dateToString` format specifiers, e.g. `%Y-%m-%d %H:%M:%S`)/`DATE_TRUNC`/`DATE_ADD`/`DATE_SUB`/`DATE_DIFF`/`NOW`/`TO_DATE`, `COALESCE`/`IFNULL`/`NULLIF`/`ABS`/`CEIL`/`FLOOR`/`ROUND`), `GROUP BY` (columns, expressions, or aliases), `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY`, `LIMIT`/`OFFSET`, `INSERT ... [ON CONFLICT ... DO NOTHING | DO UPDATE SET ...]`, `UPDATE`, `DELETE`, `EXPLAIN`
 - **Global Helpers**: `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`/`Long`, `NumberDecimal`/`Decimal128`, `UUID`, `BinData`, `Timestamp`, `print`, `printjson`, `sleep`, `load`, `pwd`, `ls`, `cat`, `version`
 - **Database (`db.*`)**: `getName`, `getSiblingDB`, `getCollection`, `getCollectionNames`, `getCollectionInfos`, `createCollection`, `dropDatabase`, `runCommand`, `adminCommand`, `stats`, `version`, `serverStatus`, `hostInfo`, `hello`, `currentOp`, `killOp`, `getProfilingStatus`, `setProfilingLevel`, `getUsers`, `createUser`, `dropUser`
 - **Collection (`db.<coll>.*`)**: `find`, `findOne`, `insertOne`, `insertMany`, `insert`, `updateOne`, `updateMany`, `update`, `replaceOne`, `deleteOne`, `deleteMany`, `remove`, `findOneAndUpdate`, `findOneAndReplace`, `findOneAndDelete`, `bulkWrite`, `countDocuments`, `count`, `estimatedDocumentCount`, `distinct`, `aggregate`, `createIndex`, `createIndexes`, `getIndexes`, `dropIndex`, `dropIndexes`, `drop`, `stats`, `dataSize`, `storageSize`, `totalIndexSize`, `totalSize`, `isCapped`, `validate`, `renameCollection`

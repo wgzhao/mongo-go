@@ -783,3 +783,78 @@ func TestIntegrationSQLUpsert(t *testing.T) {
 		t.Fatalf("expected sequential application visits=3 for duplicate keys in one batch:\n%s", out)
 	}
 }
+
+func TestIntegrationSQLCTEAndSubqueries(t *testing.T) {
+	_, eng, buf, _ := setupIntegrationEngine(t)
+
+	mustEval(t, eng, buf, `db.cte_users.insertMany([
+		{ _id: 1, name: "Alice", dept: "eng", salary: 120 },
+		{ _id: 2, name: "Bob", dept: "eng", salary: 80 },
+		{ _id: 3, name: "Charlie", dept: "sales", salary: 150 },
+		{ _id: 4, name: "Dave", dept: "ops", salary: 90 }
+	])`)
+	mustEval(t, eng, buf, `db.cte_orders.insertMany([
+		{ _id: 101, userId: 1, status: "paid", amount: 200 },
+		{ _id: 102, userId: 1, status: "paid", amount: 50 },
+		{ _id: 103, userId: 2, status: "pending", amount: 300 },
+		{ _id: 104, userId: 3, status: "paid", amount: 80 }
+	])`)
+	mustEval(t, eng, buf, `db.cte_banned.insertMany([{ _id: 1, userId: 3 }])`)
+
+	// 1. Chained CTEs in FROM
+	out := mustEval(t, eng, buf, `
+		WITH paid AS (SELECT userId, amount FROM cte_orders WHERE status = 'paid'),
+		     totals AS (SELECT userId, SUM(amount) AS total FROM paid GROUP BY userId)
+		SELECT userId, total FROM totals WHERE total >= 100 ORDER BY total DESC
+	`)
+	for _, want := range []string{"| 1", "| 250", "(1 row)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in chained CTE output:\n%s", want, out)
+		}
+	}
+
+	// 2. CTE in LEFT JOIN (user + aggregated spend)
+	out = mustEval(t, eng, buf, `
+		WITH spend AS (SELECT userId, SUM(amount) AS total FROM cte_orders WHERE status = 'paid' GROUP BY userId)
+		SELECT u.name, COALESCE(s.total, 0) AS total
+		FROM cte_users u
+		LEFT JOIN spend s ON u._id = s.userId
+		ORDER BY u._id ASC
+	`)
+	for _, want := range []string{"| Alice", "| 250", "| Bob", "| 0", "| Charlie", "| 80", "| Dave", "(4 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in CTE LEFT JOIN output:\n%s", want, out)
+		}
+	}
+
+	// 3. Derived table in FROM
+	out = mustEval(t, eng, buf, `
+		SELECT sub.dept, sub.avg_sal
+		FROM (SELECT dept, AVG(salary) AS avg_sal FROM cte_users GROUP BY dept) AS sub
+		WHERE sub.avg_sal >= 100
+		ORDER BY sub.avg_sal DESC
+	`)
+	for _, want := range []string{"| sales", "| 150", "| eng", "| 100", "(2 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in FROM derived table output:\n%s", want, out)
+		}
+	}
+
+	// 4. WHERE IN (SELECT ...) and NOT IN (SELECT ...) with CTE + SELECT * (no __sub_* leak)
+	out = mustEval(t, eng, buf, `
+		WITH paid_users AS (SELECT userId FROM cte_orders WHERE status = 'paid')
+		SELECT * FROM cte_users
+		WHERE _id IN (SELECT userId FROM paid_users)
+		  AND _id NOT IN (SELECT userId FROM cte_banned)
+		ORDER BY _id ASC
+	`)
+	if !strings.Contains(out, "| Alice") || strings.Contains(out, "Charlie") || strings.Contains(out, "__sub_") || !strings.Contains(out, "(1 row)") {
+		t.Fatalf("unexpected WHERE IN / NOT IN subquery output:\n%s", out)
+	}
+
+	// 5. LIMIT 0 inside derived table yields 0 rows (and COUNT(*) = 0)
+	out = mustEval(t, eng, buf, `SELECT COUNT(*) AS cnt FROM (SELECT * FROM cte_users LIMIT 0) sub`)
+	if !strings.Contains(out, "| 0") || !strings.Contains(out, "(1 row)") {
+		t.Fatalf("expected COUNT(*)=0 for LIMIT 0 derived table:\n%s", out)
+	}
+}
