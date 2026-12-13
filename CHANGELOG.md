@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-13
+
+### Highlights
+
+- **Streaming Cursors, SQL Pagination & OOM Protection (`--max-rows` / `\limit`)**: Replaced full-result `cur.All()` materialization with lazy server-side cursor streaming across both JS and SQL paths, added interactive SQL `it` pagination, true streaming JSON/CSV/TSV/Markdown writers, and a configurable default SQL row cap (`1000` in interactive REPL, unlimited in scripts/pipes).
+- **Live WebAssembly SQL `EXPLAIN` Playground**: Added a static landing page (`docs/`) with an in-browser Go WebAssembly SQL-to-MongoDB `EXPLAIN` playground deployed via GitHub Pages.
+
+### Added
+
+- **Lazy Streaming Cursors & Interactive SQL Pagination (`internal/engine/cursor.go`, `internal/engine/engine.go`)**:
+  - `ShellCursor` and `SQLCursor` now stream documents incrementally via a shared `liveCursor` / `docIterator` state machine instead of loading entire result sets into memory.
+  - Interactive SQL queries paginate at 50 rows per page via `it` with row-range footers (`(rows 1-50)`, `(rows 51-80, 80 total)`) in both `table` and `markdown` formats, and emit compiler warnings immediately on the first page.
+  - Non-interactive `table` output renders in bounded 1,000-row chunks instead of buffering entire collections.
+- **Streaming Structured Output Writers (`internal/output/`)**:
+  - Added `JSONStreamWriter`, `CSVStreamWriter`, `TSVStreamWriter`, and `MarkdownStreamWriter` with bounded 100-document header discovery for schema-less collections.
+- **Configurable SQL Row Cap (`--max-rows` & `\limit`) (`internal/config/`, `internal/engine/`, `internal/repl/`)**:
+  - Added `--max-rows` CLI flag and `\limit [N|off]` REPL meta-command (interactive default `1000`; non-interactive `--eval`/`-f`/stdin default `0` unlimited), with Tab completion and help text.
+  - Uses a server-side `maxRows + 1` probe to detect truncation accurately and print a clear warning (routed to `stderr` in structured JSON/CSV/TSV modes), while explicit SQL `LIMIT` clauses always override `\limit`.
+- **WebAssembly SQL Playground & Landing Page (`docs/`, `cmd/sql-wasm/`, `.github/workflows/pages.yml`)**:
+  - Added bilingual (EN/ZH) project landing page and interactive WASM SQL `EXPLAIN` playground with README badges and automated GitHub Pages publishing.
+
+### Fixed
+
+- **Non-Consuming `cursor.count()` & At-Most-Once `$out`/`$merge` Execution**: `cursor.count()` now counts server-side (`CountDocuments` / `$count`) without advancing or exhausting the live cursor, while terminal-write pipelines ending in `$out` or `$merge` execute at most once across `count()` and `toArray()`.
+- **WASM `CASE WHEN` Explain Test**: Updated `cmd/sql-wasm/explain_test.go` to match `$switch` compilation output.
+
 ## [0.4.0] - 2026-12-13
 
 ### Highlights

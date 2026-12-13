@@ -21,7 +21,7 @@
         el("div", { className: "hero-cta" },
           el("a", { href: "#playground", className: "btn-primary", "data-i18n": "hero.tryPlayground", textContent: APP.t("hero.tryPlayground") }),
           el("a", {
-            href: repoUrl("/releases/tag/v0.4.0"),
+            href: repoUrl("/releases/tag/v0.5.0"),
             target: "_blank",
             rel: "noopener",
             className: "btn-secondary",
