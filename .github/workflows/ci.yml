@@ -6,12 +6,14 @@ on:
     paths-ignore:
       - "**/*.md"
       - "LICENSE"
+      - "docs/**"
       - ".github/ISSUE_TEMPLATE/**"
   pull_request:
     branches: [main, master]
     paths-ignore:
       - "**/*.md"
       - "LICENSE"
+      - "docs/**"
       - ".github/ISSUE_TEMPLATE/**"
   workflow_dispatch:
 

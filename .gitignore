@@ -1,6 +1,8 @@
-# Binaries
+# Binaries & Generated Site Artifacts
 /bin/
 /dist/
+/_site/
+/docs/wasm/
 /mongo-go
 *.exe
 *.test
