@@ -37,7 +37,7 @@ var (
 		"db.", "rs.", "sh.",
 	}
 	sqlTopCommands = []string{
-		"SELECT ", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "EXPLAIN ",
+		"SELECT ", "WITH ", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "EXPLAIN ",
 	}
 	showTargets = []string{
 		"dbs", "databases", "collections", "tables", "users", "roles", "profile", "log",
@@ -46,16 +46,18 @@ var (
 	timingTargets     = []string{"on", "off"}
 	sqlClauseKeywords = []string{
 		"FROM ", "WHERE ", "GROUP BY ", "ORDER BY ", "HAVING ", "LIMIT ", "OFFSET ",
-		"INNER JOIN ", "LEFT JOIN ", "LEFT OUTER JOIN ", "JOIN ", "ON ",
+		"INNER JOIN ", "LEFT JOIN ", "LEFT OUTER JOIN ", "CROSS JOIN ", "JOIN ", "ON ",
+		"UNNEST(", "WITH ORDINALITY", "WITH OFFSET",
+		"CONFLICT (", "DO NOTHING", "DO UPDATE SET ", "CASE WHEN ",
 		"SET ", "VALUES (", "DISTINCT ", "AND ", "OR ", "NOT ",
 		"IN (", "BETWEEN ", "LIKE ", "ILIKE ", "IS NULL", "IS NOT NULL", "ASC", "DESC", "AS ",
 	}
 	sqlContextStarters = map[string]bool{
-		"SELECT": true, "INSERT": true, "UPDATE": true, "DELETE": true, "EXPLAIN": true,
+		"SELECT": true, "WITH": true, "INSERT": true, "UPDATE": true, "DELETE": true, "EXPLAIN": true,
 		// Multi-line SQL continuation starters
 		"FROM": true, "WHERE": true, "JOIN": true, "INNER": true, "LEFT": true,
-		"OUTER": true, "GROUP": true, "ORDER": true, "HAVING": true,
-		"LIMIT": true, "OFFSET": true, "SET": true, "VALUES": true, "AND": true, "OR": true,
+		"OUTER": true, "CROSS": true, "UNNEST": true, "GROUP": true, "ORDER": true, "HAVING": true,
+		"LIMIT": true, "OFFSET": true, "SET": true, "VALUES": true, "ON": true, "AND": true, "OR": true,
 	}
 	dbMethods = []string{
 		"getName()", "getSiblingDB(", "getCollection(", "getCollectionNames()",
@@ -202,7 +204,7 @@ func (c *completer) completeSQL(prefix string) ([][]rune, int, bool) {
 		res, length := matchCandidates(c.provider.CollectionNames(), curWord, false)
 		return res, length, true
 	case "EXPLAIN":
-		res, length := matchCandidates(sqlTopCommands[:4], curWord, true)
+		res, length := matchCandidates(sqlTopCommands[:len(sqlTopCommands)-1], curWord, true)
 		return res, length, true
 	case "INSERT":
 		res, length := matchCandidates([]string{"INTO "}, curWord, true)
@@ -216,7 +218,7 @@ func (c *completer) completeSQL(prefix string) ([][]rune, int, bool) {
 	case "LEFT":
 		res, length := matchCandidates([]string{"JOIN ", "OUTER JOIN "}, curWord, true)
 		return res, length, true
-	case "INNER", "OUTER":
+	case "INNER", "OUTER", "CROSS":
 		res, length := matchCandidates([]string{"JOIN "}, curWord, true)
 		return res, length, true
 	}

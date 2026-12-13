@@ -39,13 +39,13 @@
 
 - **纯 Go 单二进制，零 CGO**：基于 `go.mongodb.org/mongo-driver/v2` 构建（`CGO_ENABLED=0`），无需 Node.js 运行时，启动快，易于跨平台分发。
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
-- **内置类 SQL 查询引擎**：无需切换模式即可直接输入 `SELECT ...` / `EXPLAIN SELECT ...`，自动将基础查询编译为 `Find`，将 `GROUP BY` / `HAVING` / 聚合函数编译为 Aggregation Pipeline，将 `INNER JOIN` / `LEFT JOIN` 编译为 `$lookup` + `$unwind`，支持表格与 JSON 双视图（`\format table|json`）。
+- **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE` 及 `EXPLAIN`，支持 `table`/`json`/`csv`/`tsv`/`markdown` 多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
   - Shell 快捷命令：`show dbs/databases/collections/tables/users/roles/profile/log`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help`、`exit`/`quit`。
   - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
-- **脚本与自动化友好**：支持 `--eval`、`-f` / `--file`、位置参数 `.js` 脚本、标准输入管道、`load("script.js")`、`--nodb` 无连接模式，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
+- **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
 
 ## 安装
 
@@ -55,7 +55,7 @@
 
 ```bash
 # 示例：Linux amd64（按需替换版本号、系统与架构）
-tar -xzf mongo-go_v0.1.0_linux_amd64.tar.gz
+tar -xzf mongo-go_v0.4.0_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
@@ -286,18 +286,6 @@ mongo-go/
 ├── Makefile
 └── PLAN.md
 ```
-
-## 开发路线图
-
-- **第一阶段：纯 Go `mongosh` 核心架构**（已完成）
-  - 基于 `mongo-driver/v2` 的零 CGO 连接层（认证、TLS、拓扑探测）
-  - 基于 `goja` 的语法执行层、`db.<collection>` 动态代理、BSON 辅助函数、链式游标与 Shell 预处理器
-  - 基于 `ergochat/readline` 的交互层（历史记录、多行续行、Tab 补全、拓扑状态提示符）
-- **第二阶段：类 SQL 查询引擎（`internal/sql/`）**（已完成）
-  - 在 Shell 中直接支持 `SELECT ...` / `EXPLAIN SELECT ...` 与 `\format [table|json]`
-  - 基础查询（`SELECT / WHERE / ORDER BY / LIMIT / OFFSET`）编译为 `Find` 或聚合阶段
-  - 分组聚合（`GROUP BY / HAVING / COUNT / SUM / AVG / MIN / MAX`）与关联查询（`LEFT JOIN / INNER JOIN` 编译为 `$lookup` + `$unwind`）
-  - 支持对齐表格（Table）与 JSON 两种结果视图，以及 `EXPLAIN SELECT` 查看生成的 MongoDB Pipeline
 
 ## 参与贡献
 

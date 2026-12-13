@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-13
+
+### Highlights
+
+- **Advanced SQL Engine (CTEs, Subqueries, `UNNEST`, `UPSERT`, `CASE WHEN` & Scalar Functions)**: Major expansion of the built-in SQL engine with `WITH` CTEs, derived-table and `IN` subqueries, `UNNEST` array unwinding, `INSERT ... ON CONFLICT` upserts, `CASE WHEN` expressions, and rich string/date/null/math scalar functions.
+- **Enhanced CLI, Profiles & Export Workflows**: Saved connection profiles (`--profile`), `--connect-timeout`, `--slow-query` warnings, `\timing` execution timers, `csv`/`tsv`/`markdown` output formats, `\out` file export, and SQL collection Tab completion.
+
+### Added
+
+- **SQL CTEs & Subqueries (`internal/sql/`)**:
+  - `WITH cte AS (...)` Common Table Expressions (single and multiple chained CTEs).
+  - Derived-table subqueries in `FROM (SELECT ...) AS alias` and `INNER`/`LEFT JOIN (SELECT ...) AS alias ON ...`.
+  - `WHERE col [NOT] IN (SELECT ...)` subqueries (referencing collections or CTEs), with empty-CTE aggregate preservation and validation against forward/correlated references.
+- **SQL `INSERT ... ON CONFLICT` UPSERT (`internal/sql/`, `internal/engine/`)**:
+  - `INSERT INTO <coll> (...) VALUES (...) ON CONFLICT (<cols>) DO NOTHING` and `DO UPDATE SET ...` with `EXCLUDED.<col>` references and arithmetic increments (`visits = visits + 1`).
+  - Single-row upserts compile to `updateOne(..., { upsert: true })` and multi-row upserts execute via `bulkWrite`, with `EXPLAIN` preview support.
+- **SQL `UNNEST` Array Unwinding (`internal/sql/`)**:
+  - Supports comma-separated `UNNEST(expr)`, `CROSS JOIN` / `INNER JOIN` / `LEFT JOIN UNNEST(...)`, `WITH ORDINALITY` (1-based, null-safe), `WITH OFFSET` (0-based), expression inputs such as `UNNEST(SPLIT(...))`, and chained nested `UNNEST` combined with `JOIN`, `GROUP BY`, and `CASE WHEN`.
+- **SQL `CASE WHEN` & Scalar Functions (`internal/sql/`)**:
+  - Searched and simple `CASE WHEN ... THEN ... ELSE ... END` expressions usable in `SELECT`, `WHERE`, `GROUP BY`, `HAVING`, and `ORDER BY`.
+  - String functions (`LOWER`, `UPPER`, `TRIM`, `LENGTH`, `CONCAT`, `SUBSTR`, `LEFT`, `RIGHT`, `REPLACE`, `SPLIT`, `STRPOS`), date functions (`YEAR`, `MONTH`, `DAY`, `HOUR`, `MINUTE`, `SECOND`, `DATE_FORMAT`, `DATE_TRUNC`, `DATE_ADD`, `DATE_SUB`, `DATE_DIFF`, `NOW`, `TO_DATE`), and null/math functions (`COALESCE`, `IFNULL`, `NULLIF`, `ABS`, `CEIL`, `FLOOR`, `ROUND`).
+- **Connection Profiles, Timeouts & Slow-Query Warnings (`internal/config/`, `internal/engine/`, `cmd/mongo-go/`)**:
+  - `--profile`, `--save-profile`, `--list-profiles` (redacted), `--delete-profile`, and `--config` (or `MONGO_GO_CONFIG`, defaulting to `~/.mongo-go/profiles.json` with atomic `0600` permissions).
+  - `--connect-timeout` for initial connection/server selection and `--slow-query` to warn when queries exceed a configured duration threshold.
+- **Output Formats, File Export & Timing (`internal/output/`, `internal/engine/`)**:
+  - Extended `\format` with `csv`, `tsv`, and `markdown` (alias `md`), alongside existing `table` and `json` modes.
+  - Added `\out <file>` / `\o <file>` to redirect query results to a file (omit path to restore stdout) and `\timing [on|off]` to display per-statement execution time.
+- **Interactive REPL Auto-Completion & Shortcuts (`internal/repl/`)**:
+  - Added context-aware SQL collection name completion after `FROM`, `JOIN`, `INTO`, and `UPDATE` (including `WITH` CTEs, multi-line continuations, and multi-statement lines), case-preserving SQL keyword completion, and macOS Option-key Readline word-editing shortcuts (`Option+F/B/D/H`).
+
 ## [0.3.1] - 2026-12-12
 
 ### Fixed

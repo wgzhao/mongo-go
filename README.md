@@ -38,13 +38,13 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
 
 - **Zero-CGO Single Binary**: Built on `go.mongodb.org/mongo-driver/v2` with `CGO_ENABLED=0`—no Node.js runtime, fast startup, and easy cross-platform distribution.
 - **Embedded JavaScript Engine**: Powered by `github.com/dop251/goja` with `db.<collection>` dynamic proxies, supporting native JS expressions, variables, regex literals (`/pattern/i`), and chained cursors.
-- **Built-in SQL-Like Query Engine**: Run `SELECT ...` and `EXPLAIN SELECT ...` directly in the shell without switching modes—compiling `WHERE` / `ORDER BY` / `LIMIT` / `OFFSET` to `Find`, `GROUP BY` / `HAVING` / `COUNT` / `SUM` / `AVG` / `MIN` / `MAX` to Aggregation Pipelines, and `INNER JOIN` / `LEFT JOIN` to `$lookup` + `$unwind`, with Table and JSON result views (`\format table|json`).
+- **Built-in SQL-Like Query Engine**: Run `SELECT`, `WITH` CTEs, subqueries, `UNNEST`, `CASE WHEN` & scalar functions, `INSERT` / `ON CONFLICT` UPSERT, `UPDATE`, `DELETE`, and `EXPLAIN` directly in the shell—with `table`, `json`, `csv`, `tsv`, and `markdown` output formats (`\format`), file export (`\out`), and execution timing (`\timing`).
 - **Familiar `mongosh` Experience**:
   - Shell commands: `show dbs`, `show collections`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help`, `exit`/`quit`.
   - BSON helpers: `ObjectId()`, `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
   - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
 - **Interactive REPL**: Powered by `github.com/ergochat/readline` with persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
-- **Scripting & Automation**: Supports `--eval`, `-f` / `--file`, positional `.js` scripts, stdin piping, `load("script.js")`, `--nodb` mode, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
+- **Scripting, Profiles & Observability**: Supports `--eval`, `-f` / `--file`, positional `.js`/`.sql` scripts, stdin piping, `load("script.js")`, `--nodb` mode, saved connection profiles (`--profile`), `--connect-timeout`, `--slow-query` warnings, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
 
 ## Installation
 
@@ -54,7 +54,7 @@ Download the latest static binary archive for your platform (`linux/amd64`, `lin
 
 ```bash
 # Example: Linux amd64 (replace version, OS, and arch as needed)
-tar -xzf mongo-go_v0.1.0_linux_amd64.tar.gz
+tar -xzf mongo-go_v0.4.0_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
@@ -162,6 +162,15 @@ FROM users u
 LEFT JOIN orders o ON u._id = o.userId
 WHERE u.role = 'member'
 ORDER BY o.amount DESC;
+
+-- CASE WHEN conditional expressions + date/string scalar functions + expression grouping
+SELECT YEAR(createdAt) AS yr,
+       UPPER(TRIM(dept)) AS udept,
+       SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END) AS paid_total
+FROM orders
+WHERE LOWER(status) IN ('paid', 'pending')
+GROUP BY yr, udept
+ORDER BY yr DESC;
 
 -- Array unwinding with UNNEST (compiles to $unwind; supports LEFT JOIN, WITH ORDINALITY / WITH OFFSET)
 SELECT o.id, item.sku, SUM(item.qty) AS total_qty
@@ -286,18 +295,6 @@ mongo-go/
 ├── Makefile
 └── PLAN.md
 ```
-
-## Roadmap
-
-- **Phase 1 — Pure Go `mongosh` Core** (Completed)
-  - `mongo-driver/v2` zero-CGO connection layer with auth, TLS, and topology discovery
-  - Goja JavaScript engine with `db.<collection>` dynamic proxy, BSON helpers, chained cursors, and shell command preprocessor
-  - Interactive REPL with history, multi-line editing, Tab completion, and `rs0 [primary] db>` prompts
-- **Phase 2 — SQL-Like Query Engine (`internal/sql/`)** (Completed)
-  - Direct `SELECT ...` / `EXPLAIN SELECT ...` and `\format [table|json]` inside the shell
-  - Compile `SELECT / WHERE / ORDER BY / LIMIT / OFFSET` to `Find` or aggregation stages
-  - Compile `GROUP BY / HAVING / COUNT / SUM / AVG / MIN / MAX` and `LEFT JOIN / INNER JOIN` (`$lookup` + `$unwind`) to Aggregation Pipelines
-  - Aligned ASCII table and JSON output views, plus `EXPLAIN SELECT` to inspect generated pipelines
 
 ## Contributing
 

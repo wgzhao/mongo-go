@@ -773,8 +773,9 @@ func (e *Engine) printHelp() {
   exit / quit                  Exit the shell
 
 SQL Queries & DML:
-  SELECT ... FROM <coll>       Run SQL query (WHERE, GROUP BY, HAVING, JOIN, ORDER BY, LIMIT)
-  INSERT INTO <coll> (...)     Insert one or more documents (VALUES (...), (...))
+  SELECT ... FROM <coll>       Run SQL query (WHERE, CASE WHEN, UNNEST, GROUP BY, HAVING, JOIN, ORDER BY, LIMIT)
+  WITH cte AS (...) SELECT ... Common Table Expressions (CTEs) and subqueries (FROM/JOIN/IN)
+  INSERT INTO <coll> (...)     Insert or upsert documents (VALUES (...), ON CONFLICT ... DO NOTHING/UPDATE)
   UPDATE <coll> SET ... WHERE  Update documents ($set / $inc; WHERE required by default)
   DELETE FROM <coll> WHERE ... Delete documents (WHERE required; use WHERE 1 = 1 for all)
   EXPLAIN <SQL>                Print the compiled MongoDB command / Aggregation Pipeline

@@ -160,6 +160,42 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 			wantLength: 3,
 		},
 		{
+			name:       "top-level lowercase with verb",
+			line:       "wi",
+			want:       []string{"th "},
+			wantLength: 2,
+		},
+		{
+			name:       "WITH CTE collection completion",
+			line:       "WITH paid AS (SELECT * FROM o",
+			want:       []string{"rders"},
+			wantLength: 1,
+		},
+		{
+			name:       "CROSS JOIN keyword completion",
+			line:       "SELECT * FROM orders CROSS ",
+			want:       []string{"JOIN "},
+			wantLength: 0,
+		},
+		{
+			name:       "UNNEST keyword completion",
+			line:       "SELECT * FROM orders, un",
+			want:       []string{"nest("},
+			wantLength: 2,
+		},
+		{
+			name:       "CASE WHEN keyword completion",
+			line:       "SELECT cas",
+			want:       []string{"e when "},
+			wantLength: 3,
+		},
+		{
+			name:       "ON CONFLICT keyword completion",
+			line:       "INSERT INTO users (_id) VALUES (1) ON con",
+			want:       []string{"flict ("},
+			wantLength: 3,
+		},
+		{
 			name:       "db collection and method completion preserved",
 			line:       "db.us",
 			want:       []string{"er_logs", "ers"},
