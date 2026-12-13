@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -153,8 +155,8 @@ func (o *Options) applySavedProfile(fs *pflag.FlagSet) error {
 		return fmt.Errorf("profile %q not found in %s", o.Profile, cfgPath)
 	}
 
-	if p.URI != "" && !fs.Changed("host") && !fs.Changed("port") {
-		if err := o.applyPositionalTarget(p.URI); err != nil {
+	if p.URI != "" {
+		if err := o.applyURIWithOverrides(p.URI, fs); err != nil {
 			return fmt.Errorf("profile %q: %w", o.Profile, err)
 		}
 	}
@@ -219,6 +221,120 @@ func (o *Options) applySavedProfile(fs *pflag.FlagSet) error {
 			return fmt.Errorf("profile %q invalid slow_query %q: %w", o.Profile, p.SlowQuery, err)
 		}
 		o.SlowQuery = d
+	}
+	return nil
+}
+
+// applyURIWithOverrides loads a saved URI and merges any explicit CLI flag overrides
+// (--host, --port, -u, -p, --authenticationDatabase, --authenticationMechanism, --tls*)
+// while preserving existing credentials, authSource, TLS, and other query options.
+func (o *Options) applyURIWithOverrides(rawURI string, fs *pflag.FlagSet) error {
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return fmt.Errorf("invalid connection URI %q: %w", rawURI, err)
+	}
+
+	if db := strings.TrimPrefix(u.Path, "/"); db != "" {
+		o.Database = db
+	}
+	if !strings.Contains(u.Host, ",") {
+		if h := u.Hostname(); h != "" && !fs.Changed("host") {
+			o.Host = h
+		}
+		if pStr := u.Port(); pStr != "" && !fs.Changed("port") {
+			if p, perr := strconv.Atoi(pStr); perr == nil && p > 0 {
+				o.Port = p
+			}
+		}
+	}
+	if u.User != nil {
+		if !fs.Changed("username") && u.User.Username() != "" {
+			o.Username = u.User.Username()
+		}
+		if pw, hasPass := u.User.Password(); hasPass && !fs.Changed("password") {
+			o.Password = pw
+			o.PromptPassword = false
+		}
+	}
+
+	q := u.Query()
+	if v := q.Get("authSource"); v != "" && !fs.Changed("authenticationDatabase") {
+		o.AuthDB = v
+	}
+	if v := q.Get("authMechanism"); v != "" && !fs.Changed("authenticationMechanism") {
+		o.AuthMech = v
+	}
+	if (strings.EqualFold(q.Get("tls"), "true") || strings.EqualFold(q.Get("ssl"), "true")) && !fs.Changed("tls") {
+		o.TLS = true
+	}
+	if strings.EqualFold(q.Get("tlsAllowInvalidCertificates"), "true") && !fs.Changed("tlsAllowInvalidCertificates") {
+		o.TLSAllowInvalidCerts = true
+	}
+	if strings.EqualFold(q.Get("tlsAllowInvalidHostnames"), "true") && !fs.Changed("tlsAllowInvalidHostnames") {
+		o.TLSAllowInvalidHostnames = true
+	}
+
+	mutated := false
+	if fs.Changed("host") || fs.Changed("port") {
+		mutated = true
+		host := o.Host
+		if !fs.Changed("host") {
+			if h := u.Hostname(); h != "" {
+				host = h
+			}
+		}
+		if fs.Changed("port") {
+			// mongodb+srv URIs do not allow explicit port numbers.
+			if u.Scheme == "mongodb+srv" {
+				u.Scheme = "mongodb"
+			}
+			u.Host = net.JoinHostPort(host, strconv.Itoa(o.Port))
+		} else if u.Scheme == "mongodb+srv" {
+			u.Host = host
+		} else {
+			port := u.Port()
+			if port == "" {
+				port = strconv.Itoa(o.Port)
+			}
+			u.Host = net.JoinHostPort(host, port)
+		}
+	}
+	if fs.Changed("username") || fs.Changed("password") {
+		mutated = true
+		if o.Username != "" {
+			if o.Password != "" && o.Password != "__PROMPT__" {
+				u.User = url.UserPassword(o.Username, o.Password)
+			} else {
+				u.User = url.User(o.Username)
+			}
+		}
+	}
+	if fs.Changed("authenticationDatabase") {
+		mutated = true
+		q.Set("authSource", o.AuthDB)
+	}
+	if fs.Changed("authenticationMechanism") {
+		mutated = true
+		q.Set("authMechanism", o.AuthMech)
+	}
+	if fs.Changed("tls") {
+		mutated = true
+		q.Set("tls", strconv.FormatBool(o.TLS))
+	}
+	if fs.Changed("tlsAllowInvalidCertificates") {
+		mutated = true
+		q.Set("tlsAllowInvalidCertificates", strconv.FormatBool(o.TLSAllowInvalidCerts))
+	}
+	if fs.Changed("tlsAllowInvalidHostnames") {
+		mutated = true
+		q.Set("tlsAllowInvalidHostnames", strconv.FormatBool(o.TLSAllowInvalidHostnames))
+	}
+
+	if mutated {
+		u.RawQuery = q.Encode()
+		o.URI = u.String()
+	} else {
+		o.URI = rawURI
 	}
 	return nil
 }

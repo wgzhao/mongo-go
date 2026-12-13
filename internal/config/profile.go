@@ -87,7 +87,8 @@ func LoadProfileStore(path string) (*ProfileStore, error) {
 	return store, nil
 }
 
-// SaveProfileStore writes profiles to path with restrictive permissions (0700 dir, 0600 file).
+// SaveProfileStore atomically writes profiles to path with restrictive 0600 permissions,
+// tightening permissions even if the target file already existed with broader modes.
 func SaveProfileStore(path string, store *ProfileStore) error {
 	if store.Profiles == nil {
 		store.Profiles = make(map[string]Profile)
@@ -101,8 +102,40 @@ func SaveProfileStore(path string, store *ProfileStore) error {
 		return fmt.Errorf("marshal profiles: %w", err)
 	}
 	data = append(data, '\n')
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		return fmt.Errorf("write profiles %q: %w", path, err)
+
+	tmp, err := os.CreateTemp(dir, ".profiles-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp profile file in %q: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp profile file %q: %w", tmpPath, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp profile file %q: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp profile file %q: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp profile file %q: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("replace profiles %q: %w", path, err)
+	}
+	cleanup = false
+	if err := os.Chmod(path, 0600); err != nil {
+		return fmt.Errorf("chmod profiles %q: %w", path, err)
 	}
 	return nil
 }

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -127,5 +128,98 @@ func TestValidateProfileName(t *testing.T) {
 		if err := ValidateProfileName(good); err != nil {
 			t.Errorf("expected ValidateProfileName(%q) to pass, got %v", good, err)
 		}
+	}
+}
+
+func TestSaveProfileStoreTightensExistingPermissions(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"profiles":{}}`), 0644); err != nil {
+		t.Fatalf("WriteFile 0644: %v", err)
+	}
+	if err := os.Chmod(cfgPath, 0644); err != nil {
+		t.Fatalf("Chmod 0644: %v", err)
+	}
+
+	store := &ProfileStore{
+		Profiles: map[string]Profile{
+			"prod": {Host: "localhost", Port: 27017, Database: "app"},
+		},
+	}
+	if err := SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatalf("SaveProfileStore: %v", err)
+	}
+
+	fi, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("Stat(%s): %v", cfgPath, err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0600 {
+		t.Fatalf("expected existing 0644 file to be tightened to 0600, got %o", perm)
+	}
+}
+
+func TestURIBackedProfileHostPortAndFlagOverrides(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	uInit := &url.URL{
+		Scheme:   "mongodb+srv",
+		Host:     "db1.local",
+		Path:     "/app",
+		RawQuery: "authSource=admin&tls=true",
+	}
+	uInit.User = url.UserPassword("alice", "pw")
+	store := &ProfileStore{
+		Profiles: map[string]Profile{
+			"prod": {URI: uInit.String()},
+		},
+	}
+	if err := SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatalf("SaveProfileStore: %v", err)
+	}
+
+	opts, _, err := Parse([]string{"--config", cfgPath, "--profile", "prod", "--port", "27019"})
+	if err != nil {
+		t.Fatalf("Parse(--port override): %v", err)
+	}
+	u, err := url.Parse(opts.URI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", opts.URI, err)
+	}
+	if u.Scheme != "mongodb" || u.Host != "db1.local:27019" {
+		t.Fatalf("expected mongodb db1.local:27019, got %s %s", u.Scheme, u.Host)
+	}
+	if u.User == nil || u.User.Username() != "alice" {
+		t.Fatalf("expected username alice preserved, got %v", u.User)
+	}
+	if pw, ok := u.User.Password(); !ok || pw != "pw" {
+		t.Fatalf("expected password preserved, got ok=%v pw=%q", ok, pw)
+	}
+	if u.Query().Get("authSource") != "admin" || u.Query().Get("tls") != "true" {
+		t.Fatalf("expected authSource=admin and tls=true preserved, got %q", u.RawQuery)
+	}
+	if opts.Database != "app" {
+		t.Fatalf("expected database app preserved, got %q", opts.Database)
+	}
+
+	opts2, _, err := Parse([]string{
+		"--config", cfgPath,
+		"--profile", "prod",
+		"--host", "db2.local",
+		"--authenticationDatabase", "custom",
+	})
+	if err != nil {
+		t.Fatalf("Parse(--host + --authenticationDatabase override): %v", err)
+	}
+	u2, err := url.Parse(opts2.URI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", opts2.URI, err)
+	}
+	if u2.Scheme != "mongodb+srv" || u2.Host != "db2.local" {
+		t.Fatalf("expected mongodb+srv db2.local, got %s %s", u2.Scheme, u2.Host)
+	}
+	if u2.User == nil || u2.User.Username() != "alice" {
+		t.Fatalf("expected username alice preserved, got %v", u2.User)
+	}
+	if u2.Query().Get("authSource") != "custom" || u2.Query().Get("tls") != "true" {
+		t.Fatalf("expected authSource=custom and tls=true, got %q", u2.RawQuery)
 	}
 }
