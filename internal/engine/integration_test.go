@@ -973,4 +973,10 @@ func TestIntegrationSQLStreamingPaginationAndMaxRows(t *testing.T) {
 	if !strings.Contains(out, "[ 4, 4 ]") {
 		t.Fatalf("expected aggregate cursor count() to preserve toArray() (got [ 4, 4 ]):\n%s", out)
 	}
+	out = mustEval(t, eng, buf, `
+		db.stream_items.aggregate([{ $match: { _id: { $lte: 2 } } }, { $out: "stream_items_out" }]).count()
+	`)
+	if strings.TrimSpace(out) != "0" {
+		t.Fatalf("expected aggregate $out cursor count() to return 0 without error, got:\n%s", out)
+	}
 }

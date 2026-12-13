@@ -258,13 +258,26 @@ func (c *ShellCursor) countDocs() (int64, error) {
 		return n, c.wrapTimeoutErr(err)
 	}
 
-	countPipe := make(bson.A, 0, len(c.pipeline)+1)
-	countPipe = append(countPipe, c.pipeline...)
-	countPipe = append(countPipe, bson.D{{Key: "$count", Value: "n"}})
 	aggOpts := options.Aggregate()
 	if c.hintVal != nil {
 		aggOpts.SetHint(c.hintVal)
 	}
+	if hasTerminalWriteStage(c.pipeline) {
+		mc, err := coll.Aggregate(ctx, c.pipeline, aggOpts)
+		if err != nil {
+			return 0, c.wrapTimeoutErr(err)
+		}
+		defer mc.Close(ctx)
+		var n int64
+		for mc.Next(ctx) {
+			n++
+		}
+		return n, c.wrapTimeoutErr(mc.Err())
+	}
+
+	countPipe := make(bson.A, 0, len(c.pipeline)+1)
+	countPipe = append(countPipe, c.pipeline...)
+	countPipe = append(countPipe, bson.D{{Key: "$count", Value: "n"}})
 	mc, err := coll.Aggregate(ctx, countPipe, aggOpts)
 	if err != nil {
 		return 0, c.wrapTimeoutErr(err)
@@ -280,6 +293,28 @@ func (c *ShellCursor) countDocs() (int64, error) {
 		return 0, err
 	}
 	return res.N, nil
+}
+
+func hasTerminalWriteStage(pipeline bson.A) bool {
+	if len(pipeline) == 0 {
+		return false
+	}
+	switch last := pipeline[len(pipeline)-1].(type) {
+	case bson.D:
+		for _, elem := range last {
+			if elem.Key == "$out" || elem.Key == "$merge" {
+				return true
+			}
+		}
+	case bson.M:
+		if _, ok := last["$out"]; ok {
+			return true
+		}
+		if _, ok := last["$merge"]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *ShellCursor) NextBatch() ([]bson.D, bool, error) {

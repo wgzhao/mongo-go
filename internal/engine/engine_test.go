@@ -560,4 +560,83 @@ func TestSQLCursorPaginationTruncationAndStreaming(t *testing.T) {
 			}
 		})
 	}
+
+	// 5. Single-page interactive markdown emits row-count footer (1 row, N rows, 0 rows)
+	t.Run("interactive_markdown_single_page", func(t *testing.T) {
+		for _, tc := range []struct {
+			n      int
+			footer string
+		}{
+			{0, "(0 rows)"},
+			{1, "(1 row)"},
+			{3, "(3 rows)"},
+		} {
+			var buf bytes.Buffer
+			eng := New(sess, output.New(&buf, "", false))
+			eng.SetInteractive(true)
+			eng.SetSQLPageSize(50)
+			eng.sqlFormat = "markdown"
+
+			iter := &sliceDocIterator{docs: makeTestDocs(tc.n)}
+			sc := newSQLCursor(eng, iter, []string{"_id", "label"}, "markdown", 50, 0, nil, nil)
+			if err := eng.streamSQLCursor(sc); err != nil {
+				t.Fatalf("streamSQLCursor(markdown, n=%d): %v", tc.n, err)
+			}
+			out := buf.String()
+			if !strings.Contains(out, tc.footer) || strings.Contains(out, `Type "it" for more`) {
+				t.Fatalf("markdown n=%d expected footer %q without it prompt:\n%s", tc.n, tc.footer, out)
+			}
+			if !iter.closed || eng.lastSQLCursor != nil {
+				t.Fatalf("markdown n=%d must close iterator and clear lastSQLCursor", tc.n)
+			}
+			_ = eng.Close()
+		}
+	})
+
+	// 6. Compiler warnings for multi-page interactive SQL are emitted once on page 1
+	t.Run("interactive_multipage_warnings_on_first_page", func(t *testing.T) {
+		var buf bytes.Buffer
+		eng := New(sess, output.New(&buf, "", false))
+		defer eng.Close()
+		eng.SetInteractive(true)
+		eng.SetSQLPageSize(5)
+
+		warn := "Warning: auto-converted 24-char hex string"
+		iter := &sliceDocIterator{docs: makeTestDocs(8)}
+		sc := newSQLCursor(eng, iter, []string{"_id", "label"}, "table", 5, 0, nil, []string{warn})
+		if err := eng.streamSQLCursor(sc); err != nil {
+			t.Fatalf("streamSQLCursor page 1: %v", err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, warn) || !strings.Contains(out, `Type "it" for more`) {
+			t.Fatalf("expected warning on page 1 alongside it prompt:\n%s", out)
+		}
+		if strings.Index(out, "(rows 1-5)") > strings.Index(out, warn) {
+			t.Fatalf("expected warning after page 1 footer:\n%s", out)
+		}
+
+		buf.Reset()
+		if _, err := eng.Eval("it"); err != nil {
+			t.Fatalf("page 2 it: %v", err)
+		}
+		if strings.Contains(buf.String(), warn) {
+			t.Fatalf("warning must not repeat on page 2:\n%s", buf.String())
+		}
+	})
+
+	// 7. hasTerminalWriteStage detects $out and $merge
+	t.Run("has_terminal_write_stage", func(t *testing.T) {
+		if !hasTerminalWriteStage(bson.A{bson.D{{Key: "$match", Value: bson.D{}}}, bson.D{{Key: "$out", Value: "dest"}}}) {
+			t.Fatal("expected $out bson.D to be detected")
+		}
+		if !hasTerminalWriteStage(bson.A{bson.M{"$merge": bson.M{"into": "dest"}}}) {
+			t.Fatal("expected $merge bson.M to be detected")
+		}
+		if hasTerminalWriteStage(bson.A{bson.D{{Key: "$match", Value: bson.D{}}}}) {
+			t.Fatal("did not expect $match to be detected as terminal write stage")
+		}
+		if hasTerminalWriteStage(nil) {
+			t.Fatal("did not expect empty pipeline to be detected as terminal write stage")
+		}
+	})
 }

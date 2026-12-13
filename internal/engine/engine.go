@@ -381,6 +381,11 @@ func (e *Engine) printSQLCursorPage(sc *SQLCursor) error {
 	if startRow == 1 && !hasMore {
 		if sc.format == "markdown" {
 			fmt.Fprintln(e.out, output.FormatMarkdown(docs, sc.columns))
+			if len(docs) == 1 {
+				fmt.Fprintln(e.out, "(1 row)")
+			} else if len(docs) > 1 {
+				fmt.Fprintf(e.out, "(%d rows)\n", len(docs))
+			}
 		} else {
 			fmt.Fprintln(e.out, output.FormatTable(docs, sc.columns))
 		}
@@ -397,6 +402,10 @@ func (e *Engine) printSQLCursorPage(sc *SQLCursor) error {
 		}
 	}
 	if hasMore {
+		if len(sc.warnings) > 0 {
+			e.printPlanWarnings(sc.warnings)
+			sc.warnings = nil
+		}
 		fmt.Fprintln(e.out, `Type "it" for more`)
 		return nil
 	}
@@ -407,7 +416,10 @@ func (e *Engine) printSQLCursorPage(sc *SQLCursor) error {
 	if truncated {
 		e.printTruncationWarning(sc.maxRows)
 	}
-	e.printPlanWarnings(sc.warnings)
+	if len(sc.warnings) > 0 {
+		e.printPlanWarnings(sc.warnings)
+		sc.warnings = nil
+	}
 	return nil
 }
 
