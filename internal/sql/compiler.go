@@ -68,14 +68,21 @@ func CompileStmt(stmt Statement) (*Plan, error) {
 // Compile compiles a parsed SelectStmt into a MongoDB execution Plan.
 func Compile(stmt *SelectStmt) (*Plan, error) {
 	c := &compiler{
-		stmt:        stmt,
-		baseAliases: map[string]bool{stmt.From.Name: true},
-		joinAliases: make(map[string]string),
+		stmt:               stmt,
+		baseAliases:        map[string]bool{stmt.From.Name: true},
+		joinAliases:        make(map[string]string),
+		unnestTableAliases: make(map[string]bool),
 	}
 	if stmt.From.Alias != "" {
 		c.baseAliases[stmt.From.Alias] = true
 	}
 	for _, j := range stmt.Joins {
+		if j.Unnest != nil {
+			if j.Unnest.TableAlias != "" {
+				c.unnestTableAliases[j.Unnest.TableAlias] = true
+			}
+			continue
+		}
 		eff := j.Table.EffectiveName()
 		c.joinAliases[eff] = eff
 		c.joinAliases[j.Table.Name] = eff
@@ -316,10 +323,11 @@ func mustExtJSON(doc bson.D) string {
 }
 
 type compiler struct {
-	stmt        *SelectStmt
-	baseAliases map[string]bool
-	joinAliases map[string]string
-	warnings    []string
+	stmt               *SelectStmt
+	baseAliases        map[string]bool
+	joinAliases        map[string]string
+	unnestTableAliases map[string]bool
+	warnings           []string
 }
 
 func (c *compiler) maybeCoerceObjectID(field string, val any) any {
@@ -376,7 +384,7 @@ func (c *compiler) resolveField(name string) string {
 	if dot := strings.IndexByte(name, '.'); dot > 0 {
 		prefix := name[:dot]
 		rest := name[dot+1:]
-		if c.baseAliases[prefix] {
+		if c.baseAliases[prefix] || c.unnestTableAliases[prefix] {
 			return rest
 		}
 		if mapped, ok := c.joinAliases[prefix]; ok {
@@ -461,8 +469,51 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 		Limit:      c.stmt.Limit,
 	}
 
-	// 1. JOINs -> $lookup + $unwind
+	// 1. JOINs ($lookup + $unwind) & UNNESTs ($addFields + $unwind) in FROM-clause order
 	for _, j := range c.stmt.Joins {
+		if j.Unnest != nil {
+			u := j.Unnest
+			needAddField := true
+			if id, ok := u.Expr.(*IdentExpr); ok && c.resolveField(id.Name) == u.Alias {
+				needAddField = false
+			}
+			if needAddField {
+				compiledExpr, err := c.compileAggExpr(u.Expr, c.resolveField)
+				if err != nil {
+					return nil, fmt.Errorf("UNNEST: %w", err)
+				}
+				plan.Pipeline = append(plan.Pipeline, bson.D{{
+					Key:   "$addFields",
+					Value: bson.D{{Key: u.Alias, Value: compiledExpr}},
+				}})
+			}
+			unwindDoc := bson.D{
+				{Key: "path", Value: "$" + u.Alias},
+				{Key: "preserveNullAndEmptyArrays", Value: j.Type == JoinLeft},
+			}
+			if u.OrdinalityAlias != "" {
+				unwindDoc = append(unwindDoc, bson.E{Key: "includeArrayIndex", Value: u.OrdinalityAlias})
+			}
+			plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$unwind", Value: unwindDoc}})
+			if u.OrdinalityAlias != "" && u.OrdinalityOneBased {
+				ordRef := "$" + u.OrdinalityAlias
+				plan.Pipeline = append(plan.Pipeline, bson.D{{
+					Key: "$addFields",
+					Value: bson.D{{
+						Key: u.OrdinalityAlias,
+						Value: bson.D{{
+							Key: "$cond",
+							Value: bson.A{
+								bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$ifNull", Value: bson.A{ordRef, nil}}}, nil}}},
+								nil,
+								bson.D{{Key: "$add", Value: bson.A{ordRef, int32(1)}}},
+							},
+						}},
+					}},
+				}})
+			}
+			continue
+		}
 		joinAlias := j.Table.EffectiveName()
 		localField, foreignField, err := c.resolveJoinFields(j, joinAlias)
 		if err != nil {

@@ -84,12 +84,27 @@ const (
 	JoinLeft  JoinType = "LEFT"
 )
 
-// JoinClause represents an INNER JOIN or LEFT [OUTER] JOIN ... ON left = right.
+// UnnestClause represents an array unwind source such as:
+//
+//	FROM orders o, UNNEST(o.items) AS item
+//	FROM orders o LEFT JOIN UNNEST(o.tags) AS tag
+//	FROM orders o CROSS JOIN UNNEST(o.tags) WITH ORDINALITY AS t(tag, pos)
+//	FROM orders o, UNNEST(o.tags) AS tag WITH OFFSET AS pos
+type UnnestClause struct {
+	Expr               Expr   // array field or expression
+	Alias              string // output field name for each unwound element
+	TableAlias         string // optional table alias from `AS t(tag)`
+	OrdinalityAlias    string // optional index field name
+	OrdinalityOneBased bool   // true for WITH ORDINALITY (1-based), false for WITH OFFSET (0-based)
+}
+
+// JoinClause represents an INNER JOIN, LEFT [OUTER] JOIN, or UNNEST array unwind clause.
 type JoinClause struct {
 	Type       JoinType
 	Table      TableRef
 	LeftField  string
 	RightField string
+	Unnest     *UnnestClause // non-nil for UNNEST clauses
 }
 
 // SelectItem represents a single projection element in SELECT.

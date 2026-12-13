@@ -180,8 +180,9 @@ func (p *parser) expectKeyword(kw string) error {
 var reservedClauseKeywords = map[string]bool{
 	"FROM": true, "WHERE": true, "GROUP": true, "HAVING": true,
 	"ORDER": true, "LIMIT": true, "OFFSET": true,
-	"JOIN": true, "INNER": true, "LEFT": true, "RIGHT": true, "OUTER": true, "ON": true,
-	"AND": true, "OR": true, "ASC": true, "DESC": true,
+	"JOIN": true, "INNER": true, "LEFT": true, "RIGHT": true, "OUTER": true, "CROSS": true, "ON": true,
+	"UNNEST": true,
+	"AND":    true, "OR": true, "ASC": true, "DESC": true,
 	"SET": true, "VALUES": true, "INTO": true,
 	"CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "END": true,
 }
@@ -550,8 +551,28 @@ func (p *parser) parseTableRef() (TableRef, error) {
 }
 
 func (p *parser) parseJoinClause() (JoinClause, bool, error) {
+	// Comma-separated UNNEST: FROM orders o, UNNEST(o.items) AS item
+	if p.cur().kind == tokComma && p.peek(1).kind == tokIdent && strings.EqualFold(p.peek(1).lit, "UNNEST") {
+		p.advance() // consume ','
+		u, err := p.parseUnnestClause(false)
+		if err != nil {
+			return JoinClause{}, false, err
+		}
+		return JoinClause{Type: JoinInner, Unnest: u}, true, nil
+	}
+
 	var jt JoinType
+	allowUnnestON := true
 	switch {
+	case p.matchKeyword("CROSS"):
+		if err := p.expectKeyword("JOIN"); err != nil {
+			return JoinClause{}, false, err
+		}
+		if !p.isKeyword("UNNEST") {
+			return JoinClause{}, false, fmt.Errorf("CROSS JOIN currently only supports UNNEST(...), got %q", p.cur().lit)
+		}
+		jt = JoinInner
+		allowUnnestON = false
 	case p.matchKeyword("INNER"):
 		if err := p.expectKeyword("JOIN"); err != nil {
 			return JoinClause{}, false, err
@@ -567,6 +588,14 @@ func (p *parser) parseJoinClause() (JoinClause, bool, error) {
 		jt = JoinInner
 	default:
 		return JoinClause{}, false, nil
+	}
+
+	if p.isKeyword("UNNEST") {
+		u, err := p.parseUnnestClause(allowUnnestON)
+		if err != nil {
+			return JoinClause{}, false, err
+		}
+		return JoinClause{Type: jt, Unnest: u}, true, nil
 	}
 
 	tbl, err := p.parseTableRef()
@@ -595,6 +624,122 @@ func (p *parser) parseJoinClause() (JoinClause, bool, error) {
 		LeftField:  left,
 		RightField: right,
 	}, true, nil
+}
+
+func (p *parser) parseUnnestClause(allowON bool) (*UnnestClause, error) {
+	if err := p.expectKeyword("UNNEST"); err != nil {
+		return nil, err
+	}
+	if p.cur().kind != tokLParen {
+		return nil, fmt.Errorf("expected '(' after UNNEST, got %q", p.cur().lit)
+	}
+	p.advance()
+	expr, err := p.parseArithExpr()
+	if err != nil {
+		return nil, err
+	}
+	if p.cur().kind != tokRParen {
+		return nil, fmt.Errorf("expected ')' after UNNEST expression, got %q", p.cur().lit)
+	}
+	p.advance()
+
+	u := &UnnestClause{Expr: expr}
+	withOrdinality := false
+	if p.isKeyword("WITH") && p.peek(1).kind == tokIdent && strings.EqualFold(p.peek(1).lit, "ORDINALITY") {
+		p.advance()
+		p.advance()
+		withOrdinality = true
+		u.OrdinalityOneBased = true
+	}
+
+	var alias string
+	if p.matchKeyword("AS") {
+		if p.cur().kind != tokIdent {
+			return nil, fmt.Errorf("expected alias after AS in UNNEST, got %q", p.cur().lit)
+		}
+		alias = p.advance().lit
+	} else if p.cur().kind == tokIdent && !reservedClauseKeywords[strings.ToUpper(p.cur().lit)] && !strings.EqualFold(p.cur().lit, "WITH") {
+		alias = p.advance().lit
+	}
+
+	if alias != "" && p.cur().kind == tokLParen {
+		p.advance()
+		if p.cur().kind != tokIdent {
+			return nil, fmt.Errorf("expected element alias inside UNNEST AS %s(...), got %q", alias, p.cur().lit)
+		}
+		u.TableAlias = alias
+		u.Alias = p.advance().lit
+		if p.cur().kind == tokComma {
+			p.advance()
+			if p.cur().kind != tokIdent {
+				return nil, fmt.Errorf("expected ordinality alias inside UNNEST AS %s(...), got %q", alias, p.cur().lit)
+			}
+			u.OrdinalityAlias = p.advance().lit
+			u.OrdinalityOneBased = true
+		}
+		if p.cur().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')' after UNNEST column aliases, got %q", p.cur().lit)
+		}
+		p.advance()
+	} else {
+		u.Alias = alias
+	}
+
+	if p.isKeyword("WITH") && p.peek(1).kind == tokIdent && strings.EqualFold(p.peek(1).lit, "OFFSET") {
+		p.advance()
+		p.advance()
+		u.OrdinalityOneBased = false
+		if p.matchKeyword("AS") {
+			if p.cur().kind != tokIdent {
+				return nil, fmt.Errorf("expected alias after WITH OFFSET AS, got %q", p.cur().lit)
+			}
+			u.OrdinalityAlias = p.advance().lit
+		} else if p.cur().kind == tokIdent && !reservedClauseKeywords[strings.ToUpper(p.cur().lit)] {
+			u.OrdinalityAlias = p.advance().lit
+		} else {
+			u.OrdinalityAlias = "offset"
+		}
+	}
+
+	if u.Alias == "" {
+		if id, ok := expr.(*IdentExpr); ok {
+			parts := strings.Split(id.Name, ".")
+			u.Alias = parts[len(parts)-1]
+		} else {
+			return nil, fmt.Errorf("UNNEST(expression) requires an explicit alias (e.g. AS item)")
+		}
+	}
+	if withOrdinality && u.OrdinalityAlias == "" {
+		u.OrdinalityAlias = "ordinality"
+	}
+
+	if allowON && p.matchKeyword("ON") {
+		onExpr, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if !isTrivialTrueExpr(onExpr) {
+			return nil, fmt.Errorf("UNNEST JOIN ON only supports ON true / ON 1 = 1; move filter predicates to WHERE")
+		}
+	}
+
+	return u, nil
+}
+
+func isTrivialTrueExpr(e Expr) bool {
+	switch node := e.(type) {
+	case *LiteralExpr:
+		b, ok := node.Value.(bool)
+		return ok && b
+	case *BinaryExpr:
+		l, okL := node.Left.(*LiteralExpr)
+		r, okR := node.Right.(*LiteralExpr)
+		if okL && okR {
+			m, ok := evalConstCompare(node.Op, l.Value, r.Value)
+			return ok && m
+		}
+	}
+	return false
 }
 
 func (p *parser) parseExpr() (Expr, error) {
