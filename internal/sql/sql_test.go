@@ -640,3 +640,203 @@ func TestPR5ReviewEdgeCases(t *testing.T) {
 		t.Fatalf("unexpected EXPLAIN LIMIT 0 output: %s", lim0Plan.FormatExplain())
 	}
 }
+
+func TestCompileCaseWhen(t *testing.T) {
+	// 1. Searched CASE WHEN in SELECT
+	stmt, err := Parse(`SELECT name, CASE WHEN age < 18 THEN 'minor' WHEN age < 65 THEN 'adult' ELSE 'senior' END AS tier FROM users`)
+	if err != nil {
+		t.Fatalf("Parse searched CASE failed: %v", err)
+	}
+	plan, err := Compile(stmt)
+	if err != nil {
+		t.Fatalf("Compile searched CASE failed: %v", err)
+	}
+	if plan.Kind != PlanAggregate {
+		t.Fatalf("expected PlanAggregate, got %s", plan.Kind)
+	}
+	exp := plan.FormatExplain()
+	for _, want := range []string{`"$switch"`, `"$lt"`, `"minor"`, `"adult"`, `"senior"`, `"tier"`} {
+		if !strings.Contains(exp, want) {
+			t.Fatalf("expected %s in EXPLAIN:\n%s", want, exp)
+		}
+	}
+
+	// 2. Simple CASE without ELSE (default null) and $-prefixed string literal
+	stmt2, err := Parse(`SELECT CASE status WHEN 'paid' THEN '$ok' WHEN 'pending' THEN 'wait' END AS label FROM orders`)
+	if err != nil {
+		t.Fatalf("Parse simple CASE failed: %v", err)
+	}
+	plan2, err := Compile(stmt2)
+	if err != nil {
+		t.Fatalf("Compile simple CASE failed: %v", err)
+	}
+	exp2 := plan2.FormatExplain()
+	for _, want := range []string{`"$switch"`, `"$eq"`, `"$literal"`, `"$ok"`, `"default": null`} {
+		if !strings.Contains(exp2, want) {
+			t.Fatalf("expected %s in EXPLAIN:\n%s", want, exp2)
+		}
+	}
+
+	// 3. Conditional aggregation: SUM(CASE ...) and COUNT(CASE ...)
+	stmt3, err := Parse(`SELECT dept, SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END) AS paid_total, COUNT(CASE WHEN status = 'paid' THEN 1 END) AS paid_cnt FROM orders GROUP BY dept`)
+	if err != nil {
+		t.Fatalf("Parse conditional agg failed: %v", err)
+	}
+	plan3, err := Compile(stmt3)
+	if err != nil {
+		t.Fatalf("Compile conditional agg failed: %v", err)
+	}
+	exp3 := plan3.FormatExplain()
+	for _, want := range []string{`"$group"`, `"$sum"`, `"$switch"`, `"paid_total"`, `"paid_cnt"`} {
+		if !strings.Contains(exp3, want) {
+			t.Fatalf("expected %s in EXPLAIN:\n%s", want, exp3)
+		}
+	}
+
+	// 4. CASE wrapping an aggregate function
+	stmt4, err := Parse(`SELECT dept, CASE WHEN COUNT(*) >= 2 THEN 'large' ELSE 'small' END AS size FROM users GROUP BY dept`)
+	if err != nil {
+		t.Fatalf("Parse CASE over aggregate failed: %v", err)
+	}
+	plan4, err := Compile(stmt4)
+	if err != nil {
+		t.Fatalf("Compile CASE over aggregate failed: %v", err)
+	}
+	exp4 := plan4.FormatExplain()
+	for _, want := range []string{`"$group"`, `"$switch"`, `"$gte"`, `"large"`, `"small"`} {
+		if !strings.Contains(exp4, want) {
+			t.Fatalf("expected %s in EXPLAIN:\n%s", want, exp4)
+		}
+	}
+}
+
+func TestCompileStringScalarFunctions(t *testing.T) {
+	q := `SELECT
+		LOWER(name) AS l,
+		UPPER(name) AS u,
+		TRIM(name) AS t1,
+		LTRIM(name, '_') AS t2,
+		RTRIM(name, '_') AS t3,
+		LENGTH(name) AS len,
+		CONCAT(UPPER(first), ' ', LOWER(last)) AS full,
+		SUBSTR(name, 2, 3) AS sub3,
+		SUBSTRING(name, 2) AS sub2,
+		LEFT(name, 2) AS lf,
+		RIGHT(name, 2) AS rt,
+		REPLACE(name, 'a', 'b') AS rep,
+		SPLIT(tags, ',') AS sp,
+		STRPOS(name, 'li') AS pos
+	FROM users`
+	stmt, err := Parse(q)
+	if err != nil {
+		t.Fatalf("Parse string funcs failed: %v", err)
+	}
+	plan, err := Compile(stmt)
+	if err != nil {
+		t.Fatalf("Compile string funcs failed: %v", err)
+	}
+	exp := plan.FormatExplain()
+	for _, want := range []string{
+		`"$toLower"`, `"$toUpper"`, `"$trim"`, `"$ltrim"`, `"$rtrim"`,
+		`"$strLenCP"`, `"$concat"`, `"$substrCP"`, `"$replaceAll"`,
+		`"$split"`, `"$indexOfCP"`,
+	} {
+		if !strings.Contains(exp, want) {
+			t.Fatalf("expected %s in EXPLAIN:\n%s", want, exp)
+		}
+	}
+}
+
+func TestCompileDateScalarFunctions(t *testing.T) {
+	q := `SELECT
+		YEAR(ts) AS y,
+		MONTH(ts) AS m,
+		DAY(ts) AS d,
+		DAYOFWEEK(ts) AS dow,
+		DAYOFYEAR(ts) AS doy,
+		WEEK(ts) AS wk,
+		HOUR(ts) AS hh,
+		MINUTE(ts) AS mm,
+		SECOND(ts) AS ss,
+		DATE_FORMAT(ts, '%Y-%m-%d', 'UTC') AS fmt,
+		DATE_TRUNC('month', ts) AS tr,
+		DATE_ADD(ts, 7, 'day') AS added,
+		DATE_SUB(ts, 1, 'hour') AS subbed,
+		DATE_DIFF(endTs, ts, 'day') AS diff,
+		NOW() AS nowTs,
+		TO_DATE(tsStr) AS parsed
+	FROM events`
+	stmt, err := Parse(q)
+	if err != nil {
+		t.Fatalf("Parse date funcs failed: %v", err)
+	}
+	plan, err := Compile(stmt)
+	if err != nil {
+		t.Fatalf("Compile date funcs failed: %v", err)
+	}
+	exp := plan.FormatExplain()
+	for _, want := range []string{
+		`"$year"`, `"$month"`, `"$dayOfMonth"`, `"$dayOfWeek"`, `"$dayOfYear"`,
+		`"$week"`, `"$hour"`, `"$minute"`, `"$second"`,
+		`"$dateToString"`, `"$dateTrunc"`, `"$dateAdd"`, `"$dateSubtract"`, `"$dateDiff"`,
+		`"$$NOW"`, `"$toDate"`,
+	} {
+		if !strings.Contains(exp, want) {
+			t.Fatalf("expected %s in EXPLAIN:\n%s", want, exp)
+		}
+	}
+}
+
+func TestCompileNullMathWhereAndGroupByExpr(t *testing.T) {
+	// 1. WHERE mixes index-friendly field filter with $expr scalar predicates.
+	stmt, err := Parse(`SELECT COALESCE(nick, name, 'anon') AS display, ROUND(score, 1) AS rscore, ABS(delta) AS adelta FROM users WHERE dept = 'eng' AND LOWER(name) = 'alice' AND YEAR(createdAt) = 2026 ORDER BY display ASC`)
+	if err != nil {
+		t.Fatalf("Parse mixed WHERE/SELECT failed: %v", err)
+	}
+	plan, err := Compile(stmt)
+	if err != nil {
+		t.Fatalf("Compile mixed WHERE/SELECT failed: %v", err)
+	}
+	exp := plan.FormatExplain()
+	for _, want := range []string{`"$ifNull"`, `"$round"`, `"$abs"`, `"dept": "eng"`, `"$expr"`, `"$toLower"`, `"$year"`, `"$addFields"`, `"$sort"`} {
+		if !strings.Contains(exp, want) {
+			t.Fatalf("expected %s in EXPLAIN:\n%s", want, exp)
+		}
+	}
+
+	// 2. GROUP BY expression and GROUP BY SELECT alias
+	for _, q := range []string{
+		`SELECT YEAR(createdAt) AS yr, COUNT(*) AS cnt FROM orders GROUP BY YEAR(createdAt) ORDER BY yr DESC`,
+		`SELECT YEAR(createdAt) AS yr, COUNT(*) AS cnt FROM orders GROUP BY yr ORDER BY yr DESC`,
+	} {
+		s, err := Parse(q)
+		if err != nil {
+			t.Fatalf("Parse(%q) failed: %v", q, err)
+		}
+		p, err := Compile(s)
+		if err != nil {
+			t.Fatalf("Compile(%q) failed: %v", q, err)
+		}
+		e := p.FormatExplain()
+		if !strings.Contains(e, `"$year"`) || !strings.Contains(e, `"$group"`) || !strings.Contains(e, `"$sort"`) {
+			t.Fatalf("unexpected GROUP BY expr plan for %q:\n%s", q, e)
+		}
+	}
+
+	// 3. Error cases
+	badQueries := []string{
+		`SELECT UNKNOWN_FN(name) FROM users`,
+		`SELECT LOWER(name, 'extra') FROM users`,
+		`SELECT DATE_TRUNC('decade', ts) FROM events`,
+		`SELECT UPPER(name), COUNT(*) FROM users GROUP BY dept`,
+	}
+	for _, bq := range badQueries {
+		s, err := Parse(bq)
+		if err != nil {
+			continue
+		}
+		if _, err := Compile(s); err == nil {
+			t.Fatalf("expected Compile(%q) to fail, but succeeded", bq)
+		}
+	}
+}

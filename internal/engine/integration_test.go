@@ -502,3 +502,67 @@ func TestIntegrationProfileAppDBAuthSource(t *testing.T) {
 	}
 	_ = sess3.Close(ctx)
 }
+
+func TestIntegrationSQLCaseAndScalarFunctions(t *testing.T) {
+	_, eng, buf, _ := setupIntegrationEngine(t)
+
+	mustEval(t, eng, buf, `db.expr_orders.insertMany([
+		{ _id: 1, customer: "  Alice ", dept: "eng", status: "paid", amount: 120.45, note: null, createdAt: ISODate("2025-03-15T10:30:00Z") },
+		{ _id: 2, customer: "Bob", dept: "eng", status: "pending", amount: 45.0, note: "rush", createdAt: ISODate("2025-03-20T08:00:00Z") },
+		{ _id: 3, customer: "Charlie", dept: "sales", status: "paid", amount: 300.0, note: null, createdAt: ISODate("2026-07-04T14:15:00Z") }
+	])`)
+
+	// 1. Searched & simple CASE WHEN + string functions + COALESCE + ROUND
+	out := mustEval(t, eng, buf, `
+		SELECT
+			UPPER(TRIM(customer)) AS uname,
+			SUBSTR(TRIM(customer), 1, 3) AS prefix,
+			LENGTH(TRIM(customer)) AS clen,
+			CONCAT(dept, ':', status) AS tag,
+			COALESCE(note, 'none') AS n,
+			ROUND(amount, 1) AS amt,
+			CASE WHEN amount >= 200 THEN 'vip' WHEN amount >= 100 THEN 'mid' ELSE 'std' END AS tier,
+			CASE status WHEN 'paid' THEN 1 ELSE 0 END AS is_paid
+		FROM expr_orders
+		WHERE LOWER(TRIM(customer)) = 'alice'
+	`)
+	for _, want := range []string{"| ALICE", "| Ali", "| 5", "| eng:paid", "| none", "| 120.5", "| mid", "| 1", "(1 row)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in CASE/string output:\n%s", want, out)
+		}
+	}
+
+	// 2. Date functions: YEAR, MONTH, DAY, DATE_FORMAT, DATE_DIFF
+	out = mustEval(t, eng, buf, `
+		SELECT
+			YEAR(createdAt) AS yr,
+			MONTH(createdAt) AS mo,
+			DAY(createdAt) AS dy,
+			DATE_FORMAT(createdAt, '%Y-%m-%d') AS dstr,
+			DATE_DIFF(DATE_ADD(createdAt, 5, 'day'), createdAt, 'day') AS diff_days
+		FROM expr_orders
+		WHERE _id = 3
+	`)
+	for _, want := range []string{"| 2026", "| 7", "| 4", "| 2026-07-04", "| 5", "(1 row)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in date output:\n%s", want, out)
+		}
+	}
+
+	// 3. GROUP BY expression alias + conditional SUM(CASE ...) & COUNT(CASE ...)
+	out = mustEval(t, eng, buf, `
+		SELECT
+			YEAR(createdAt) AS yr,
+			COUNT(*) AS total_cnt,
+			COUNT(CASE WHEN status = 'paid' THEN 1 END) AS paid_cnt,
+			SUM(CASE WHEN status = 'paid' THEN amount ELSE 0 END) AS paid_amt
+		FROM expr_orders
+		GROUP BY yr
+		ORDER BY yr ASC
+	`)
+	for _, want := range []string{"| 2025", "| 2", "| 120.45", "| 2026", "| 300", "(2 rows)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in grouped CASE/YEAR output:\n%s", want, out)
+		}
+	}
+}

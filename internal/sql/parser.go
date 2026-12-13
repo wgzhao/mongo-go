@@ -183,6 +183,7 @@ var reservedClauseKeywords = map[string]bool{
 	"JOIN": true, "INNER": true, "LEFT": true, "RIGHT": true, "OUTER": true, "ON": true,
 	"AND": true, "OR": true, "ASC": true, "DESC": true,
 	"SET": true, "VALUES": true, "INTO": true,
+	"CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "END": true,
 }
 
 func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
@@ -233,10 +234,11 @@ func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
 			return nil, err
 		}
 		for {
-			if p.cur().kind != tokIdent {
-				return nil, fmt.Errorf("expected column name in GROUP BY, got %q", p.cur().lit)
+			expr, err := p.parseArithExpr()
+			if err != nil {
+				return nil, err
 			}
-			stmt.GroupBy = append(stmt.GroupBy, p.advance().lit)
+			stmt.GroupBy = append(stmt.GroupBy, expr)
 			if p.cur().kind != tokComma {
 				break
 			}
@@ -257,7 +259,7 @@ func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
 			return nil, err
 		}
 		for {
-			expr, err := p.parsePrimaryExpr()
+			expr, err := p.parseArithExpr()
 			if err != nil {
 				return nil, err
 			}
@@ -446,17 +448,45 @@ func (p *parser) parseDeleteStmt(explain bool) (*DeleteStmt, error) {
 }
 
 func (p *parser) parseValueExpr() (Expr, error) {
+	return p.parseArithExpr()
+}
+
+func (p *parser) parseArithExpr() (Expr, error) {
+	left, err := p.parseTermExpr()
+	if err != nil {
+		return nil, err
+	}
+	return p.parseAddSubTail(left)
+}
+
+func (p *parser) parseAddSubTail(left Expr) (Expr, error) {
+	for p.cur().kind == tokPlus || p.cur().kind == tokMinus {
+		op := p.advance().lit
+		right, err := p.parseTermExpr()
+		if err != nil {
+			return nil, err
+		}
+		left = &ArithExpr{Op: op, Left: left, Right: right}
+	}
+	return left, nil
+}
+
+func (p *parser) parseTermExpr() (Expr, error) {
 	left, err := p.parsePrimaryExpr()
 	if err != nil {
 		return nil, err
 	}
-	if p.cur().kind == tokPlus || p.cur().kind == tokMinus {
+	return p.parseMulDivTail(left)
+}
+
+func (p *parser) parseMulDivTail(left Expr) (Expr, error) {
+	for p.cur().kind == tokStar || p.cur().kind == tokSlash || p.cur().kind == tokPercent {
 		op := p.advance().lit
 		right, err := p.parsePrimaryExpr()
 		if err != nil {
 			return nil, err
 		}
-		return &ArithExpr{Op: op, Left: left, Right: right}, nil
+		left = &ArithExpr{Op: op, Left: left, Right: right}
 	}
 	return left, nil
 }
@@ -480,7 +510,7 @@ func (p *parser) parseSelectList() ([]SelectItem, error) {
 			p.advance()
 			item.Star = true
 		} else {
-			expr, err := p.parsePrimaryExpr()
+			expr, err := p.parseArithExpr()
 			if err != nil {
 				return nil, err
 			}
@@ -613,6 +643,8 @@ func (p *parser) parseNotExpr() (Expr, error) {
 }
 
 func (p *parser) parseComparisonExpr() (Expr, error) {
+	var left Expr
+	var err error
 	if p.cur().kind == tokLParen {
 		p.advance()
 		inner, err := p.parseExpr()
@@ -623,12 +655,20 @@ func (p *parser) parseComparisonExpr() (Expr, error) {
 			return nil, fmt.Errorf("expected ')', got %q at position %d", p.cur().lit, p.cur().pos)
 		}
 		p.advance()
-		return inner, nil
-	}
-
-	left, err := p.parsePrimaryExpr()
-	if err != nil {
-		return nil, err
+		// Allow parenthesized arithmetic expressions like (a + b) * 2 > 10.
+		left, err = p.parseMulDivTail(inner)
+		if err != nil {
+			return nil, err
+		}
+		left, err = p.parseAddSubTail(left)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		left, err = p.parseArithExpr()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if p.matchKeyword("IS") {
@@ -671,7 +711,7 @@ func (p *parser) parseComparisonExpr() (Expr, error) {
 		return left, nil
 	}
 	p.advance()
-	right, err := p.parsePrimaryExpr()
+	right, err := p.parseArithExpr()
 	if err != nil {
 		return nil, err
 	}
@@ -687,7 +727,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 		p.advance()
 		var vals []Expr
 		for {
-			v, err := p.parsePrimaryExpr()
+			v, err := p.parseArithExpr()
 			if err != nil {
 				return nil, err
 			}
@@ -704,21 +744,21 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 		return &InExpr{Expr: left, Values: vals, Not: negated}, nil
 
 	case p.matchKeyword("BETWEEN"):
-		low, err := p.parsePrimaryExpr()
+		low, err := p.parseArithExpr()
 		if err != nil {
 			return nil, err
 		}
 		if err := p.expectKeyword("AND"); err != nil {
 			return nil, err
 		}
-		high, err := p.parsePrimaryExpr()
+		high, err := p.parseArithExpr()
 		if err != nil {
 			return nil, err
 		}
 		return &BetweenExpr{Expr: left, Low: low, High: high, Not: negated}, nil
 
 	case p.matchKeyword("LIKE"):
-		right, err := p.parsePrimaryExpr()
+		right, err := p.parseArithExpr()
 		if err != nil {
 			return nil, err
 		}
@@ -729,7 +769,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 		return &BinaryExpr{Op: op, Left: left, Right: right}, nil
 
 	case p.matchKeyword("ILIKE"):
-		right, err := p.parsePrimaryExpr()
+		right, err := p.parseArithExpr()
 		if err != nil {
 			return nil, err
 		}
@@ -745,6 +785,17 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 func (p *parser) parsePrimaryExpr() (Expr, error) {
 	tok := p.cur()
 	switch tok.kind {
+	case tokLParen:
+		p.advance()
+		inner, err := p.parseExpr()
+		if err != nil {
+			return nil, err
+		}
+		if p.cur().kind != tokRParen {
+			return nil, fmt.Errorf("expected ')', got %q at position %d", p.cur().lit, p.cur().pos)
+		}
+		p.advance()
+		return inner, nil
 	case tokString:
 		p.advance()
 		return &LiteralExpr{Value: tok.lit}, nil
@@ -764,6 +815,9 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 		return &LiteralExpr{Value: n}, nil
 	case tokIdent:
 		upper := strings.ToUpper(tok.lit)
+		if upper == "CASE" {
+			return p.parseCaseExpr()
+		}
 		if upper == "TRUE" {
 			p.advance()
 			return &LiteralExpr{Value: true}, nil
@@ -828,11 +882,20 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 				if p.matchKeyword("DISTINCT") {
 					fn.Distinct = true
 				}
-				arg, err := p.parsePrimaryExpr()
-				if err != nil {
-					return nil, err
+				for {
+					arg, err := p.parseArithExpr()
+					if err != nil {
+						return nil, err
+					}
+					fn.Args = append(fn.Args, arg)
+					if p.cur().kind != tokComma {
+						break
+					}
+					p.advance()
 				}
-				fn.Arg = arg
+				if len(fn.Args) > 0 {
+					fn.Arg = fn.Args[0]
+				}
 			}
 			if p.cur().kind != tokRParen {
 				return nil, fmt.Errorf("expected ')' in function call %s, got %q", fnName, p.cur().lit)
@@ -845,6 +908,54 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 	default:
 		return nil, fmt.Errorf("unexpected token %q at position %d", tok.lit, tok.pos)
 	}
+}
+
+func (p *parser) parseCaseExpr() (*CaseExpr, error) {
+	if err := p.expectKeyword("CASE"); err != nil {
+		return nil, err
+	}
+	ce := &CaseExpr{}
+	if !p.isKeyword("WHEN") {
+		operand, err := p.parseArithExpr()
+		if err != nil {
+			return nil, err
+		}
+		ce.Operand = operand
+	}
+	for p.matchKeyword("WHEN") {
+		var cond Expr
+		var err error
+		if ce.Operand != nil {
+			cond, err = p.parseArithExpr()
+		} else {
+			cond, err = p.parseExpr()
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := p.expectKeyword("THEN"); err != nil {
+			return nil, err
+		}
+		thenExpr, err := p.parseArithExpr()
+		if err != nil {
+			return nil, err
+		}
+		ce.Whens = append(ce.Whens, CaseWhen{Cond: cond, Then: thenExpr})
+	}
+	if len(ce.Whens) == 0 {
+		return nil, fmt.Errorf("CASE expression requires at least one WHEN branch")
+	}
+	if p.matchKeyword("ELSE") {
+		elseExpr, err := p.parseArithExpr()
+		if err != nil {
+			return nil, err
+		}
+		ce.Else = elseExpr
+	}
+	if err := p.expectKeyword("END"); err != nil {
+		return nil, err
+	}
+	return ce, nil
 }
 
 func parseISODate(s string) (time.Time, error) {
