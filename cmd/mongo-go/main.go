@@ -158,8 +158,19 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 
 	lineCh := make(chan stdinLine, 16)
 	doneCh := make(chan struct{})
-	defer close(doneCh)
+	readerDone := make(chan struct{})
+	defer func() {
+		close(doneCh)
+		select {
+		case <-readerDone:
+		default:
+			if c, ok := r.(io.Closer); ok {
+				_ = c.Close()
+			}
+		}
+	}()
 	go func() {
+		defer close(readerDone)
 		defer close(lineCh)
 		br := bufio.NewReader(r)
 		for {

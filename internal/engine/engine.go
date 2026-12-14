@@ -1185,6 +1185,7 @@ func scanCode(code string) codeScanResult {
 	runes := []rune(code)
 	isSQLStmt := isSQLSegment(code, false)
 	canStartRegex := true
+	afterDot := false
 
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
@@ -1326,6 +1327,7 @@ func scanCode(code string) codeScanResult {
 		}
 
 		if r == '/' {
+			afterDot = false
 			if !isSQLStmt && canStartRegex {
 				inRegex = true
 				inRegexClass = false
@@ -1337,6 +1339,7 @@ func scanCode(code string) codeScanResult {
 
 		if (r == '+' && next == '+') || (r == '-' && next == '-') {
 			// Preserve whether ++/-- is postfix (after value) vs prefix (before value).
+			afterDot = false
 			i++
 			continue
 		}
@@ -1347,7 +1350,12 @@ func scanCode(code string) codeScanResult {
 				end++
 			}
 			word := string(runes[i:end])
-			canStartRegex = jsRegexPrefixKeywords[word]
+			if afterDot {
+				canStartRegex = false
+				afterDot = false
+			} else {
+				canStartRegex = jsRegexPrefixKeywords[word]
+			}
 			i = end - 1
 			continue
 		}
@@ -1357,6 +1365,7 @@ func scanCode(code string) codeScanResult {
 			for end < len(runes) && (isJSIdentPart(runes[end]) || runes[end] == '.') {
 				end++
 			}
+			afterDot = false
 			canStartRegex = false
 			i = end - 1
 			continue
@@ -1364,15 +1373,20 @@ func scanCode(code string) codeScanResult {
 
 		switch r {
 		case '\'':
+			afterDot = false
 			inSingle = true
 		case '"':
+			afterDot = false
 			inDouble = true
 		case '`':
+			afterDot = false
 			inBacktick = true
 		case '{':
+			afterDot = false
 			curly++
 			canStartRegex = true
 		case '}':
+			afterDot = false
 			if len(templateExprDepths) > 0 && curly-1 == templateExprDepths[len(templateExprDepths)-1] {
 				curly--
 				templateExprDepths = templateExprDepths[:len(templateExprDepths)-1]
@@ -1382,20 +1396,26 @@ func scanCode(code string) codeScanResult {
 				canStartRegex = true
 			}
 		case '(':
+			afterDot = false
 			paren++
 			canStartRegex = true
 		case ')':
+			afterDot = false
 			paren--
 			canStartRegex = false
 		case '[':
+			afterDot = false
 			bracket++
 			canStartRegex = true
 		case ']':
+			afterDot = false
 			bracket--
 			canStartRegex = false
 		case '.':
+			afterDot = true
 			canStartRegex = false
 		case ';':
+			afterDot = false
 			canStartRegex = true
 			if curly == 0 && paren == 0 && bracket == 0 {
 				if part := strings.TrimSpace(string(runes[start:i])); part != "" {
@@ -1406,6 +1426,7 @@ func scanCode(code string) codeScanResult {
 				isSQLStmt = isSQLSegment(string(runes[start:]), prevWasSQL)
 			}
 		default:
+			afterDot = false
 			canStartRegex = true
 		}
 	}

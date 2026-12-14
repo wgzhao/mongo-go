@@ -106,6 +106,15 @@ func TestSplitTopLevelStatementsJSSQL(t *testing.T) {
 				"print(i)",
 			},
 		},
+		{
+			name: "js_keyword_property_followed_by_division",
+			code: "const o = { return: 4 }; o.return / 2; use app",
+			want: []string{
+				"const o = { return: 4 }",
+				"o.return / 2",
+				"use app",
+			},
+		},
 	}
 
 	for _, tc := range cases {

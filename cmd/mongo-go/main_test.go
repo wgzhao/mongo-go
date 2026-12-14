@@ -162,6 +162,31 @@ func TestEvalStdinLargeLineAndReadError(t *testing.T) {
 			t.Fatalf("expected error message on stderr, got %q", errOut.String())
 		}
 	})
+
+	t.Run("early_exit_closes_blocking_reader", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		eng := newTestNoDBEngine(t, &out)
+
+		pr, pw := io.Pipe()
+		defer pw.Close()
+
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := io.WriteString(pw, "quit(0)\n")
+			writeErr <- err
+		}()
+
+		if code := evalStdinTo(pr, eng, &errOut); code != 0 {
+			t.Fatalf("expected exit code 0 on quit(0), got %d; stderr=%q", code, errOut.String())
+		}
+		if err := <-writeErr; err != nil {
+			t.Fatalf("WriteString: %v", err)
+		}
+		// Writing again to pw must fail with ErrClosedPipe because evalStdinTo closed pr on early exit.
+		if _, err := io.WriteString(pw, "print(1)\n"); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("expected io.ErrClosedPipe after early exit teardown, got %v", err)
+		}
+	})
 }
 
 func TestHandleProfileActions(t *testing.T) {
