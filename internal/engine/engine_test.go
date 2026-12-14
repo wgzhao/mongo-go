@@ -770,3 +770,384 @@ func TestSQLCursorPaginationTruncationAndStreaming(t *testing.T) {
 		}
 	})
 }
+
+// ctxTrackingIterator records every distinct context.Context passed to Next(ctx)
+// and optionally triggers a callback or respects context cancellation/deadlines.
+type ctxTrackingIterator struct {
+	docs       []bson.D
+	idx        int
+	closed     bool
+	err        error
+	seenCtxs   []context.Context
+	onNext     func(callNum int, ctx context.Context)
+	deadlineAt int // if > 0, return context.DeadlineExceeded on this 1-based Next call
+}
+
+func (it *ctxTrackingIterator) Next(ctx context.Context) bool {
+	if it.closed {
+		return false
+	}
+	it.seenCtxs = append(it.seenCtxs, ctx)
+	callNum := len(it.seenCtxs)
+	if it.onNext != nil {
+		it.onNext(callNum, ctx)
+	}
+	if it.deadlineAt > 0 && callNum == it.deadlineAt {
+		it.err = context.DeadlineExceeded
+		return false
+	}
+	if err := ctx.Err(); err != nil {
+		it.err = err
+		return false
+	}
+	if it.idx >= len(it.docs) {
+		return false
+	}
+	it.idx++
+	return true
+}
+
+func (it *ctxTrackingIterator) Decode(val any) error {
+	p, ok := val.(*bson.D)
+	if !ok {
+		return fmt.Errorf("unexpected decode target %T", val)
+	}
+	*p = it.docs[it.idx-1]
+	return nil
+}
+
+func (it *ctxTrackingIterator) Err() error { return it.err }
+
+func (it *ctxTrackingIterator) Close(context.Context) error {
+	it.closed = true
+	return nil
+}
+
+func countDistinctContexts(ctxs []context.Context) int {
+	seen := make(map[context.Context]bool)
+	for _, c := range ctxs {
+		seen[c] = true
+	}
+	return len(seen)
+}
+
+func TestScopedCursorContexts(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+
+	// 1. ShellCursor.NextBatch uses a single scoped context across the whole batch + lookahead.
+	t.Run("shell_cursor_next_batch_single_ctx", func(t *testing.T) {
+		var buf bytes.Buffer
+		eng := New(sess, output.New(&buf, "", false))
+		defer eng.Close()
+
+		iter := &ctxTrackingIterator{docs: makeTestDocs(25)}
+		cur := newFindCursor(eng, "test", "users", bson.D{}, nil)
+		cur.opened = true
+		cur.live.iter = iter
+
+		batch1, more, err := cur.NextBatch()
+		if err != nil || len(batch1) != 20 || !more {
+			t.Fatalf("NextBatch #1: len=%d more=%v err=%v", len(batch1), more, err)
+		}
+		if got := countDistinctContexts(iter.seenCtxs); got != 1 {
+			t.Fatalf("expected 1 scoped context across 20-doc batch + lookahead (%d Next calls), got %d distinct contexts", len(iter.seenCtxs), got)
+		}
+
+		batch2, more2, err := cur.NextBatch()
+		if err != nil || len(batch2) != 5 || more2 {
+			t.Fatalf("NextBatch #2: len=%d more=%v err=%v", len(batch2), more2, err)
+		}
+		if got := countDistinctContexts(iter.seenCtxs); got != 2 {
+			t.Fatalf("expected exactly 2 distinct contexts across 2 batches, got %d", got)
+		}
+	})
+
+	// 2. ShellCursor JS toArray(), forEach(), map() each use a single context across all docs.
+	t.Run("shell_cursor_js_loops_single_ctx", func(t *testing.T) {
+		var buf bytes.Buffer
+		eng := New(sess, output.New(&buf, "", false))
+		defer eng.Close()
+
+		for _, tc := range []struct {
+			name string
+			code string
+		}{
+			{"toArray", `cur.toArray().length`},
+			{"forEach", `let n = 0; cur.forEach(d => { n++; }); n`},
+			{"map", `cur.map(d => d._id).length`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				iter := &ctxTrackingIterator{docs: makeTestDocs(50)}
+				cur := newFindCursor(eng, "test", "users", bson.D{}, nil)
+				cur.opened = true
+				cur.live.iter = iter
+				_ = eng.vm.Set("cur", cur.toJSObject(eng.vm))
+
+				buf.Reset()
+				if _, err := eng.Eval(tc.code); err != nil {
+					t.Fatalf("Eval(%s): %v", tc.code, err)
+				}
+				if strings.TrimSpace(buf.String()) != "50" {
+					t.Fatalf("expected 50, got %q", buf.String())
+				}
+				if got := countDistinctContexts(iter.seenCtxs); got != 1 {
+					t.Fatalf("%s expected 1 scoped context across 50 docs, got %d", tc.name, got)
+				}
+			})
+		}
+	})
+
+	// 3. ShellCursor preserves maxTimeMS timeout wrapping and CancelActiveOp mid-batch.
+	t.Run("shell_cursor_maxTimeMS_and_cancel", func(t *testing.T) {
+		var buf bytes.Buffer
+		eng := New(sess, output.New(&buf, "", false))
+		defer eng.Close()
+
+		ms := int64(250)
+		iterTimeout := &ctxTrackingIterator{docs: makeTestDocs(10), deadlineAt: 4}
+		curTimeout := newFindCursor(eng, "test", "users", bson.D{}, nil)
+		curTimeout.maxTimeMS = &ms
+		curTimeout.opened = true
+		curTimeout.live.iter = iterTimeout
+		if _, _, err := curTimeout.NextBatch(); err == nil || !strings.Contains(err.Error(), "operation exceeded time limit (250ms)") {
+			t.Fatalf("expected wrapped maxTimeMS timeout error, got %v", err)
+		}
+
+		iterCancel := &ctxTrackingIterator{
+			docs: makeTestDocs(10),
+			onNext: func(callNum int, _ context.Context) {
+				if callNum == 3 {
+					sess.CancelActiveOp()
+				}
+			},
+		}
+		curCancel := newFindCursor(eng, "test", "users", bson.D{}, nil)
+		curCancel.maxTimeMS = &ms
+		curCancel.opened = true
+		curCancel.live.iter = iterCancel
+		if _, _, err := curCancel.NextBatch(); err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
+			t.Fatalf("expected context.Canceled from CancelActiveOp, got %v", err)
+		}
+	})
+
+	// 4. SQLCursor.NextPage uses 1 context per page; writeSQLStream uses 1 context per export and respects CancelActiveOp.
+	t.Run("sql_cursor_page_and_stream_single_ctx", func(t *testing.T) {
+		var buf bytes.Buffer
+		eng := New(sess, output.New(&buf, "", false))
+		defer eng.Close()
+
+		pageIter := &ctxTrackingIterator{docs: makeTestDocs(60)}
+		scPage := newSQLCursor(eng, pageIter, []string{"_id", "label"}, "table", 25, 0, nil, nil)
+		docs, _, _, more, _, err := scPage.NextPage()
+		if err != nil || len(docs) != 25 || !more {
+			t.Fatalf("NextPage: len=%d more=%v err=%v", len(docs), more, err)
+		}
+		if got := countDistinctContexts(pageIter.seenCtxs); got != 1 {
+			t.Fatalf("NextPage expected 1 context across 25 rows + lookahead, got %d", got)
+		}
+		scPage.Close()
+
+		streamIter := &ctxTrackingIterator{docs: makeTestDocs(200)}
+		eng.sqlFormat = "csv"
+		scStream := newSQLCursor(eng, streamIter, []string{"_id", "label"}, "csv", 50, 0, nil, nil)
+		if err := eng.streamSQLCursor(scStream); err != nil {
+			t.Fatalf("streamSQLCursor(csv): %v", err)
+		}
+		if got := countDistinctContexts(streamIter.seenCtxs); got != 1 {
+			t.Fatalf("writeSQLStream(csv) expected 1 context across 200 rows, got %d", got)
+		}
+
+		// Non-interactive table chunking uses 1 context per chunk.
+		buf.Reset()
+		eng.sqlFormat = "table"
+		tblIter := &ctxTrackingIterator{docs: makeTestDocs(150)}
+		scTbl := newSQLCursor(eng, tblIter, []string{"_id", "label"}, "table", 50, 0, nil, nil)
+		if err := eng.streamSQLCursor(scTbl); err != nil {
+			t.Fatalf("streamSQLCursor(table): %v", err)
+		}
+		if got := countDistinctContexts(tblIter.seenCtxs); got != 1 {
+			t.Fatalf("non-interactive table stream expected 1 context for 150-row chunk, got %d", got)
+		}
+
+		// CancelActiveOp cancels writeSQLStream mid-stream.
+		cancelIter := &ctxTrackingIterator{
+			docs: makeTestDocs(100),
+			onNext: func(callNum int, _ context.Context) {
+				if callNum == 10 {
+					sess.CancelActiveOp()
+				}
+			},
+		}
+		eng.sqlFormat = "json"
+		scCancel := newSQLCursor(eng, cancelIter, []string{"_id", "label"}, "json", 50, 0, nil, nil)
+		if err := eng.streamSQLCursor(scCancel); err == nil || !strings.Contains(err.Error(), context.Canceled.Error()) {
+			t.Fatalf("expected context.Canceled from writeSQLStream, got %v", err)
+		}
+	})
+}
+
+func TestDBDynamicCollectionCacheAndBuiltins(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+	defer eng.Close()
+
+	// 1. Repeated property access & getCollection return the exact same cached JS object.
+	if _, err := eng.Eval(`
+		const u1 = db.users;
+		const u2 = db.users;
+		const u3 = db.getCollection("users");
+		if (u1 !== u2 || u1 !== u3) { throw new Error("collection object not cached"); }
+		if (u1.getName() !== "users" || u1.getFullName() !== "test.users") { throw new Error("unexpected collection name"); }
+	`); err != nil {
+		t.Fatalf("collection cache identity check failed: %v", err)
+	}
+
+	// 2. Cache is scoped by (dbName, collName) across `use` and `getSiblingDB`.
+	if _, err := eng.Eval(`use otherdb`); err != nil {
+		t.Fatalf("use otherdb: %v", err)
+	}
+	if _, err := eng.Eval(`
+		const otherUsers = db.users;
+		const sibUsers = db.getSiblingDB("otherdb").users;
+		const origUsers = db.getSiblingDB("test").users;
+		if (otherUsers !== sibUsers) { throw new Error("siblingDB did not share cache"); }
+		if (otherUsers === origUsers) { throw new Error("different databases collided in cache"); }
+		if (otherUsers.getFullName() !== "otherdb.users") { throw new Error("wrong dbName: " + otherUsers.getFullName()); }
+		if (origUsers.getFullName() !== "test.users") { throw new Error("wrong orig dbName: " + origUsers.getFullName()); }
+	`); err != nil {
+		t.Fatalf("multi-db cache scoping check failed: %v", err)
+	}
+
+	// 3. JS built-in / prototype properties must not synthesize collection objects or pollute collCache.
+	cacheBefore := len(eng.collCache)
+	if _, err := eng.Eval(`
+		if (typeof db.toJSON !== "undefined") { throw new Error("db.toJSON should be undefined"); }
+		if (typeof db.then !== "undefined") { throw new Error("db.then should be undefined"); }
+		if (db.valueOf() !== db) { throw new Error("db.valueOf() should return db"); }
+		if (db.constructor !== Object) { throw new Error("db.constructor should be Object"); }
+		if (!db.hasOwnProperty("getName")) { throw new Error("db.hasOwnProperty('getName') should be true"); }
+		if (db.toString() !== "otherdb") { throw new Error("db.toString() mismatch"); }
+	`); err != nil {
+		t.Fatalf("JS built-in/prototype property check failed: %v", err)
+	}
+	if len(eng.collCache) != cacheBefore {
+		t.Fatalf("JS built-in property lookups polluted collCache: before=%d after=%d", cacheBefore, len(eng.collCache))
+	}
+
+	// 4. Explicit getCollection("toJSON") still works as an escape hatch, and collectionWrapper methods work.
+	if _, err := eng.Eval(`
+		const c = db.getCollection("toJSON");
+		if (c.getName() !== "toJSON" || c.getFullName() !== "otherdb.toJSON") { throw new Error("getCollection escape hatch failed"); }
+	`); err != nil {
+		t.Fatalf("getCollection escape hatch failed: %v", err)
+	}
+	if _, err := eng.Eval(`db.users.insertOne()`); err == nil || !strings.Contains(err.Error(), "insertOne requires a document") {
+		t.Fatalf("expected TypeError from collectionWrapper.insertOne(), got %v", err)
+	}
+	if _, err := eng.Eval(`db.users.findOne()`); err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("expected not-connected error from collectionWrapper.findOne(), got %v", err)
+	}
+}
+
+func TestEngineOutputAndErrOutDecoupling(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+
+	// 1. \out redirection must NOT mutate caller's formatter.Out or formatter.Color.
+	var consoleBuf bytes.Buffer
+	var errBuf bytes.Buffer
+	formatter := output.New(&consoleBuf, "", true)
+	eng := New(sess, formatter)
+	defer eng.Close()
+	eng.SetErrOut(&errBuf)
+
+	outPath := filepath.Join(t.TempDir(), "decoupled.txt")
+	if _, err := eng.Eval(`\out ` + outPath); err != nil {
+		t.Fatalf("Eval(\\out): %v", err)
+	}
+	if formatter.Out != &consoleBuf || !formatter.Color {
+		t.Fatalf("caller's formatter was mutated during \\out: OutMatch=%v Color=%v", formatter.Out == &consoleBuf, formatter.Color)
+	}
+	if _, err := eng.Eval(`({k: "v"})`); err != nil {
+		t.Fatalf("Eval(object during \\out): %v", err)
+	}
+	if _, err := eng.Eval(`\out`); err != nil {
+		t.Fatalf("Eval(\\out restore): %v", err)
+	}
+	exported, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if strings.Contains(string(exported), "\x1b[") || !strings.Contains(string(exported), "k: 'v'") {
+		t.Fatalf("unexpected file output during \\out: %q", string(exported))
+	}
+
+	// 2. Structured SQL modes route plan warnings, truncation warnings, and slow-query warnings to errOut.
+	consoleBuf.Reset()
+	errBuf.Reset()
+	if _, err := eng.Eval(`\format json`); err != nil {
+		t.Fatalf("Eval(\\format json): %v", err)
+	}
+	consoleBuf.Reset()
+	errBuf.Reset()
+	if _, err := eng.Eval(`EXPLAIN SELECT * FROM orders WHERE _id = '6b0e8c12dfabe30baed00c78'`); err != nil {
+		t.Fatalf("EXPLAIN with ObjectId warning: %v", err)
+	}
+	if strings.Contains(consoleBuf.String(), "Warning:") {
+		t.Fatalf("plan warning leaked to stdout in json mode:\n%s", consoleBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "Warning: auto-converted 24-char hex string") {
+		t.Fatalf("expected plan warning on injected errOut, got:\n%s", errBuf.String())
+	}
+
+	// Truncation warning routed to errOut in csv mode.
+	consoleBuf.Reset()
+	errBuf.Reset()
+	eng.sqlFormat = "csv"
+	iter := &sliceDocIterator{docs: makeTestDocs(4)}
+	sc := newSQLCursor(eng, iter, []string{"_id", "label"}, "csv", 50, 2, nil, nil)
+	if err := eng.streamSQLCursor(sc); err != nil {
+		t.Fatalf("streamSQLCursor(csv truncated): %v", err)
+	}
+	if strings.Contains(consoleBuf.String(), "Warning:") {
+		t.Fatalf("truncation warning leaked to CSV stdout:\n%s", consoleBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "Warning: result truncated at 2 rows") {
+		t.Fatalf("expected truncation warning on injected errOut, got:\n%s", errBuf.String())
+	}
+
+	// Slow query warning routed to errOut in structured SQL mode.
+	consoleBuf.Reset()
+	errBuf.Reset()
+	eng.SetSlowThreshold(1 * time.Nanosecond)
+	if _, err := eng.Eval(`print("ok")`); err != nil {
+		t.Fatalf("Eval(print slow): %v", err)
+	}
+	if strings.Contains(consoleBuf.String(), "Warning: slow query") {
+		t.Fatalf("slow query warning leaked to stdout in structured mode:\n%s", consoleBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "Warning: slow query (") {
+		t.Fatalf("expected slow query warning on injected errOut, got:\n%s", errBuf.String())
+	}
+}

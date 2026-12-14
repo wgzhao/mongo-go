@@ -18,34 +18,17 @@ import (
 func extractTableData(docs []bson.D, columns []string, preserveNewlines bool) ([]string, [][]string) {
 	cols := columns
 	if len(cols) == 0 {
-		seen := make(map[string]bool)
-		for _, doc := range docs {
-			for _, elem := range doc {
-				if !seen[elem.Key] {
-					seen[elem.Key] = true
-					cols = append(cols, elem.Key)
-				}
-			}
-		}
+		cols = discoverColumns(docs)
 	}
 	if len(cols) == 0 {
 		return nil, nil
 	}
 
 	rows := make([][]string, len(docs))
+	var rowIndex map[string]any
 	for rIdx, doc := range docs {
-		row := make([]string, len(cols))
-		for cIdx, col := range cols {
-			val, ok := lookupDocField(doc, col)
-			if !ok {
-				row[cIdx] = ""
-			} else if preserveNewlines {
-				row[cIdx] = formatRawCellValue(val)
-			} else {
-				row[cIdx] = formatCellValue(val)
-			}
-		}
-		rows[rIdx] = row
+		rowIndex = indexDocFields(rowIndex, doc)
+		rows[rIdx] = extractRowCellsFromIndex(rowIndex, cols, preserveNewlines)
 	}
 	return cols, rows
 }
@@ -194,9 +177,13 @@ func FormatMarkdown(docs []bson.D, columns []string) string {
 const defaultHeaderSampleSize = 100
 
 func extractRowCells(doc bson.D, cols []string, preserveNewlines bool) []string {
+	return extractRowCellsFromIndex(indexDocFields(nil, doc), cols, preserveNewlines)
+}
+
+func extractRowCellsFromIndex(top map[string]any, cols []string, preserveNewlines bool) []string {
 	row := make([]string, len(cols))
 	for i, col := range cols {
-		val, ok := lookupDocField(doc, col)
+		val, ok := lookupIndexedField(top, col)
 		if !ok {
 			row[i] = ""
 		} else if preserveNewlines {
@@ -231,6 +218,7 @@ type tabularStreamWriter struct {
 	samplingDone     bool
 	buf              []bson.D
 	sampleSize       int
+	rowIndex         map[string]any
 	writeHeader      func([]string) error
 	writeRow         func([]string) error
 }
@@ -263,7 +251,8 @@ func (ts *tabularStreamWriter) flush() error {
 	}
 	ts.headerWritten = true
 	for _, d := range ts.buf {
-		if err := ts.writeRow(extractRowCells(d, ts.columns, ts.preserveNewlines)); err != nil {
+		ts.rowIndex = indexDocFields(ts.rowIndex, d)
+		if err := ts.writeRow(extractRowCellsFromIndex(ts.rowIndex, ts.columns, ts.preserveNewlines)); err != nil {
 			ts.buf = nil
 			return err
 		}
@@ -288,7 +277,8 @@ func (ts *tabularStreamWriter) write(doc bson.D) error {
 	if !ts.headerWritten {
 		return nil
 	}
-	return ts.writeRow(extractRowCells(doc, ts.columns, ts.preserveNewlines))
+	ts.rowIndex = indexDocFields(ts.rowIndex, doc)
+	return ts.writeRow(extractRowCellsFromIndex(ts.rowIndex, ts.columns, ts.preserveNewlines))
 }
 
 func (ts *tabularStreamWriter) close() error {
@@ -414,23 +404,42 @@ func formatRawCellValue(v any) string {
 	return formatCellValue(v)
 }
 
-// lookupDocField resolves either a direct key or a dotted nested path inside doc.
-func lookupDocField(doc bson.D, path string) (any, bool) {
+// indexDocFields populates dst (reusing its backing storage when non-nil) with
+// the first occurrence of each top-level key in doc for O(1) field lookups.
+func indexDocFields(dst map[string]any, doc bson.D) map[string]any {
+	if dst == nil {
+		dst = make(map[string]any, len(doc))
+	} else {
+		clear(dst)
+	}
 	for _, elem := range doc {
-		if elem.Key == path {
-			return elem.Value, true
+		if _, exists := dst[elem.Key]; !exists {
+			dst[elem.Key] = elem.Value
 		}
 	}
-	if !strings.Contains(path, ".") {
+	return dst
+}
+
+// lookupIndexedField resolves either a direct top-level key or a dotted nested
+// path using a pre-built top-level index of a BSON document.
+func lookupIndexedField(top map[string]any, path string) (any, bool) {
+	if val, ok := top[path]; ok {
+		return val, true
+	}
+	head, rest, hasDot := strings.Cut(path, ".")
+	if !hasDot {
 		return nil, false
 	}
-	parts := strings.Split(path, ".")
-	var cur any = doc
-	for _, part := range parts {
+	cur, ok := top[head]
+	if !ok {
+		return nil, false
+	}
+	for {
 		d, ok := cur.(bson.D)
 		if !ok {
 			return nil, false
 		}
+		part, tail, more := strings.Cut(rest, ".")
 		found := false
 		for _, elem := range d {
 			if elem.Key == part {
@@ -442,8 +451,16 @@ func lookupDocField(doc bson.D, path string) (any, bool) {
 		if !found {
 			return nil, false
 		}
+		if !more {
+			return cur, true
+		}
+		rest = tail
 	}
-	return cur, true
+}
+
+// lookupDocField resolves either a direct key or a dotted nested path inside doc.
+func lookupDocField(doc bson.D, path string) (any, bool) {
+	return lookupIndexedField(indexDocFields(nil, doc), path)
 }
 
 func formatCellValue(v any) string {

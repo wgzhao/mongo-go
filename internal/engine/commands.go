@@ -1,0 +1,351 @@
+package engine
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/wgzhao/mongo-go/internal/output"
+	"github.com/wgzhao/mongo-go/internal/sql"
+)
+
+func (e *Engine) handleShellCommand(line string) (bool, error) {
+	if sql.IsSQLQuery(line) {
+		return true, e.handleSQL(line)
+	}
+	clean := strings.TrimRight(line, "; ")
+	fields := strings.Fields(clean)
+	if len(fields) == 0 {
+		return true, nil
+	}
+
+	cmd := strings.ToLower(fields[0])
+	switch cmd {
+	case "\\format":
+		return true, e.handleFormatCommand(fields[1:])
+	case "\\sql":
+		return true, e.handleSQLMetaCommand(fields[1:])
+	case "\\timing":
+		return true, e.handleTimingCommand(fields[1:])
+	case "\\limit":
+		return true, e.handleLimitCommand(fields[1:])
+	case "\\out", "\\o":
+		return true, e.handleOutCommand(strings.TrimSpace(clean[len(fields[0]):]))
+	case "exit", "quit":
+		e.exitReq = true
+		if len(fields) >= 2 {
+			if code, err := strconv.Atoi(fields[1]); err == nil {
+				e.exitCode = code
+			}
+		}
+		return true, nil
+	case "cls":
+		fmt.Fprint(e.baseOut, "\033[H\033[2J")
+		return true, nil
+	case "help":
+		e.printHelp()
+		return true, nil
+	case "it":
+		if e.lastSQLCursor != nil {
+			return true, e.printSQLCursorPage(e.lastSQLCursor)
+		}
+		if e.lastCursor == nil {
+			fmt.Fprintln(e.baseOut, "no cursor")
+			return true, nil
+		}
+		return true, e.printCursorBatch(e.lastCursor)
+	case "use":
+		if len(fields) < 2 {
+			return true, fmt.Errorf("usage: use <database>")
+		}
+		dbName := fields[1]
+		e.session.UseDB(dbName)
+		e.invalidateCache()
+		fmt.Fprintf(e.baseOut, "switched to db %s\n", dbName)
+		return true, nil
+	case "show":
+		if len(fields) < 2 {
+			return true, fmt.Errorf("usage: show <dbs|databases|collections|tables|users|roles|profile|log>")
+		}
+		arg := ""
+		if len(fields) >= 3 {
+			arg = fields[2]
+		}
+		return true, e.handleShow(strings.ToLower(fields[1]), arg)
+	}
+	return false, nil
+}
+
+func (e *Engine) handleShow(target, arg string) error {
+	if !e.session.Connected() {
+		return fmt.Errorf("not connected to a MongoDB server (--nodb mode)")
+	}
+	ctx, cancel := e.session.OpContext()
+	defer cancel()
+
+	switch target {
+	case "dbs", "databases":
+		res, err := e.session.Client().ListDatabases(ctx, bson.D{})
+		if err != nil {
+			return err
+		}
+		maxLen := 0
+		for _, db := range res.Databases {
+			if len(db.Name) > maxLen {
+				maxLen = len(db.Name)
+			}
+		}
+		for _, db := range res.Databases {
+			fmt.Fprintf(e.out, "%-*s  %s\n", maxLen, db.Name, humanBytes(db.SizeOnDisk))
+		}
+		return nil
+	case "collections", "tables":
+		names, err := e.session.Database().ListCollectionNames(ctx, bson.D{})
+		if err != nil {
+			return err
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fmt.Fprintln(e.out, name)
+		}
+		return nil
+	case "users":
+		var res bson.D
+		if err := e.session.Database().RunCommand(ctx, bson.D{{Key: "usersInfo", Value: 1}}).Decode(&res); err != nil {
+			return err
+		}
+		e.outFormatter.Print(res)
+		return nil
+	case "roles":
+		var res bson.D
+		if err := e.session.Database().RunCommand(ctx, bson.D{{Key: "rolesInfo", Value: 1}}).Decode(&res); err != nil {
+			return err
+		}
+		e.outFormatter.Print(res)
+		return nil
+	case "profile":
+		cur, err := e.session.Database().Collection("system.profile").Find(
+			ctx,
+			bson.D{},
+			options.Find().SetSort(bson.D{{Key: "ts", Value: -1}}).SetLimit(5),
+		)
+		if err != nil {
+			return err
+		}
+		defer cur.Close(ctx)
+		var docs []bson.D
+		if err := cur.All(ctx, &docs); err != nil {
+			return err
+		}
+		e.outFormatter.Print(docs)
+		return nil
+	case "log", "logs":
+		logName := "global"
+		if arg != "" {
+			logName = arg
+		}
+		var res struct {
+			Log []string `bson:"log"`
+		}
+		if err := e.session.SiblingDB("admin").RunCommand(ctx, bson.D{{Key: "getLog", Value: logName}}).Decode(&res); err != nil {
+			return err
+		}
+		for _, l := range res.Log {
+			fmt.Fprintln(e.out, l)
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported show target %q", target)
+	}
+}
+
+func (e *Engine) handleLimitCommand(args []string) error {
+	if len(args) == 0 {
+		if e.maxRows == 0 {
+			fmt.Fprintln(e.baseOut, "SQL default row limit: unlimited (0)")
+		} else {
+			fmt.Fprintf(e.baseOut, "SQL default row limit: %d (0 = unlimited)\n", e.maxRows)
+		}
+		return nil
+	}
+	arg := strings.ToLower(args[0])
+	if arg == "off" || arg == "none" || arg == "unlimited" {
+		e.maxRows = 0
+		fmt.Fprintln(e.baseOut, "SQL default row limit set to unlimited (0)")
+		return nil
+	}
+	n, err := strconv.ParseInt(arg, 10, 64)
+	if err != nil || n < 0 {
+		return fmt.Errorf("invalid limit %q: expected a non-negative integer or 'off'", args[0])
+	}
+	e.maxRows = n
+	if n == 0 {
+		fmt.Fprintln(e.baseOut, "SQL default row limit set to unlimited (0)")
+	} else {
+		fmt.Fprintf(e.baseOut, "SQL default row limit set to %d\n", n)
+	}
+	return nil
+}
+
+func (e *Engine) handleFormatCommand(args []string) error {
+	if len(args) == 0 {
+		fmt.Fprintf(e.baseOut, "SQL output format: %s\n", e.sqlFormat)
+		return nil
+	}
+	mode := strings.ToLower(args[0])
+	if mode == "md" {
+		mode = "markdown"
+	}
+	switch mode {
+	case "table", "json", "csv", "tsv", "markdown":
+		e.sqlFormat = mode
+		fmt.Fprintf(e.baseOut, "SQL output format set to %s\n", mode)
+		return nil
+	default:
+		return fmt.Errorf("invalid format %q: expected table, json, csv, tsv, or markdown", args[0])
+	}
+}
+
+func (e *Engine) handleTimingCommand(args []string) error {
+	if len(args) == 0 {
+		e.timing = !e.timing
+	} else {
+		switch strings.ToLower(args[0]) {
+		case "on", "true", "1":
+			e.timing = true
+		case "off", "false", "0":
+			e.timing = false
+		default:
+			return fmt.Errorf("invalid timing option %q: expected on or off", args[0])
+		}
+	}
+	if e.timing {
+		fmt.Fprintln(e.baseOut, "Timing is on.")
+	} else {
+		fmt.Fprintln(e.baseOut, "Timing is off.")
+	}
+	return nil
+}
+
+func (e *Engine) handleOutCommand(rawPath string) error {
+	path := strings.TrimSpace(rawPath)
+	if len(path) >= 2 && ((path[0] == '"' && path[len(path)-1] == '"') || (path[0] == '\'' && path[len(path)-1] == '\'')) {
+		path = path[1 : len(path)-1]
+	}
+	if path == "" {
+		if e.outFile == nil {
+			fmt.Fprintln(e.baseOut, "Output is already stdout")
+			return nil
+		}
+		err := e.closeOutFile()
+		fmt.Fprintln(e.baseOut, "Output restored to stdout")
+		return err
+	}
+	if strings.HasPrefix(path, "~/") {
+		if home, err := os.UserHomeDir(); err == nil {
+			path = filepath.Join(home, path[2:])
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return fmt.Errorf("open output file %q: %w", path, err)
+	}
+	if e.outFile != nil {
+		_ = e.outFile.Close()
+	}
+	e.outFile = f
+	e.out = f
+	e.outFormatter = &output.Formatter{
+		Mode:  e.formatter.Mode,
+		Color: false,
+		Out:   f,
+	}
+	fmt.Fprintf(e.baseOut, "Output redirected to %s\n", path)
+	return nil
+}
+
+func (e *Engine) handleSQLMetaCommand(args []string) error {
+	if len(args) > 0 {
+		return e.handleFormatCommand(args)
+	}
+	fmt.Fprintf(e.baseOut, "SQL queries are active directly (format: %s). Run SELECT ..., EXPLAIN SELECT ..., or \\format table|json|csv|tsv|markdown.\n", e.sqlFormat)
+	return nil
+}
+
+func (e *Engine) printHelp() {
+	fmt.Fprint(e.baseOut, `Shell Help:
+  show dbs / show databases    Show database names and sizes
+  use <db>                     Switch current database
+  show collections / tables    Show collections in current database
+  show users / roles           Show users or roles in current database
+  show profile                 Show 5 most recent system.profile entries
+  show log [global|rs]         Show recent server log entries
+  it                           Iterate next batch of current cursor
+  cls                          Clear screen
+  load("<file.js>")            Execute a JavaScript file
+  pwd() / ls() / cat("<f>")    Local filesystem helpers
+  exit / quit                  Exit the shell
+
+SQL Queries & DML:
+  SELECT ... FROM <coll>       Run SQL query (WHERE, CASE WHEN, UNNEST, GROUP BY, HAVING, JOIN, ORDER BY, LIMIT)
+  WITH cte AS (...) SELECT ... Common Table Expressions (CTEs) and subqueries (FROM/JOIN/IN)
+  INSERT INTO <coll> (...)     Insert or upsert documents (VALUES (...), ON CONFLICT ... DO NOTHING/UPDATE)
+  UPDATE <coll> SET ... WHERE  Update documents ($set / $inc; WHERE required by default)
+  DELETE FROM <coll> WHERE ... Delete documents (WHERE required; use WHERE 1 = 1 for all)
+  EXPLAIN <SQL>                Print the compiled MongoDB command / Aggregation Pipeline
+  \format [table|json|csv|tsv|markdown]  Switch SQL output format (alias: md)
+  \limit [N|off]               Set default row cap for SQL SELECT without LIMIT (0/off = unlimited)
+  \timing [on|off]             Toggle execution timing for queries and commands
+  \out [file] / \o [file]      Redirect query output to a file (omit file to restore stdout)
+
+Common DB / Collection / Cluster Methods:
+  db / db.getName()            Current database name
+  db.stats()                   Current database statistics
+  db.getCollectionInfos()      Detailed collection metadata
+  db.runCommand({...})         Run a raw database command
+  db.<coll>.find({...})        Query documents (.sort/.limit/.skip/.toArray/.explain)
+  db.<coll>.findOne({...})     Find a single document
+  db.<coll>.insertOne/Many     Insert document(s) (legacy: insert)
+  db.<coll>.updateOne/Many     Update document(s) (legacy: update)
+  db.<coll>.deleteOne/Many     Delete document(s) (legacy: remove)
+  db.<coll>.bulkWrite([...])   Execute bulk write operations
+  db.<coll>.countDocuments(f)  Count matching documents (legacy: count)
+  db.<coll>.aggregate([...])   Run an aggregation pipeline
+  db.<coll>.createIndex({...}) Create an index (getIndexes/dropIndex)
+  rs.status() / rs.conf()      Replica set status and config
+  sh.status()                  Sharded cluster status
+
+Line Editing Shortcuts (Readline):
+  Ctrl+A / Ctrl+E              Move cursor to start / end of line
+  Ctrl+B / Ctrl+F              Move cursor back / forward one character
+  Alt+B  / Alt+F               Move cursor back / forward one word
+  Ctrl+H / Backspace           Delete character before cursor
+  Ctrl+W / Alt+Backspace       Delete word before cursor (macOS: Option+H)
+  Alt+D                        Delete word after cursor
+  Ctrl+U / Ctrl+K              Kill to start / end of line
+  Ctrl+Y / Ctrl+_              Yank (paste) killed text / Undo
+  Ctrl+R / Ctrl+S              Reverse / forward history search (case-insensitive)
+  Ctrl+L / Tab                 Clear screen / Auto-complete (DBs, collections, SQL, methods)
+`)
+}
+
+func humanBytes(b int64) string {
+	const unit = 1024.0
+	f := float64(b)
+	switch {
+	case f >= unit*unit*unit:
+		return fmt.Sprintf("%.2f GiB", f/(unit*unit*unit))
+	case f >= unit*unit:
+		return fmt.Sprintf("%.2f MiB", f/(unit*unit))
+	case f >= unit:
+		return fmt.Sprintf("%.2f KiB", f/unit)
+	default:
+		return fmt.Sprintf("%d B", b)
+	}
+}

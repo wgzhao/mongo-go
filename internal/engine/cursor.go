@@ -50,7 +50,7 @@ func (lc *liveCursor) close() {
 	}
 }
 
-func (lc *liveCursor) next(opCtx func() (context.Context, context.CancelFunc)) (bson.D, bool, error) {
+func (lc *liveCursor) next(ctx context.Context) (bson.D, bool, error) {
 	if lc.peeked != nil {
 		doc := *lc.peeked
 		lc.peeked = nil
@@ -59,8 +59,6 @@ func (lc *liveCursor) next(opCtx func() (context.Context, context.CancelFunc)) (
 	if lc.closed || lc.iter == nil {
 		return nil, false, nil
 	}
-	ctx, cancel := opCtx()
-	defer cancel()
 	if lc.iter.Next(ctx) {
 		var doc bson.D
 		if err := lc.iter.Decode(&doc); err != nil {
@@ -74,14 +72,14 @@ func (lc *liveCursor) next(opCtx func() (context.Context, context.CancelFunc)) (
 	return nil, false, err
 }
 
-func (lc *liveCursor) hasNext(opCtx func() (context.Context, context.CancelFunc)) (bool, error) {
+func (lc *liveCursor) hasNext(ctx context.Context) (bool, error) {
 	if lc.peeked != nil {
 		return true, nil
 	}
 	if lc.closed || lc.iter == nil {
 		return false, nil
 	}
-	doc, ok, err := lc.next(opCtx)
+	doc, ok, err := lc.next(ctx)
 	if err != nil || !ok {
 		return false, err
 	}
@@ -143,15 +141,13 @@ func (c *ShellCursor) wrapTimeoutErr(err error) error {
 	return err
 }
 
-func (c *ShellCursor) open() error {
+func (c *ShellCursor) open(ctx context.Context) error {
 	if c.opened {
 		return nil
 	}
 	if !c.eng.session.Connected() {
 		return fmt.Errorf("not connected to a MongoDB server (--nodb mode)")
 	}
-	ctx, cancel := c.opContext()
-	defer cancel()
 
 	coll := c.eng.session.SiblingDB(c.dbName).Collection(c.collName)
 
@@ -212,26 +208,44 @@ func (c *ShellCursor) Close() {
 	c.live.close()
 }
 
+func (c *ShellCursor) nextDocWithCtx(ctx context.Context) (bson.D, bool, error) {
+	if c.live.closed {
+		return nil, false, nil
+	}
+	if err := c.open(ctx); err != nil {
+		return nil, false, err
+	}
+	doc, ok, err := c.live.next(ctx)
+	return doc, ok, c.wrapTimeoutErr(err)
+}
+
+func (c *ShellCursor) hasMoreWithCtx(ctx context.Context) (bool, error) {
+	if c.live.closed {
+		return false, nil
+	}
+	if err := c.open(ctx); err != nil {
+		return false, err
+	}
+	more, err := c.live.hasNext(ctx)
+	return more, c.wrapTimeoutErr(err)
+}
+
 func (c *ShellCursor) nextDoc() (bson.D, bool, error) {
 	if c.live.closed {
 		return nil, false, nil
 	}
-	if err := c.open(); err != nil {
-		return nil, false, err
-	}
-	doc, ok, err := c.live.next(c.opContext)
-	return doc, ok, c.wrapTimeoutErr(err)
+	ctx, cancel := c.opContext()
+	defer cancel()
+	return c.nextDocWithCtx(ctx)
 }
 
 func (c *ShellCursor) hasMore() (bool, error) {
 	if c.live.closed {
 		return false, nil
 	}
-	if err := c.open(); err != nil {
-		return false, err
-	}
-	more, err := c.live.hasNext(c.opContext)
-	return more, c.wrapTimeoutErr(err)
+	ctx, cancel := c.opContext()
+	defer cancel()
+	return c.hasMoreWithCtx(ctx)
 }
 
 // countDocs counts matching documents server-side without consuming or advancing c.live.
@@ -261,7 +275,7 @@ func (c *ShellCursor) countDocs() (int64, error) {
 	if hasTerminalWriteStage(c.pipeline) {
 		var n int64
 		for {
-			_, ok, err := c.nextDoc()
+			_, ok, err := c.nextDocWithCtx(ctx)
 			if err != nil {
 				return 0, err
 			}
@@ -321,13 +335,19 @@ func hasTerminalWriteStage(pipeline bson.A) bool {
 }
 
 func (c *ShellCursor) NextBatch() ([]bson.D, bool, error) {
+	if c.live.closed {
+		return nil, false, nil
+	}
 	size := defaultBatchSize
 	if c.batchSize != nil && *c.batchSize > 0 {
 		size = int(*c.batchSize)
 	}
+	ctx, cancel := c.opContext()
+	defer cancel()
+
 	batch := make([]bson.D, 0, size)
 	for len(batch) < size {
-		doc, ok, err := c.nextDoc()
+		doc, ok, err := c.nextDocWithCtx(ctx)
 		if err != nil {
 			return nil, false, err
 		}
@@ -339,7 +359,7 @@ func (c *ShellCursor) NextBatch() ([]bson.D, bool, error) {
 	if len(batch) < size {
 		return batch, false, nil
 	}
-	more, err := c.hasMore()
+	more, err := c.hasMoreWithCtx(ctx)
 	if err != nil {
 		return batch, false, err
 	}
@@ -412,9 +432,11 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 	})
 	_ = obj.Set("pretty", func(call goja.FunctionCall) goja.Value { return obj })
 	_ = obj.Set("toArray", func(call goja.FunctionCall) goja.Value {
+		ctx, cancel := c.opContext()
+		defer cancel()
 		docs := []bson.D{}
 		for {
-			doc, ok, err := c.nextDoc()
+			doc, ok, err := c.nextDocWithCtx(ctx)
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
@@ -457,8 +479,10 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		if !ok {
 			panic(vm.NewTypeError("forEach argument must be a function"))
 		}
+		ctx, cancel := c.opContext()
+		defer cancel()
 		for {
-			doc, ok, err := c.nextDoc()
+			doc, ok, err := c.nextDocWithCtx(ctx)
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
@@ -480,9 +504,11 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		if !ok {
 			panic(vm.NewTypeError("map argument must be a function"))
 		}
+		ctx, cancel := c.opContext()
+		defer cancel()
 		results := []any{}
 		for {
-			doc, ok, err := c.nextDoc()
+			doc, ok, err := c.nextDocWithCtx(ctx)
 			if err != nil {
 				panic(vm.NewGoError(err))
 			}
@@ -612,11 +638,11 @@ func (sc *SQLCursor) opContext() (context.Context, context.CancelFunc) {
 	return sc.eng.session.OpContext()
 }
 
-func (sc *SQLCursor) probeTruncation() error {
+func (sc *SQLCursor) probeTruncation(ctx context.Context) error {
 	if sc.live.closed {
 		return nil
 	}
-	_, ok, err := sc.live.next(sc.opContext)
+	_, ok, err := sc.live.next(ctx)
 	if err != nil {
 		return err
 	}
@@ -627,14 +653,14 @@ func (sc *SQLCursor) probeTruncation() error {
 	return nil
 }
 
-func (sc *SQLCursor) nextDoc() (bson.D, bool, error) {
+func (sc *SQLCursor) nextDocWithCtx(ctx context.Context) (bson.D, bool, error) {
 	if sc.maxRows > 0 && sc.returned >= sc.maxRows {
-		if err := sc.probeTruncation(); err != nil {
+		if err := sc.probeTruncation(ctx); err != nil {
 			return nil, false, err
 		}
 		return nil, false, nil
 	}
-	doc, ok, err := sc.live.next(sc.opContext)
+	doc, ok, err := sc.live.next(ctx)
 	if err != nil {
 		return nil, false, err
 	}
@@ -651,22 +677,28 @@ func (sc *SQLCursor) nextDoc() (bson.D, bool, error) {
 	return doc, true, nil
 }
 
-func (sc *SQLCursor) hasMore() (bool, error) {
+func (sc *SQLCursor) hasMoreWithCtx(ctx context.Context) (bool, error) {
 	if sc.maxRows > 0 && sc.returned >= sc.maxRows {
-		if err := sc.probeTruncation(); err != nil {
+		if err := sc.probeTruncation(ctx); err != nil {
 			return false, err
 		}
 		return false, nil
 	}
-	return sc.live.hasNext(sc.opContext)
+	return sc.live.hasNext(ctx)
 }
 
-// NextPage fetches up to pageSize documents for interactive SQL pagination.
+// NextPage fetches up to pageSize documents for interactive SQL pagination using a single scoped context.
 func (sc *SQLCursor) NextPage() (docs []bson.D, startRow, endRow int64, hasMore bool, truncated bool, err error) {
 	startRow = sc.returned + 1
 	docs = make([]bson.D, 0, sc.pageSize)
+	if sc.live.closed && len(sc.emptyRow) == 0 {
+		return docs, startRow, sc.returned, false, sc.truncated, nil
+	}
+	ctx, cancel := sc.opContext()
+	defer cancel()
+
 	for len(docs) < sc.pageSize {
-		doc, ok, nerr := sc.nextDoc()
+		doc, ok, nerr := sc.nextDocWithCtx(ctx)
 		if nerr != nil {
 			return nil, startRow, sc.returned, false, sc.truncated, nerr
 		}
@@ -676,6 +708,6 @@ func (sc *SQLCursor) NextPage() (docs []bson.D, startRow, endRow int64, hasMore 
 		docs = append(docs, doc)
 	}
 	endRow = sc.returned
-	hasMore, err = sc.hasMore()
+	hasMore, err = sc.hasMoreWithCtx(ctx)
 	return docs, startRow, endRow, hasMore, sc.truncated, err
 }
