@@ -26,11 +26,11 @@ func compileInsert(stmt *InsertStmt) (*Plan, error) {
 	for _, row := range stmt.Rows {
 		doc := bson.D{}
 		for i, col := range stmt.Columns {
-			lit, ok := row[i].(*LiteralExpr)
-			if !ok {
-				return nil, fmt.Errorf("INSERT value for column %q must be a literal", col)
+			rawVal, err := evalInsertValue(row[i])
+			if err != nil {
+				return nil, fmt.Errorf("INSERT value for column %q: %w", col, err)
 			}
-			val := c.maybeCoerceObjectIDIn("INSERT", col, lit.Value)
+			val := c.maybeCoerceObjectIDIn("INSERT", col, rawVal)
 			doc = setNestedField(doc, col, val)
 		}
 		docs = append(docs, doc)
@@ -72,11 +72,11 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 	for _, row := range stmt.Rows {
 		rowMap := make(map[string]any, len(stmt.Columns))
 		for i, col := range stmt.Columns {
-			lit, ok := row[i].(*LiteralExpr)
-			if !ok {
-				return nil, fmt.Errorf("INSERT value for column %q must be a literal", col)
+			rawVal, err := evalInsertValue(row[i])
+			if err != nil {
+				return nil, fmt.Errorf("INSERT value for column %q: %w", col, err)
 			}
-			rowMap[col] = c.maybeCoerceObjectIDIn("INSERT", col, lit.Value)
+			rowMap[col] = c.maybeCoerceObjectIDIn("INSERT", col, rawVal)
 		}
 
 		filter := make(bson.D, 0, len(targetCols))
@@ -169,7 +169,36 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 		}
 
 		if needsPipeline {
-			isInsert := upsertIsInsertExpr(targetCols, targetSet)
+			if targetSet["_id"] {
+				// MongoDB's single pipelined updateOne({_id: x}, pipeline, {upsert: true})
+				// receives an identical {_id: x} document for both an existing _id-only
+				// document and a synthesized upsert seed. Emit an exact conflict-update
+				// plus InsertDoc so existing _id-only documents are never misclassified
+				// as fresh inserts.
+				insertDoc := bson.D{}
+				for _, col := range stmt.Columns {
+					insertDoc = setNestedField(insertDoc, col, rowMap[col])
+				}
+				conflictStage := bson.D{}
+				for _, e := range setDoc {
+					conflictStage = append(conflictStage, bson.E{Key: e.Key, Value: pipelineLiteral(e.Value)})
+				}
+				for _, e := range incDoc {
+					addExpr := bson.D{{Key: "$add", Value: bson.A{bson.D{{Key: "$ifNull", Value: bson.A{"$" + e.Key, int32(0)}}}, e.Value}}}
+					conflictStage = append(conflictStage, bson.E{Key: e.Key, Value: addExpr})
+				}
+				ops = append(ops, UpsertOp{
+					Filter:    filter,
+					Update:    bson.A{bson.D{{Key: "$set", Value: conflictStage}}},
+					InsertDoc: insertDoc,
+				})
+				continue
+			}
+
+			// Non-_id conflict targets can reliably detect fresh inserts because MongoDB
+			// omits _id from the synthesized upsert seed document while every existing
+			// document is guaranteed to contain _id.
+			isInsert := upsertIsInsertExpr()
 			stage := bson.D{}
 			for _, col := range stmt.Columns {
 				if targetSet[col] || hasPathOverlap(col, updatedFields) {
@@ -266,25 +295,31 @@ func compileUpsert(stmt *InsertStmt, insertCols map[string]bool) (*Plan, error) 
 	}, nil
 }
 
-func upsertIsInsertExpr(targetCols []string, targetSet map[string]bool) bson.D {
-	if !targetSet["_id"] {
-		return bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$type", Value: "$_id"}}, "missing"}}}
-	}
-	topKeys := make(map[string]bool, len(targetCols))
-	for _, col := range targetCols {
-		if dot := strings.IndexByte(col, '.'); dot > 0 {
-			topKeys[col[:dot]] = true
-		} else {
-			topKeys[col] = true
+func evalInsertValue(e Expr) (any, error) {
+	switch node := e.(type) {
+	case *LiteralExpr:
+		return node.Value, nil
+	case *ArithExpr:
+		lv, err := evalInsertValue(node.Left)
+		if err != nil {
+			return nil, err
 		}
+		rv, err := evalInsertValue(node.Right)
+		if err != nil {
+			return nil, err
+		}
+		res, ok := evalConstArith(node.Op, lv, rv)
+		if !ok {
+			return nil, fmt.Errorf("invalid constant arithmetic expression in VALUES")
+		}
+		return res, nil
+	default:
+		return nil, fmt.Errorf("must be a literal or constant expression")
 	}
-	return bson.D{{
-		Key: "$eq",
-		Value: bson.A{
-			bson.D{{Key: "$size", Value: bson.D{{Key: "$objectToArray", Value: "$$ROOT"}}}},
-			int32(len(topKeys)),
-		},
-	}}
+}
+
+func upsertIsInsertExpr() bson.D {
+	return bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$type", Value: "$_id"}}, "missing"}}}
 }
 
 func valuesEqual(a, b any) bool {

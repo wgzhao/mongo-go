@@ -31,9 +31,10 @@ type docIterator interface {
 
 // liveCursor manages single-document lookahead, decoding, and cleanup for a docIterator.
 type liveCursor struct {
-	iter   docIterator
-	closed bool
-	peeked *bson.D
+	iter    docIterator
+	closed  bool
+	peeked  *bson.D
+	onClose func()
 }
 
 func (lc *liveCursor) close() {
@@ -47,6 +48,9 @@ func (lc *liveCursor) close() {
 		_ = lc.iter.Close(ctx)
 		cancel()
 		lc.iter = nil
+	}
+	if lc.onClose != nil {
+		lc.onClose()
 	}
 }
 
@@ -108,23 +112,45 @@ type ShellCursor struct {
 }
 
 func newFindCursor(eng *Engine, dbName, collName string, filter, projection bson.D) *ShellCursor {
-	return &ShellCursor{
+	c := &ShellCursor{
 		eng:        eng,
 		dbName:     dbName,
 		collName:   collName,
 		filter:     filter,
 		projection: projection,
 	}
+	c.registerWithEngine()
+	return c
 }
 
 func newAggCursor(eng *Engine, dbName, collName string, pipeline bson.A) *ShellCursor {
-	return &ShellCursor{
+	c := &ShellCursor{
 		eng:      eng,
 		dbName:   dbName,
 		collName: collName,
 		isAgg:    true,
 		pipeline: pipeline,
 	}
+	c.registerWithEngine()
+	return c
+}
+
+func (c *ShellCursor) registerWithEngine() {
+	if c.eng == nil {
+		return
+	}
+	c.eng.trackCursor(c)
+	c.live.onClose = func() {
+		c.eng.untrackCursor(c)
+	}
+}
+
+// IsClosed reports whether the cursor has been closed or exhausted.
+func (c *ShellCursor) IsClosed() bool {
+	if c == nil {
+		return true
+	}
+	return c.live.closed
 }
 
 func (c *ShellCursor) opContext() (context.Context, context.CancelFunc) {
@@ -413,7 +439,11 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 	})
 	_ = obj.Set("hint", func(call goja.FunctionCall) goja.Value {
 		if len(call.Arguments) > 0 {
-			c.hintVal = bsonconv.JSToBSON(vm, call.Arguments[0])
+			val, err := bsonconv.JSToBSON(vm, call.Arguments[0])
+			if err != nil {
+				panic(vm.NewTypeError("hint(): %v", err))
+			}
+			c.hintVal = val
 		}
 		return obj
 	})
@@ -523,6 +553,13 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 			results = append(results, res)
 		}
 		return vm.ToValue(results)
+	})
+	_ = obj.Set("close", func(call goja.FunctionCall) goja.Value {
+		c.Close()
+		return goja.Undefined()
+	})
+	_ = obj.Set("isClosed", func(call goja.FunctionCall) goja.Value {
+		return vm.ToValue(c.IsClosed())
 	})
 	_ = obj.Set("explain", func(call goja.FunctionCall) goja.Value {
 		if !c.eng.session.Connected() {

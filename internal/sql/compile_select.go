@@ -846,25 +846,28 @@ func (c *compiler) appendGroupStages(plan *Plan) error {
 	explicitID := false
 	seenOut := make(map[string]bool, len(c.stmt.Columns))
 	synthesizeEmpty := len(c.stmt.GroupBy) == 0
-	if synthesizeEmpty && c.stmt.Having != nil {
-		emptyVals := make(map[string]any, len(aggList))
+	var emptyVals map[string]any
+	resolveEmpty := func(name string) string {
+		if mapped, ok := aliasToGroupField[name]; ok {
+			return mapped
+		}
+		if path, ok := groupKeyPath[exprKey(&IdentExpr{Name: name}, c.resolveField)]; ok {
+			return path
+		}
+		return name
+	}
+	if synthesizeEmpty {
+		emptyVals = make(map[string]any, len(aggList))
 		for _, spec := range aggList {
 			if spec.fn.Name == "COUNT" {
-				emptyVals[spec.field] = int64(0)
+				emptyVals[spec.field] = int32(0)
 			} else {
 				emptyVals[spec.field] = nil
 			}
 		}
-		resolveHaving := func(name string) string {
-			if mapped, ok := aliasToGroupField[name]; ok {
-				return mapped
-			}
-			if path, ok := groupKeyPath[exprKey(&IdentExpr{Name: name}, c.resolveField)]; ok {
-				return path
-			}
-			return name
+		if c.stmt.Having != nil {
+			synthesizeEmpty = c.evalEmptyHaving(c.stmt.Having, resolveEmpty, aggBySig, emptyVals)
 		}
-		synthesizeEmpty = c.evalEmptyHaving(c.stmt.Having, resolveHaving, aggBySig, emptyVals)
 	}
 	var emptyRow bson.D
 	for i, col := range c.stmt.Columns {
@@ -894,8 +897,8 @@ func (c *compiler) appendGroupStages(plan *Plan) error {
 		plan.Columns = append(plan.Columns, outName)
 		if synthesizeEmpty {
 			var emptyVal any
-			if fn, ok := col.Expr.(*FuncExpr); ok && fn.Name == "COUNT" {
-				emptyVal = int32(0)
+			if val, ok := c.evalEmptyAggExpr(col.Expr, resolveEmpty, aggBySig, emptyVals); ok {
+				emptyVal = val
 			}
 			emptyRow = append(emptyRow, bson.E{Key: outName, Value: emptyVal})
 		}

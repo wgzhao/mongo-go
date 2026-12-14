@@ -8,9 +8,11 @@ import (
 	"io"
 	"math"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 )
@@ -94,6 +96,16 @@ func normalizeRelaxedExtJSONDates(s string) string {
 	})
 }
 
+func marshalJSONFallback(v any, indentPrefix string) string {
+	if jb, err := json.MarshalIndent(v, indentPrefix, "  "); err == nil {
+		return string(jb)
+	}
+	if sb, err := json.Marshal(fmt.Sprintf("%v", v)); err == nil {
+		return string(sb)
+	}
+	return "null"
+}
+
 func formatExtJSON(v any, canonical bool) string {
 	switch val := v.(type) {
 	case []bson.D:
@@ -105,7 +117,8 @@ func formatExtJSON(v any, canonical bool) string {
 		for i, doc := range val {
 			b, err := bson.MarshalExtJSONIndent(doc, canonical, false, "  ", "  ")
 			if err != nil {
-				buf.WriteString("  " + fmt.Sprintf("%v", doc))
+				buf.WriteString("  ")
+				buf.WriteString(marshalJSONFallback(doc, "  "))
 			} else {
 				buf.WriteString("  ")
 				if !canonical {
@@ -133,10 +146,7 @@ func formatExtJSON(v any, canonical bool) string {
 		}
 		return string(b)
 	}
-	if jb, jerr := json.MarshalIndent(v, "", "  "); jerr == nil {
-		return string(jb)
-	}
-	return fmt.Sprintf("%v", v)
+	return marshalJSONFallback(v, "")
 }
 
 // JSONStreamWriter streams BSON documents as a valid Extended JSON array in O(1) memory.
@@ -153,6 +163,10 @@ func NewJSONStreamWriter(w io.Writer, canonical bool) *JSONStreamWriter {
 
 // Write emits a single BSON document into the JSON array.
 func (jw *JSONStreamWriter) Write(doc bson.D) error {
+	b, err := bson.MarshalExtJSONIndent(doc, jw.canonical, false, "  ", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal extended JSON: %w", err)
+	}
 	if jw.count == 0 {
 		if _, err := io.WriteString(jw.w, "[\n"); err != nil {
 			return err
@@ -162,23 +176,16 @@ func (jw *JSONStreamWriter) Write(doc bson.D) error {
 			return err
 		}
 	}
-	b, err := bson.MarshalExtJSONIndent(doc, jw.canonical, false, "  ", "  ")
-	if err != nil {
-		if _, werr := fmt.Fprintf(jw.w, "  %v", doc); werr != nil {
+	if _, werr := io.WriteString(jw.w, "  "); werr != nil {
+		return werr
+	}
+	if !jw.canonical {
+		if _, werr := io.WriteString(jw.w, normalizeRelaxedExtJSONDates(string(b))); werr != nil {
 			return werr
 		}
 	} else {
-		if _, werr := io.WriteString(jw.w, "  "); werr != nil {
+		if _, werr := jw.w.Write(b); werr != nil {
 			return werr
-		}
-		if !jw.canonical {
-			if _, werr := io.WriteString(jw.w, normalizeRelaxedExtJSONDates(string(b))); werr != nil {
-				return werr
-			}
-		} else {
-			if _, werr := jw.w.Write(b); werr != nil {
-				return werr
-			}
 		}
 	}
 	jw.count++
@@ -288,17 +295,9 @@ func (f *Formatter) writePretty(buf *bytes.Buffer, v any, indent int) {
 	case bson.D:
 		f.writeDoc(buf, val, indent)
 	case bson.M:
-		doc := make(bson.D, 0, len(val))
-		for k, mv := range val {
-			doc = append(doc, bson.E{Key: k, Value: mv})
-		}
-		f.writeDoc(buf, doc, indent)
+		f.writeDoc(buf, sortedMapToDoc(val), indent)
 	case map[string]any:
-		doc := make(bson.D, 0, len(val))
-		for k, mv := range val {
-			doc = append(doc, bson.E{Key: k, Value: mv})
-		}
-		f.writeDoc(buf, doc, indent)
+		f.writeDoc(buf, sortedMapToDoc(val), indent)
 	case bson.A:
 		f.writeArray(buf, []any(val), indent)
 	case []any:
@@ -362,7 +361,7 @@ func (f *Formatter) writeArray(buf *bytes.Buffer, arr []any, indent int) {
 			}
 		}
 		tmp.WriteString(" ]")
-		if tmp.Len() <= 80 {
+		if visibleWidth(tmp.String()) <= 80 {
 			buf.Write(tmp.Bytes())
 			return
 		}
@@ -381,6 +380,40 @@ func (f *Formatter) writeArray(buf *bytes.Buffer, arr []any, indent int) {
 	}
 	buf.WriteString(pad)
 	buf.WriteByte(']')
+}
+
+func sortedMapToDoc(m map[string]any) bson.D {
+	doc := make(bson.D, 0, len(m))
+	for k, mv := range m {
+		doc = append(doc, bson.E{Key: k, Value: mv})
+	}
+	sort.Slice(doc, func(i, j int) bool { return doc[i].Key < doc[j].Key })
+	return doc
+}
+
+// visibleWidth computes terminal display width while ignoring ANSI CSI escape sequences.
+func visibleWidth(s string) int {
+	w := 0
+	for i := 0; i < len(s); {
+		if s[i] == '\x1b' && i+1 < len(s) && s[i+1] == '[' {
+			i += 2
+			for i < len(s) && !(s[i] >= 0x40 && s[i] <= 0x7E) {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if isWideRune(r) {
+			w += 2
+		} else {
+			w++
+		}
+	}
+	return w
 }
 
 func allPrimitives(arr []any) bool {

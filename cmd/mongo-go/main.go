@@ -112,13 +112,9 @@ func run() int {
 		}
 	}
 
-	for _, path := range opts.Files {
-		if err := eng.EvalFile(path); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			return 1
-		}
-		if eng.ExitCode() != 0 {
-			return eng.ExitCode()
+	if len(opts.Files) > 0 {
+		if code, ok := evalFilesTo(eng, opts.Files, os.Stderr); ok {
+			return code
 		}
 	}
 	if len(opts.Eval) > 0 || len(opts.Files) > 0 {
@@ -144,6 +140,19 @@ func isTerminal(f *os.File) bool {
 	return (fi.Mode() & os.ModeCharDevice) != 0
 }
 
+func evalFilesTo(eng *engine.Engine, files []string, stderr io.Writer) (int, bool) {
+	for _, path := range files {
+		if err := eng.EvalFile(path); err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1, true
+		}
+		if eng.ExitRequested() {
+			return eng.ExitCode(), true
+		}
+	}
+	return eng.ExitCode(), false
+}
+
 func evalStdin(r io.Reader, eng *engine.Engine) int {
 	return evalStdinTo(r, eng, os.Stderr)
 }
@@ -166,6 +175,10 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 		default:
 			if c, ok := r.(io.Closer); ok {
 				_ = c.Close()
+				select {
+				case <-readerDone:
+				case <-time.After(100 * time.Millisecond):
+				}
 			}
 		}
 	}()

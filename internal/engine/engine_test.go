@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,10 +12,13 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/output"
+	"github.com/wgzhao/mongo-go/internal/sql"
 )
 
 func TestIsIncomplete(t *testing.T) {
@@ -1150,4 +1154,370 @@ func TestEngineOutputAndErrOutDecoupling(t *testing.T) {
 	if !strings.Contains(errBuf.String(), "Warning: slow query (") {
 		t.Fatalf("expected slow query warning on injected errOut, got:\n%s", errBuf.String())
 	}
+}
+
+func TestCursorTrackingCloseAndEngineClose(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+
+	// 1. JS cursor.close() and cursor.isClosed() release underlying iterator and untrack cursor.
+	iter1 := &sliceDocIterator{docs: makeTestDocs(5)}
+	cur1 := newFindCursor(eng, "test", "users", bson.D{}, nil)
+	cur1.opened = true
+	cur1.live.iter = iter1
+	_ = eng.vm.Set("c1", cur1.toJSObject(eng.vm))
+
+	if _, err := eng.Eval(`
+		if (c1.isClosed()) { throw new Error("c1 should start open"); }
+		c1.next();
+		c1.close();
+		if (!c1.isClosed()) { throw new Error("c1 should be closed after close()"); }
+		if (c1.hasNext()) { throw new Error("closed cursor should not have next"); }
+	`); err != nil {
+		t.Fatalf("cursor.close()/isClosed() check failed: %v", err)
+	}
+	if !iter1.closed {
+		t.Fatal("expected underlying iterator to be closed by JS close()")
+	}
+	if _, tracked := eng.openCursors[cur1]; tracked {
+		t.Fatal("expected closed cursor to be untracked from eng.openCursors")
+	}
+
+	// 2. Drained cursor automatically untracks itself on exhaustion.
+	iter2 := &sliceDocIterator{docs: makeTestDocs(2)}
+	cur2 := newFindCursor(eng, "test", "users", bson.D{}, nil)
+	cur2.opened = true
+	cur2.live.iter = iter2
+	_ = eng.vm.Set("c2", cur2.toJSObject(eng.vm))
+	if _, err := eng.Eval(`c2.toArray(); if (!c2.isClosed()) { throw new Error("drained cursor should report closed"); }`); err != nil {
+		t.Fatalf("drained cursor check failed: %v", err)
+	}
+	if _, tracked := eng.openCursors[cur2]; tracked {
+		t.Fatal("expected exhausted cursor to be untracked from eng.openCursors")
+	}
+
+	// 3. Undrained JS cursor is closed by Engine.Close(), and collCache is cleared.
+	if _, err := eng.Eval(`db.users.getName()`); err != nil {
+		t.Fatalf("populate collCache: %v", err)
+	}
+	if len(eng.collCache) == 0 {
+		t.Fatal("expected collCache to be populated")
+	}
+	iter3 := &sliceDocIterator{docs: makeTestDocs(10)}
+	cur3 := newFindCursor(eng, "test", "users", bson.D{}, nil)
+	cur3.opened = true
+	cur3.live.iter = iter3
+	_ = eng.vm.Set("c3", cur3.toJSObject(eng.vm))
+	if _, err := eng.Eval(`c3.next()`); err != nil {
+		t.Fatalf("c3.next(): %v", err)
+	}
+	if iter3.closed {
+		t.Fatal("expected c3 to remain open before Engine.Close()")
+	}
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Engine.Close(): %v", err)
+	}
+	if !iter3.closed || !cur3.IsClosed() {
+		t.Fatal("expected Engine.Close() to close tracked undrained JS cursor")
+	}
+	if len(eng.openCursors) != 0 {
+		t.Fatalf("expected openCursors empty after Close(), got %d", len(eng.openCursors))
+	}
+	if len(eng.collCache) != 0 {
+		t.Fatalf("expected collCache cleared after Close(), got %d", len(eng.collCache))
+	}
+}
+
+func TestCircularJSObjectSafeInEngine(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+	defer eng.Close()
+
+	// Returning a circular JS object to REPL printer must return an error, not panic.
+	if _, err := eng.Eval(`var cyc = { a: 1 }; cyc.self = cyc; cyc`); err == nil || !strings.Contains(err.Error(), "circular reference") {
+		t.Fatalf("expected circular reference error from Eval, got %v", err)
+	}
+
+	// printjson and collection methods throw catchable JS TypeErrors on circular input.
+	if _, err := eng.Eval(`
+		var caught = 0;
+		try { printjson(cyc); } catch (e) { if (String(e).indexOf("circular") >= 0) caught++; }
+		try { db.users.find(cyc); } catch (e) { if (String(e).indexOf("circular") >= 0) caught++; }
+		try { db.users.aggregate([cyc]); } catch (e) { if (String(e).indexOf("circular") >= 0) caught++; }
+		if (caught !== 3) { throw new Error("expected 3 caught circular errors, got " + caught); }
+	`); err != nil {
+		t.Fatalf("JS circular error catch test failed: %v", err)
+	}
+}
+
+func TestCollStatsFlattenAndIndexHelpers(t *testing.T) {
+	// 1. flattenCollStats flattens nested storageStats from $collStats while keeping ns/ok.
+	raw := bson.D{
+		{Key: "ns", Value: "app.orders"},
+		{Key: "host", Value: "localhost:27017"},
+		{Key: "storageStats", Value: bson.D{
+			{Key: "size", Value: int64(512)},
+			{Key: "storageSize", Value: int64(4096)},
+			{Key: "totalIndexSize", Value: int64(8192)},
+			{Key: "totalSize", Value: int64(12288)},
+			{Key: "capped", Value: false},
+		}},
+	}
+	flat := flattenCollStats(raw)
+	if docField(flat, "ns") != "app.orders" ||
+		docField(flat, "size") != int64(512) ||
+		docField(flat, "storageSize") != int64(4096) ||
+		docField(flat, "totalIndexSize") != int64(8192) ||
+		docField(flat, "totalSize") != int64(12288) ||
+		docField(flat, "capped") != false ||
+		docField(flat, "ok") != int32(1) {
+		t.Fatalf("unexpected flattened collStats: %#v", flat)
+	}
+
+	// 2. applyIndexOpts accepts int32, int64, and float64 expireAfterSeconds (and ignores out-of-range values).
+	for _, tc := range []struct {
+		val  any
+		want int32
+	}{
+		{int32(60), 60},
+		{int64(3600), 3600},
+		{float64(7200), 7200},
+	} {
+		ib := options.Index()
+		applyIndexOpts(ib, bson.D{{Key: "expireAfterSeconds", Value: tc.val}})
+		var resolved options.IndexOptions
+		for _, fn := range ib.List() {
+			if err := fn(&resolved); err != nil {
+				t.Fatalf("apply index opt (%T): %v", tc.val, err)
+			}
+		}
+		if resolved.ExpireAfterSeconds == nil || *resolved.ExpireAfterSeconds != tc.want {
+			t.Fatalf("expireAfterSeconds(%T=%v) = %v, want %d", tc.val, tc.val, resolved.ExpireAfterSeconds, tc.want)
+		}
+	}
+	ibOverflow := options.Index()
+	applyIndexOpts(ibOverflow, bson.D{{Key: "expireAfterSeconds", Value: int64(1 << 40)}})
+	var resolvedOverflow options.IndexOptions
+	for _, fn := range ibOverflow.List() {
+		_ = fn(&resolvedOverflow)
+	}
+	if resolvedOverflow.ExpireAfterSeconds != nil {
+		t.Fatalf("expected out-of-range expireAfterSeconds to be ignored, got %d", *resolvedOverflow.ExpireAfterSeconds)
+	}
+
+	// 3. parseDropIndexArg accepts string index names and key-spec documents.
+	opts, _, _ := config.Parse([]string{"--nodb"})
+	sess, _ := client.Connect(context.Background(), opts)
+	eng := New(sess, output.New(&bytes.Buffer{}, "", false))
+	defer eng.Close()
+
+	strArg, _ := eng.vm.RunString(`"idx_email"`)
+	name, spec, err := parseDropIndexArg(eng.vm, strArg)
+	if err != nil || name != "idx_email" || len(spec) != 0 {
+		t.Fatalf("parseDropIndexArg(string) = (%q, %#v, %v)", name, spec, err)
+	}
+
+	docArg, _ := eng.vm.RunString(`({ email: 1, createdAt: -1 })`)
+	name, spec, err = parseDropIndexArg(eng.vm, docArg)
+	if err != nil || name != "" || len(spec) != 2 || spec[0].Key != "email" || spec[1].Key != "createdAt" {
+		t.Fatalf("parseDropIndexArg(doc) = (%q, %#v, %v)", name, spec, err)
+	}
+
+	emptyDocArg, _ := eng.vm.RunString(`({})`)
+	if _, _, err := parseDropIndexArg(eng.vm, emptyDocArg); err == nil {
+		t.Fatal("expected error for empty dropIndex key spec")
+	}
+
+	// 4. flattenCollStats fills consistent zero defaults when storageStats is absent/partial,
+	// and defaultCollStats builds a canonical zero-value stats doc for nonexistent namespaces.
+	partial := flattenCollStats(bson.D{
+		{Key: "ns", Value: "app.empty"},
+		{Key: "storageStats", Value: bson.D{
+			{Key: "storageSize", Value: int64(4096)},
+			{Key: "totalIndexSize", Value: int64(2048)},
+		}},
+	})
+	if docField(partial, "size") != int64(0) ||
+		docField(partial, "count") != int64(0) ||
+		docField(partial, "storageSize") != int64(4096) ||
+		docField(partial, "totalIndexSize") != int64(2048) ||
+		docField(partial, "totalSize") != int64(6144) ||
+		docField(partial, "capped") != false ||
+		docField(partial, "nindexes") != int64(0) ||
+		docField(partial, "ok") != int32(1) {
+		t.Fatalf("unexpected partial flattened collStats: %#v", partial)
+	}
+	if idxSizes, ok := docField(partial, "indexSizes").(bson.D); !ok || len(idxSizes) != 0 {
+		t.Fatalf("expected empty bson.D indexSizes default, got %#v", docField(partial, "indexSizes"))
+	}
+
+	missing := defaultCollStats("app.nonexistent")
+	if docField(missing, "ns") != "app.nonexistent" ||
+		docField(missing, "size") != int64(0) ||
+		docField(missing, "count") != int64(0) ||
+		docField(missing, "storageSize") != int64(0) ||
+		docField(missing, "totalIndexSize") != int64(0) ||
+		docField(missing, "totalSize") != int64(0) ||
+		docField(missing, "capped") != false ||
+		docField(missing, "nindexes") != int64(0) ||
+		docField(missing, "ok") != int32(1) {
+		t.Fatalf("unexpected defaultCollStats: %#v", missing)
+	}
+
+	// 5. isNamespaceNotFound detects MongoDB NamespaceNotFound errors (code 26 / name) including wrapped ones.
+	if !isNamespaceNotFound(mongo.CommandError{Code: 26, Message: "ns not found"}) {
+		t.Fatal("expected code 26 CommandError to be detected as NamespaceNotFound")
+	}
+	if !isNamespaceNotFound(mongo.CommandError{Name: "NamespaceNotFound"}) {
+		t.Fatal("expected Name=NamespaceNotFound CommandError to be detected")
+	}
+	if !isNamespaceNotFound(fmt.Errorf("aggregate failed: %w", mongo.CommandError{Code: 26})) {
+		t.Fatal("expected wrapped code 26 CommandError to be detected")
+	}
+	if isNamespaceNotFound(mongo.CommandError{Code: 13, Name: "Unauthorized"}) {
+		t.Fatal("Unauthorized must not be treated as NamespaceNotFound")
+	}
+	if isNamespaceNotFound(errors.New("network timeout")) || isNamespaceNotFound(nil) {
+		t.Fatal("non-NamespaceNotFound error must return false")
+	}
+}
+
+type fakeUpsertColl struct {
+	updateCalls int
+	insertCalls int
+	updateFn    func(call int, filter any, update any, opts ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error)
+	insertFn    func(call int, doc any) (*mongo.InsertOneResult, error)
+}
+
+func (f *fakeUpsertColl) UpdateOne(_ context.Context, filter any, update any, opts ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+	f.updateCalls++
+	return f.updateFn(f.updateCalls, filter, update, opts...)
+}
+
+func (f *fakeUpsertColl) InsertOne(_ context.Context, doc any, _ ...options.Lister[options.InsertOneOptions]) (*mongo.InsertOneResult, error) {
+	f.insertCalls++
+	return f.insertFn(f.insertCalls, doc)
+}
+
+func TestExecuteSingleUpsertDuplicateKeyHandling(t *testing.T) {
+	dupEmailErr := mongo.WriteException{
+		WriteErrors: mongo.WriteErrors{{Code: 11000, Message: "E11000 duplicate key error index: db.users.$email_1 dup key: { email: \"a@b.com\" }"}},
+	}
+	dupIDErr := mongo.WriteException{
+		WriteErrors: mongo.WriteErrors{{Code: 11000, Message: "E11000 duplicate key error index: db.users.$_id_ dup key: { _id: 1 }"}},
+	}
+	op := sql.UpsertOp{
+		Filter:    bson.D{{Key: "_id", Value: int64(2)}},
+		Update:    bson.D{{Key: "$set", Value: bson.D{{Key: "email", Value: "a@b.com"}}}},
+		InsertDoc: bson.D{{Key: "_id", Value: int64(2)}, {Key: "email", Value: "a@b.com"}},
+	}
+
+	t.Run("other unique index conflict returns original duplicate key error", func(t *testing.T) {
+		coll := &fakeUpsertColl{
+			updateFn: func(call int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				// Both initial update and retry update match 0 docs because _id=2 doesn't exist;
+				// the duplicate key came from unique index on email.
+				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return nil, dupEmailErr
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, op)
+		if res != nil || err == nil || !mongo.IsDuplicateKeyError(err) || err.Error() != dupEmailErr.Error() {
+			t.Fatalf("expected original dupEmailErr, got res=%#v err=%v", res, err)
+		}
+		if coll.updateCalls != 2 || coll.insertCalls != 1 {
+			t.Fatalf("unexpected call counts: updates=%d inserts=%d", coll.updateCalls, coll.insertCalls)
+		}
+	})
+
+	t.Run("composite conflict target (_id, slug) duplicate _id returns original error", func(t *testing.T) {
+		compOp := sql.UpsertOp{
+			Filter:    bson.D{{Key: "_id", Value: int64(1)}, {Key: "slug", Value: "new-slug"}},
+			Update:    bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "updated"}}}},
+			InsertDoc: bson.D{{Key: "_id", Value: int64(1)}, {Key: "slug", Value: "new-slug"}, {Key: "name", Value: "updated"}},
+		}
+		coll := &fakeUpsertColl{
+			updateFn: func(_ int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return nil, dupIDErr
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, compOp)
+		if res != nil || err == nil || !mongo.IsDuplicateKeyError(err) || err.Error() != dupIDErr.Error() {
+			t.Fatalf("expected original dupIDErr for composite conflict target mismatch, got res=%#v err=%v", res, err)
+		}
+	})
+
+	t.Run("concurrent race on target _id converges when retry matches", func(t *testing.T) {
+		coll := &fakeUpsertColl{
+			updateFn: func(call int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				if call == 1 {
+					return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+				}
+				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 1, ModifiedCount: 1}, nil
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return nil, dupIDErr
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, op)
+		if err != nil || res == nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+			t.Fatalf("expected converged retry result, got res=%#v err=%v", res, err)
+		}
+	})
+
+	t.Run("retry update error is propagated", func(t *testing.T) {
+		retryBoom := errors.New("write concern failed")
+		coll := &fakeUpsertColl{
+			updateFn: func(call int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				if call == 1 {
+					return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+				}
+				return nil, retryBoom
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return nil, dupIDErr
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, op)
+		if res != nil || !errors.Is(err, retryBoom) {
+			t.Fatalf("expected retryBoom, got res=%#v err=%v", res, err)
+		}
+	})
+
+	t.Run("fresh insert synthesizes upserted result", func(t *testing.T) {
+		coll := &fakeUpsertColl{
+			updateFn: func(_ int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return &mongo.InsertOneResult{Acknowledged: true, InsertedID: int64(2)}, nil
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, op)
+		if err != nil || res == nil || res.UpsertedCount != 1 || res.UpsertedID != int64(2) {
+			t.Fatalf("expected upserted result, got res=%#v err=%v", res, err)
+		}
+	})
 }

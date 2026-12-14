@@ -1,6 +1,7 @@
 package bsonconv
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/dop251/goja"
@@ -158,5 +159,62 @@ func TestBSONToJSRegexSafety(t *testing.T) {
 		if pwned != nil && !goja.IsUndefined(pwned) {
 			t.Fatalf("JS code injection executed for regex %+v: pwned=%v", p, pwned)
 		}
+	}
+}
+
+func TestJSToBSONCycleDetection(t *testing.T) {
+	vm := goja.New()
+	RegisterHelpers(vm)
+
+	// 1. Self-referencing object returns ErrCircularReference.
+	vObj, err := vm.RunString(`(function(){ var a = { x: 1 }; a.self = a; return a; })()`)
+	if err != nil {
+		t.Fatalf("RunString self-ref object: %v", err)
+	}
+	if _, err := JSToBSON(vm, vObj); !errors.Is(err, ErrCircularReference) {
+		t.Fatalf("expected ErrCircularReference for self-ref object, got %v", err)
+	}
+	if _, err := JSToDoc(vm, vObj); !errors.Is(err, ErrCircularReference) {
+		t.Fatalf("expected ErrCircularReference from JSToDoc, got %v", err)
+	}
+
+	// 2. Self-referencing array returns ErrCircularReference.
+	vArr, err := vm.RunString(`(function(){ var a = [1]; a.push(a); return a; })()`)
+	if err != nil {
+		t.Fatalf("RunString self-ref array: %v", err)
+	}
+	if _, err := JSToBSON(vm, vArr); !errors.Is(err, ErrCircularReference) {
+		t.Fatalf("expected ErrCircularReference for self-ref array, got %v", err)
+	}
+
+	// 3. Mutual cycle returns ErrCircularReference.
+	vMut, err := vm.RunString(`(function(){ var a = {}; var b = { a: a }; a.b = b; return a; })()`)
+	if err != nil {
+		t.Fatalf("RunString mutual cycle: %v", err)
+	}
+	if _, err := JSToBSON(vm, vMut); !errors.Is(err, ErrCircularReference) {
+		t.Fatalf("expected ErrCircularReference for mutual cycle, got %v", err)
+	}
+
+	// 4. Shared non-circular DAG reference MUST succeed.
+	vDAG, err := vm.RunString(`(function(){ var s = { k: 42 }; return { left: s, right: s, list: [s, s] }; })()`)
+	if err != nil {
+		t.Fatalf("RunString DAG: %v", err)
+	}
+	doc, err := JSToDoc(vm, vDAG)
+	if err != nil {
+		t.Fatalf("expected DAG to convert cleanly, got %v", err)
+	}
+	if len(doc) != 3 {
+		t.Fatalf("expected 3 fields in DAG doc, got %d", len(doc))
+	}
+
+	// 5. ObjectId.isValid on circular object returns false without panicking.
+	vValid, err := vm.RunString(`(function(){ var a = {}; a.self = a; return ObjectId.isValid(a); })()`)
+	if err != nil {
+		t.Fatalf("RunString ObjectId.isValid(circular): %v", err)
+	}
+	if vValid.ToBoolean() {
+		t.Fatal("expected ObjectId.isValid(circular) == false")
 	}
 }

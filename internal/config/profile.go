@@ -172,8 +172,8 @@ func ProfileFromOptions(o *Options) Profile {
 	if o.Timeout > 0 && o.Timeout != 30*time.Second {
 		p.Timeout = o.Timeout.String()
 	}
-	if o.ConnTimout > 0 && o.ConnTimout != 10*time.Second {
-		p.ConnectTimeout = o.ConnTimout.String()
+	if o.ConnTimeout > 0 && o.ConnTimeout != 10*time.Second {
+		p.ConnectTimeout = o.ConnTimeout.String()
 	}
 	if o.SlowQuery > 0 {
 		p.SlowQuery = o.SlowQuery.String()
@@ -200,7 +200,7 @@ func (p Profile) RedactedSummary() string {
 	}
 	u := &url.URL{
 		Scheme: "mongodb",
-		Host:   fmt.Sprintf("%s:%d", host, port),
+		Host:   formatHostPort(host, port),
 		Path:   "/" + db,
 	}
 	if p.Username != "" {

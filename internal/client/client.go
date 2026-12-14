@@ -53,7 +53,7 @@ func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 		return nil, fmt.Errorf("failed to create MongoDB client: %w", err)
 	}
 
-	pingCtx, cancel := context.WithTimeout(ctx, opts.ConnTimout)
+	pingCtx, cancel := context.WithTimeout(ctx, opts.ConnTimeout)
 	defer cancel()
 	if err := mc.Ping(pingCtx, readpref.Primary()); err != nil {
 		if err2 := mc.Ping(pingCtx, readpref.SecondaryPreferred()); err2 != nil {
@@ -77,8 +77,8 @@ func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 func buildClientOptions(opts *config.Options) (*options.ClientOptions, error) {
 	clientOpts := options.Client().
 		ApplyURI(opts.URI).
-		SetConnectTimeout(opts.ConnTimout).
-		SetServerSelectionTimeout(opts.ConnTimout)
+		SetConnectTimeout(opts.ConnTimeout).
+		SetServerSelectionTimeout(opts.ConnTimeout)
 
 	if opts.DirectConnection != nil {
 		clientOpts.SetDirect(*opts.DirectConnection)

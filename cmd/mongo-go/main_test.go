@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -235,5 +237,43 @@ func TestHandleProfileActions(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `Deleted profile "prod"`) {
 		t.Fatalf("unexpected delete output: %q", out.String())
+	}
+}
+
+func TestEvalFilesStopsOnQuitZero(t *testing.T) {
+	dir := t.TempDir()
+	f1 := filepath.Join(dir, "first.js")
+	f2 := filepath.Join(dir, "second.js")
+	if err := os.WriteFile(f1, []byte("print('FIRST');\nquit(0);\n"), 0600); err != nil {
+		t.Fatalf("WriteFile f1: %v", err)
+	}
+	if err := os.WriteFile(f2, []byte("print('SECOND_SHOULD_NOT_RUN');\n"), 0600); err != nil {
+		t.Fatalf("WriteFile f2: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	eng := newTestNoDBEngine(t, &out)
+	defer eng.Close()
+
+	code, exited := evalFilesTo(eng, []string{f1, f2}, &errOut)
+	if !exited || code != 0 {
+		t.Fatalf("expected exited=true code=0 on quit(0), got exited=%v code=%d stderr=%q", exited, code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "FIRST") || strings.Contains(out.String(), "SECOND_SHOULD_NOT_RUN") {
+		t.Fatalf("quit(0) in first.js must stop execution of second.js; output:\n%s", out.String())
+	}
+
+	// Non-zero quit(3) also stops subsequent files and propagates exit code 3.
+	f3 := filepath.Join(dir, "exit3.js")
+	if err := os.WriteFile(f3, []byte("exit(3);\n"), 0600); err != nil {
+		t.Fatalf("WriteFile f3: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	eng2 := newTestNoDBEngine(t, &out)
+	defer eng2.Close()
+	code2, exited2 := evalFilesTo(eng2, []string{f3, f2}, &errOut)
+	if !exited2 || code2 != 3 || strings.Contains(out.String(), "SECOND_SHOULD_NOT_RUN") {
+		t.Fatalf("expected exited=true code=3 without running f2; got exited=%v code=%d out=%q", exited2, code2, out.String())
 	}
 }

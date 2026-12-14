@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/wgzhao/mongo-go/internal/bsonutil"
 )
 
 // ParseStmt parses a SQL SELECT, WITH ... SELECT, INSERT, UPDATE, or DELETE statement (with optional EXPLAIN).
@@ -345,7 +347,7 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 		p.advance()
 		var row []Expr
 		for {
-			val, err := p.parsePrimaryExpr()
+			val, err := p.parseValueExpr()
 			if err != nil {
 				return nil, err
 			}
@@ -1089,7 +1091,7 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 					return nil, fmt.Errorf("expected ')' in ISODate(), got %q", p.cur().lit)
 				}
 				p.advance()
-				t, err := parseISODate(raw)
+				t, err := bsonutil.ParseISODate(raw)
 				if err != nil {
 					return nil, fmt.Errorf("invalid ISODate %q: %w", raw, err)
 				}
@@ -1178,19 +1180,4 @@ func (p *parser) parseCaseExpr() (*CaseExpr, error) {
 		return nil, err
 	}
 	return ce, nil
-}
-
-func parseISODate(s string) (time.Time, error) {
-	for _, layout := range []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02T15:04:05",
-		"2006-01-02 15:04:05",
-		"2006-01-02",
-	} {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t.UTC(), nil
-		}
-	}
-	return time.Time{}, fmt.Errorf("unrecognized ISO-8601 date format")
 }

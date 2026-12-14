@@ -297,6 +297,28 @@ func filterInputRune(r rune) (rune, bool) {
 	}
 }
 
+func startInterruptHandler(sigCh <-chan os.Signal, session *client.Session, errOut io.Writer) func() {
+	done := make(chan struct{})
+	exited := make(chan struct{})
+	go func() {
+		defer close(exited)
+		for {
+			select {
+			case <-done:
+				return
+			case <-sigCh:
+				if session.CancelActiveOp() {
+					fmt.Fprintln(errOut, "\nOperation cancelled.")
+				}
+			}
+		}
+	}()
+	return func() {
+		close(done)
+		<-exited
+	}
+}
+
 func Run(session *client.Session, eng *engine.Engine) error {
 	histFile := ""
 	if home, err := os.UserHomeDir(); err == nil {
@@ -326,13 +348,10 @@ func Run(session *client.Session, eng *engine.Engine) error {
 	// Ctrl+C during an active database operation cancels only that operation.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
-	defer signal.Stop(sigCh)
-	go func() {
-		for range sigCh {
-			if session.CancelActiveOp() {
-				fmt.Fprintln(os.Stderr, "\nOperation cancelled.")
-			}
-		}
+	stopSig := startInterruptHandler(sigCh, session, os.Stderr)
+	defer func() {
+		signal.Stop(sigCh)
+		stopSig()
 	}()
 
 	var buf strings.Builder

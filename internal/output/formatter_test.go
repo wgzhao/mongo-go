@@ -2,6 +2,7 @@ package output
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -70,5 +71,63 @@ func TestRelaxedEJSONDateMilliseconds(t *testing.T) {
 	canonical := New(&buf, "canonical", false).Format(doc)
 	if !strings.Contains(canonical, `"$numberLong"`) {
 		t.Fatalf("expected canonical $date with $numberLong, got:\n%s", canonical)
+	}
+}
+
+func TestPrettyDeterministicMapOrder(t *testing.T) {
+	f := New(&bytes.Buffer{}, "", false)
+	m1 := bson.M{"zeta": 1, "alpha": 2, "mid": 3, "beta": 4}
+	m2 := map[string]any{"zeta": 1, "alpha": 2, "mid": 3, "beta": 4}
+	want := "{\n  alpha: 2,\n  beta: 4,\n  mid: 3,\n  zeta: 1\n}"
+	for i := 0; i < 20; i++ {
+		if got := f.Format(m1); got != want {
+			t.Fatalf("bson.M non-deterministic output:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+		if got := f.Format(m2); got != want {
+			t.Fatalf("map[string]any non-deterministic output:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+	}
+}
+
+func TestExtJSONSafetyAndStreamError(t *testing.T) {
+	ef := New(&bytes.Buffer{}, "relaxed", false)
+
+	// Unmarshalable values in formatExtJSON must still yield valid JSON (never raw %v).
+	unmarshalable := func() {}
+	outScalar := ef.Format(unmarshalable)
+	if !json.Valid([]byte(outScalar)) {
+		t.Fatalf("formatExtJSON produced invalid JSON for func value: %q", outScalar)
+	}
+	outSlice := ef.Format([]bson.D{{{Key: "bad", Value: unmarshalable}}})
+	if !json.Valid([]byte(outSlice)) {
+		t.Fatalf("formatExtJSON produced invalid JSON for []bson.D with unmarshalable field: %q", outSlice)
+	}
+
+	// JSONStreamWriter.Write must return an error on marshal failure without corrupting output.
+	var streamBuf bytes.Buffer
+	jw := NewJSONStreamWriter(&streamBuf, false)
+	if err := jw.Write(bson.D{{Key: "ok", Value: int32(1)}}); err != nil {
+		t.Fatalf("valid doc Write failed: %v", err)
+	}
+	beforeErr := streamBuf.String()
+	if err := jw.Write(bson.D{{Key: "bad", Value: unmarshalable}}); err == nil {
+		t.Fatal("expected error when streaming unmarshalable BSON document")
+	}
+	if streamBuf.String() != beforeErr {
+		t.Fatalf("failed Write mutated stream buffer:\nbefore: %q\nafter:  %q", beforeErr, streamBuf.String())
+	}
+}
+
+func TestWriteArrayVisibleWidthWithANSI(t *testing.T) {
+	// 6 short strings: visible length is "[ 'alpha', 'beta', 'gamma', 'delta', 'epsil', 'zeta' ]" = 54 <= 80,
+	// while raw length with ANSI color escapes exceeds 80 bytes.
+	arr := bson.A{"alpha", "beta", "gamma", "delta", "epsil", "zeta"}
+	plain := New(&bytes.Buffer{}, "", false).Format(arr)
+	colored := New(&bytes.Buffer{}, "", true).Format(arr)
+	if strings.Contains(plain, "\n") {
+		t.Fatalf("expected plain short array on single line, got:\n%s", plain)
+	}
+	if strings.Contains(colored, "\n") {
+		t.Fatalf("expected colored short array to stay on single line (visible width <= 80), got:\n%q", colored)
 	}
 }

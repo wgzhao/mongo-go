@@ -2,10 +2,15 @@ package sql
 
 import (
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/wgzhao/mongo-go/internal/bsonutil"
 )
 
 func (c *compiler) compileFilter(expr Expr, resolve func(string) string) (bson.D, error) {
@@ -244,95 +249,586 @@ func (c *compiler) compileHavingFilterWithHook(
 	return nil, fmt.Errorf("unsupported filter expression")
 }
 
-func (c *compiler) evalEmptyHaving(expr Expr, resolve func(string) string, aggBySig map[string]*aggSpec, vals map[string]any) bool {
-	resolveVal := func(e Expr) (any, bool) {
-		switch node := e.(type) {
-		case *LiteralExpr:
-			return node.Value, true
-		case *FuncExpr:
-			if spec, ok := aggBySig[c.funcSignature(node)]; ok {
-				v, exists := vals[spec.field]
-				return v, exists
+func (c *compiler) evalEmptyAggExpr(expr Expr, resolve func(string) string, aggBySig map[string]*aggSpec, vals map[string]any) (any, bool) {
+	if expr == nil {
+		return nil, true
+	}
+	switch node := expr.(type) {
+	case *LiteralExpr:
+		return node.Value, true
+	case *IdentExpr:
+		v, exists := vals[resolve(node.Name)]
+		return v, exists
+	case *FuncExpr:
+		if isAggregateFunc(node.Name) {
+			if node.Name == "COUNT" {
+				return int32(0), true
 			}
-			return nil, false
-		case *IdentExpr:
-			v, exists := vals[resolve(node.Name)]
-			return v, exists
+			if spec, ok := aggBySig[c.funcSignature(node)]; ok {
+				if v, exists := vals[spec.field]; exists {
+					return v, true
+				}
+			}
+			return nil, true
 		}
-		return nil, false
+		return c.evalEmptyScalarFunc(node, resolve, aggBySig, vals)
+	case *ArithExpr:
+		lv, okL := c.evalEmptyAggExpr(node.Left, resolve, aggBySig, vals)
+		rv, okR := c.evalEmptyAggExpr(node.Right, resolve, aggBySig, vals)
+		if !okL || !okR {
+			return nil, false
+		}
+		if lv == nil || rv == nil {
+			return nil, true
+		}
+		return evalConstArith(node.Op, lv, rv)
+	case *CaseExpr:
+		if node.Operand == nil {
+			for _, w := range node.Whens {
+				state := c.evalEmptyBool(w.Cond, resolve, aggBySig, vals)
+				if state == emptyBoolUnevaluable {
+					return nil, false
+				}
+				if state == emptyBoolTrue {
+					return c.evalEmptyAggExpr(w.Then, resolve, aggBySig, vals)
+				}
+			}
+		} else {
+			opVal, ok := c.evalEmptyAggExpr(node.Operand, resolve, aggBySig, vals)
+			if !ok {
+				return nil, false
+			}
+			if opVal != nil {
+				for _, w := range node.Whens {
+					cv, okC := c.evalEmptyAggExpr(w.Cond, resolve, aggBySig, vals)
+					if !okC {
+						return nil, false
+					}
+					if m, cmpOK := evalConstCompare("=", opVal, cv); cmpOK && m {
+						return c.evalEmptyAggExpr(w.Then, resolve, aggBySig, vals)
+					}
+				}
+			}
+		}
+		if node.Else != nil {
+			return c.evalEmptyAggExpr(node.Else, resolve, aggBySig, vals)
+		}
+		return nil, true
+	case *BinaryExpr, *UnaryExpr, *IsNullExpr, *InExpr, *BetweenExpr:
+		switch c.evalEmptyBool(node, resolve, aggBySig, vals) {
+		case emptyBoolTrue:
+			return true, true
+		case emptyBoolFalse:
+			return false, true
+		case emptyBoolNull:
+			return nil, true
+		default:
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func (c *compiler) evalEmptyScalarFunc(fn *FuncExpr, resolve func(string) string, aggBySig map[string]*aggSpec, vals map[string]any) (any, bool) {
+	args := funcArgs(fn)
+	evalArg := func(i int) (any, bool) {
+		if i < 0 || i >= len(args) {
+			return nil, false
+		}
+		return c.evalEmptyAggExpr(args[i], resolve, aggBySig, vals)
+	}
+	switch fn.Name {
+	case "COALESCE", "IFNULL":
+		for i := range args {
+			v, ok := evalArg(i)
+			if !ok {
+				return nil, false
+			}
+			if v != nil {
+				return v, true
+			}
+		}
+		return nil, true
+	case "NULLIF":
+		a, okA := evalArg(0)
+		b, okB := evalArg(1)
+		if !okA || !okB {
+			return nil, false
+		}
+		if a == nil {
+			return nil, true
+		}
+		if b != nil {
+			if m, cmpOK := evalConstCompare("=", a, b); cmpOK && m {
+				return nil, true
+			}
+		}
+		return a, true
+	case "ABS":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		if i, okI := bsonutil.ExactInt64(v); okI {
+			if i < 0 {
+				return -i, true
+			}
+			return i, true
+		}
+		if f, okF := toFloat64(v); okF {
+			return math.Abs(f), true
+		}
+	case "FLOOR":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		if f, okF := toFloat64(v); okF {
+			return math.Floor(f), true
+		}
+	case "CEIL", "CEILING":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		if f, okF := toFloat64(v); okF {
+			return math.Ceil(f), true
+		}
+	case "ROUND":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		f, okF := toFloat64(v)
+		if !okF {
+			return nil, false
+		}
+		places := int64(0)
+		if len(args) >= 2 {
+			pv, okP := evalArg(1)
+			if !okP || pv == nil {
+				return nil, okP
+			}
+			p, okI := bsonutil.ExactInt64(pv)
+			if !okI {
+				return nil, false
+			}
+			places = p
+		}
+		// Match MongoDB $round semantics (round half to even).
+		if places == 0 {
+			return math.RoundToEven(f), true
+		}
+		if places > 0 {
+			pow := math.Pow(10, float64(places))
+			if math.IsInf(pow, 0) || pow == 0 {
+				return nil, false
+			}
+			return math.RoundToEven(f*pow) / pow, true
+		}
+		div := math.Pow(10, float64(-places))
+		if math.IsInf(div, 0) || div == 0 {
+			return nil, false
+		}
+		return math.RoundToEven(f/div) * div, true
+	case "LOWER", "LCASE":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		if s, okS := v.(string); okS {
+			return strings.ToLower(s), true
+		}
+	case "UPPER", "UCASE":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		if s, okS := v.(string); okS {
+			return strings.ToUpper(s), true
+		}
+	case "LENGTH", "CHAR_LENGTH", "CHARACTER_LENGTH":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		if s, okS := v.(string); okS {
+			return int64(utf8.RuneCountInString(s)), true
+		}
+	case "TRIM", "LTRIM", "RTRIM":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		s, okS := v.(string)
+		if !okS {
+			return nil, false
+		}
+		if len(args) == 2 {
+			cv, okC := evalArg(1)
+			if !okC || cv == nil {
+				return nil, okC
+			}
+			cutset, okCS := cv.(string)
+			if !okCS {
+				return nil, false
+			}
+			switch fn.Name {
+			case "LTRIM":
+				return strings.TrimLeft(s, cutset), true
+			case "RTRIM":
+				return strings.TrimRight(s, cutset), true
+			default:
+				return strings.Trim(s, cutset), true
+			}
+		}
+		switch fn.Name {
+		case "LTRIM":
+			return strings.TrimLeftFunc(s, unicode.IsSpace), true
+		case "RTRIM":
+			return strings.TrimRightFunc(s, unicode.IsSpace), true
+		default:
+			return strings.TrimSpace(s), true
+		}
+	case "SUBSTR", "SUBSTRING":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		s, okS := v.(string)
+		if !okS {
+			return nil, false
+		}
+		sv, okStart := evalArg(1)
+		if !okStart || sv == nil {
+			return nil, okStart
+		}
+		start1, okI := bsonutil.ExactInt64(sv)
+		if !okI {
+			return nil, false
+		}
+		runes := []rune(s)
+		startIdx := int(start1 - 1)
+		if startIdx < 0 {
+			startIdx = 0
+		}
+		if len(args) >= 3 {
+			lv, okLen := evalArg(2)
+			if !okLen || lv == nil {
+				return nil, okLen
+			}
+			length, okLI := bsonutil.ExactInt64(lv)
+			if !okLI || length < 0 {
+				return nil, false
+			}
+			if startIdx >= len(runes) || length == 0 {
+				return "", true
+			}
+			endIdx := startIdx + int(length)
+			if endIdx > len(runes) {
+				endIdx = len(runes)
+			}
+			return string(runes[startIdx:endIdx]), true
+		}
+		if startIdx >= len(runes) {
+			return "", true
+		}
+		return string(runes[startIdx:]), true
+	case "LEFT", "RIGHT":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		s, okS := v.(string)
+		if !okS {
+			return nil, false
+		}
+		nv, okN := evalArg(1)
+		if !okN || nv == nil {
+			return nil, okN
+		}
+		n, okI := bsonutil.ExactInt64(nv)
+		if !okI || n < 0 {
+			return nil, false
+		}
+		runes := []rune(s)
+		if int(n) >= len(runes) {
+			return s, true
+		}
+		if fn.Name == "LEFT" {
+			return string(runes[:n]), true
+		}
+		return string(runes[len(runes)-int(n):]), true
+	case "REPLACE":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		fv, okF := evalArg(1)
+		if !okF || fv == nil {
+			return nil, okF
+		}
+		rv, okR := evalArg(2)
+		if !okR || rv == nil {
+			return nil, okR
+		}
+		s, okS := v.(string)
+		find, okFS := fv.(string)
+		repl, okRS := rv.(string)
+		if !okS || !okFS || !okRS {
+			return nil, false
+		}
+		return strings.ReplaceAll(s, find, repl), true
+	case "STRPOS", "INSTR":
+		v, ok := evalArg(0)
+		if !ok || v == nil {
+			return nil, ok
+		}
+		sv, okSub := evalArg(1)
+		if !okSub || sv == nil {
+			return nil, okSub
+		}
+		s, okS := v.(string)
+		sub, okSS := sv.(string)
+		if !okS || !okSS {
+			return nil, false
+		}
+		idx := strings.Index(s, sub)
+		if idx < 0 {
+			return int64(0), true
+		}
+		return int64(utf8.RuneCountInString(s[:idx]) + 1), true
+	case "CONCAT":
+		var sb strings.Builder
+		for i := range args {
+			v, ok := evalArg(i)
+			if !ok {
+				return nil, false
+			}
+			if v == nil {
+				return nil, true
+			}
+			sb.WriteString(fmt.Sprint(v))
+		}
+		return sb.String(), true
+	}
+	return nil, false
+}
+
+func evalConstArith(op string, a, b any) (any, bool) {
+	if a == nil || b == nil {
+		return nil, true
+	}
+	ai, okAI := bsonutil.ExactInt64(a)
+	bi, okBI := bsonutil.ExactInt64(b)
+	if okAI && okBI {
+		switch op {
+		case "+":
+			return ai + bi, true
+		case "-":
+			return ai - bi, true
+		case "*":
+			return ai * bi, true
+		case "/":
+			if bi == 0 {
+				return nil, false
+			}
+			if ai%bi == 0 {
+				return ai / bi, true
+			}
+			return float64(ai) / float64(bi), true
+		case "%":
+			if bi == 0 {
+				return nil, false
+			}
+			return ai % bi, true
+		}
+	}
+	af, okA := toFloat64(a)
+	bf, okB := toFloat64(b)
+	if okA && okB {
+		switch op {
+		case "+":
+			return af + bf, true
+		case "-":
+			return af - bf, true
+		case "*":
+			return af * bf, true
+		case "/":
+			if bf == 0 {
+				return nil, false
+			}
+			return af / bf, true
+		case "%":
+			if bf == 0 {
+				return nil, false
+			}
+			return math.Mod(af, bf), true
+		}
+	}
+	return nil, false
+}
+
+type emptyBoolState uint8
+
+const (
+	emptyBoolUnevaluable emptyBoolState = iota
+	emptyBoolFalse
+	emptyBoolTrue
+	emptyBoolNull
+)
+
+func (c *compiler) evalEmptyHaving(expr Expr, resolve func(string) string, aggBySig map[string]*aggSpec, vals map[string]any) bool {
+	return c.evalEmptyBool(expr, resolve, aggBySig, vals) == emptyBoolTrue
+}
+
+func (c *compiler) evalEmptyBool(expr Expr, resolve func(string) string, aggBySig map[string]*aggSpec, vals map[string]any) emptyBoolState {
+	resolveVal := func(e Expr) (any, bool) {
+		return c.evalEmptyAggExpr(e, resolve, aggBySig, vals)
 	}
 
 	switch node := expr.(type) {
 	case *BinaryExpr:
 		switch node.Op {
 		case "AND":
-			return c.evalEmptyHaving(node.Left, resolve, aggBySig, vals) && c.evalEmptyHaving(node.Right, resolve, aggBySig, vals)
+			l := c.evalEmptyBool(node.Left, resolve, aggBySig, vals)
+			r := c.evalEmptyBool(node.Right, resolve, aggBySig, vals)
+			if l == emptyBoolFalse || r == emptyBoolFalse {
+				return emptyBoolFalse
+			}
+			if l == emptyBoolUnevaluable || r == emptyBoolUnevaluable {
+				return emptyBoolUnevaluable
+			}
+			if l == emptyBoolNull || r == emptyBoolNull {
+				return emptyBoolNull
+			}
+			return emptyBoolTrue
 		case "OR":
-			return c.evalEmptyHaving(node.Left, resolve, aggBySig, vals) || c.evalEmptyHaving(node.Right, resolve, aggBySig, vals)
+			l := c.evalEmptyBool(node.Left, resolve, aggBySig, vals)
+			r := c.evalEmptyBool(node.Right, resolve, aggBySig, vals)
+			if l == emptyBoolTrue || r == emptyBoolTrue {
+				return emptyBoolTrue
+			}
+			if l == emptyBoolUnevaluable || r == emptyBoolUnevaluable {
+				return emptyBoolUnevaluable
+			}
+			if l == emptyBoolNull || r == emptyBoolNull {
+				return emptyBoolNull
+			}
+			return emptyBoolFalse
 		case "=", "!=", "<", "<=", ">", ">=":
 			lv, okL := resolveVal(node.Left)
 			rv, okR := resolveVal(node.Right)
 			if !okL || !okR {
-				return false
+				return emptyBoolUnevaluable
+			}
+			if lv == nil || rv == nil {
+				return emptyBoolNull
 			}
 			m, ok := evalConstCompare(node.Op, lv, rv)
-			return ok && m
+			if !ok {
+				return emptyBoolUnevaluable
+			}
+			if m {
+				return emptyBoolTrue
+			}
+			return emptyBoolFalse
 		}
 	case *UnaryExpr:
 		if node.Op == "NOT" {
-			return !c.evalEmptyHaving(node.Expr, resolve, aggBySig, vals)
+			switch c.evalEmptyBool(node.Expr, resolve, aggBySig, vals) {
+			case emptyBoolTrue:
+				return emptyBoolFalse
+			case emptyBoolFalse:
+				return emptyBoolTrue
+			case emptyBoolNull:
+				return emptyBoolNull
+			default:
+				return emptyBoolUnevaluable
+			}
 		}
 	case *IsNullExpr:
 		v, ok := resolveVal(node.Expr)
 		if !ok {
-			return !node.Not
+			return emptyBoolUnevaluable
 		}
+		isNull := v == nil
 		if node.Not {
-			return v != nil
+			isNull = !isNull
 		}
-		return v == nil
+		if isNull {
+			return emptyBoolTrue
+		}
+		return emptyBoolFalse
 	case *InExpr:
 		lv, ok := resolveVal(node.Expr)
-		if !ok || lv == nil {
-			return false
+		if !ok {
+			return emptyBoolUnevaluable
 		}
-		found := false
+		if lv == nil {
+			return emptyBoolNull
+		}
+		hasUnevaluable := false
+		hasNull := false
 		for _, ve := range node.Values {
 			rv, okR := resolveVal(ve)
-			if okR {
-				if m, cmpOK := evalConstCompare("=", lv, rv); cmpOK && m {
-					found = true
-					break
+			if !okR {
+				hasUnevaluable = true
+				continue
+			}
+			if rv == nil {
+				hasNull = true
+				continue
+			}
+			if m, cmpOK := evalConstCompare("=", lv, rv); cmpOK && m {
+				if node.Not {
+					return emptyBoolFalse
 				}
+				return emptyBoolTrue
 			}
 		}
-		if node.Not {
-			return !found
+		if hasUnevaluable {
+			return emptyBoolUnevaluable
 		}
-		return found
+		if hasNull {
+			return emptyBoolNull
+		}
+		if node.Not {
+			return emptyBoolTrue
+		}
+		return emptyBoolFalse
 	case *BetweenExpr:
 		lv, okL := resolveVal(node.Expr)
 		lo, ok1 := resolveVal(node.Low)
 		hi, ok2 := resolveVal(node.High)
-		if !okL || !ok1 || !ok2 || lv == nil || lo == nil || hi == nil {
-			return false
+		if !okL || !ok1 || !ok2 {
+			return emptyBoolUnevaluable
+		}
+		if lv == nil || lo == nil || hi == nil {
+			return emptyBoolNull
 		}
 		gte, okA := evalConstCompare(">=", lv, lo)
 		lte, okB := evalConstCompare("<=", lv, hi)
 		if !okA || !okB {
-			return false
+			return emptyBoolUnevaluable
 		}
 		inRange := gte && lte
 		if node.Not {
-			return !inRange
+			inRange = !inRange
 		}
-		return inRange
+		if inRange {
+			return emptyBoolTrue
+		}
+		return emptyBoolFalse
 	case *LiteralExpr:
 		if b, ok := node.Value.(bool); ok {
-			return b
+			if b {
+				return emptyBoolTrue
+			}
+			return emptyBoolFalse
 		}
 	}
-	return false
+	return emptyBoolUnevaluable
 }
 
 func evalConstCompare(op string, a, b any) (bool, bool) {
@@ -341,8 +837,8 @@ func evalConstCompare(op string, a, b any) (bool, bool) {
 		return false, true
 	}
 	// Exact int64 comparison (avoids float64 precision loss for large 64-bit integers).
-	ai, okAI := toInt64(a)
-	bi, okBI := toInt64(b)
+	ai, okAI := bsonutil.ExactInt64(a)
+	bi, okBI := bsonutil.ExactInt64(b)
 	if okAI && okBI {
 		switch op {
 		case "=":
@@ -405,19 +901,6 @@ func evalConstCompare(op string, a, b any) (bool, bool) {
 		return a != b, true
 	}
 	return false, false
-}
-
-func toInt64(v any) (int64, bool) {
-	switch n := v.(type) {
-	case int64:
-		return n, true
-	case int32:
-		return int64(n), true
-	case int:
-		return int64(n), true
-	default:
-		return 0, false
-	}
 }
 
 func toFloat64(v any) (float64, bool) {

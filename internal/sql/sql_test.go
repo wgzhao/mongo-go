@@ -1104,22 +1104,45 @@ func TestCompileUpsert(t *testing.T) {
 		}
 	}
 
-	// 4. Pipeline fallback preserves SQL insert-vs-conflict semantics:
-	//    - mismatched initial value for $inc field
-	//    - SET literal differing from VALUES (inserts 'member', updates to 'admin')
-	//    - SET-only field absent from VALUES (omitted via $$REMOVE on insert)
+	// 4. Exact two-phase insert-or-update for ON CONFLICT (_id) DO UPDATE when VALUES differs from SET:
+	//    avoids misclassifying existing _id-only documents via $objectToArray size heuristic.
 	stmtPipe, err := ParseStmt(`INSERT INTO counters (_id, hits, role) VALUES ('home', 10, 'member') ON CONFLICT (_id) DO UPDATE SET hits = hits + 1, role = 'admin', status = 'updated'`)
 	if err != nil {
-		t.Fatalf("ParseStmt pipeline upsert failed: %v", err)
+		t.Fatalf("ParseStmt _id conflict upsert failed: %v", err)
 	}
 	planPipe, err := CompileStmt(stmtPipe)
 	if err != nil {
-		t.Fatalf("CompileStmt pipeline upsert failed: %v", err)
+		t.Fatalf("CompileStmt _id conflict upsert failed: %v", err)
+	}
+	if len(planPipe.UpsertOps) != 1 || len(planPipe.UpsertOps[0].InsertDoc) != 3 {
+		t.Fatalf("expected InsertDoc for _id conflict upsert, got %#v", planPipe.UpsertOps)
 	}
 	expPipe := planPipe.FormatExplain()
-	for _, want := range []string{`[{"$set":`, `"$objectToArray":"$$ROOT"`, `"member"`, `"admin"`, `"$$REMOVE"`, `"updated"`, `10`, `"$add"`} {
+	if strings.Contains(expPipe, "$objectToArray") {
+		t.Fatalf("_id conflict upsert must not rely on fragile $objectToArray heuristic:\n%s", expPipe)
+	}
+	for _, want := range []string{`db.counters.updateOne({"_id":"home"}`, `[{"$set":`, `"admin"`, `"updated"`, `"$add"`, `db.counters.insertOne({"_id":"home","hits":10,"role":"member"})`} {
 		if !strings.Contains(expPipe, want) {
-			t.Fatalf("expected %s in pipeline upsert explain:\n%s", want, expPipe)
+			t.Fatalf("expected %s in _id conflict upsert explain:\n%s", want, expPipe)
+		}
+	}
+
+	// 4b. Non-_id conflict target still uses exact single-op pipeline checking $_id missing.
+	stmtNonIDPipe, err := ParseStmt(`INSERT INTO counters (slug, hits, role) VALUES ('home', 10, 'member') ON CONFLICT (slug) DO UPDATE SET hits = hits + 1, role = 'admin', status = 'updated'`)
+	if err != nil {
+		t.Fatalf("ParseStmt non-_id pipeline upsert failed: %v", err)
+	}
+	planNonIDPipe, err := CompileStmt(stmtNonIDPipe)
+	if err != nil {
+		t.Fatalf("CompileStmt non-_id pipeline upsert failed: %v", err)
+	}
+	if len(planNonIDPipe.UpsertOps) != 1 || len(planNonIDPipe.UpsertOps[0].InsertDoc) != 0 {
+		t.Fatalf("expected single-op pipeline for non-_id conflict target, got %#v", planNonIDPipe.UpsertOps)
+	}
+	expNonID := planNonIDPipe.FormatExplain()
+	for _, want := range []string{`[{"$set":`, `"$type":"$_id"`, `"missing"`, `"member"`, `"admin"`, `"$$REMOVE"`, `"updated"`, `10`, `"$add"`} {
+		if !strings.Contains(expNonID, want) {
+			t.Fatalf("expected %s in non-_id pipeline upsert explain:\n%s", want, expNonID)
 		}
 	}
 
@@ -1550,5 +1573,175 @@ func TestUnifiedScannerSplitStatements(t *testing.T) {
 	unbal := SplitStatements(`SELECT 1); SELECT 2;`)
 	if len(unbal) != 2 {
 		t.Fatalf("expected 2 statements despite stray ')', got %#v", unbal)
+	}
+}
+
+func TestP2SQLCompilerEdgeCases(t *testing.T) {
+	// 1. Compound expressions in EmptyAggregateRow and HAVING on empty collections.
+	stmt, err := ParseStmt(`SELECT COUNT(*) AS c, COUNT(*) + 1 AS c1, COALESCE(SUM(x), 0) AS s0, SUM(x) + 10 AS s_null, CASE WHEN COUNT(*) = 0 THEN 'empty' ELSE 'has_rows' END AS lbl FROM empty_coll`)
+	if err != nil {
+		t.Fatalf("ParseStmt compound empty agg: %v", err)
+	}
+	plan, err := CompileStmt(stmt)
+	if err != nil {
+		t.Fatalf("CompileStmt compound empty agg: %v", err)
+	}
+	if len(plan.EmptyAggregateRow) != 5 {
+		t.Fatalf("expected 5 columns in EmptyAggregateRow, got %#v", plan.EmptyAggregateRow)
+	}
+	wantRow := []struct {
+		key string
+		val any
+	}{
+		{"c", int32(0)},
+		{"c1", int64(1)},
+		{"s0", int64(0)},
+		{"s_null", nil},
+		{"lbl", "empty"},
+	}
+	for i, w := range wantRow {
+		if plan.EmptyAggregateRow[i].Key != w.key || plan.EmptyAggregateRow[i].Value != w.val {
+			t.Fatalf("EmptyAggregateRow[%d] = (%q, %#v), want (%q, %#v)",
+				i, plan.EmptyAggregateRow[i].Key, plan.EmptyAggregateRow[i].Value, w.key, w.val)
+		}
+	}
+
+	// HAVING with compound empty aggregate expressions.
+	havStmt, err := ParseStmt(`SELECT COUNT(*) + 1 AS c1 FROM empty_coll HAVING COALESCE(SUM(x), 0) = 0 AND COUNT(*) + 1 = 1`)
+	if err != nil {
+		t.Fatalf("ParseStmt compound empty HAVING: %v", err)
+	}
+	havPlan, err := CompileStmt(havStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt compound empty HAVING: %v", err)
+	}
+	if len(havPlan.EmptyAggregateRow) != 1 || havPlan.EmptyAggregateRow[0].Value != int64(1) {
+		t.Fatalf("expected synthesized row c1=1, got %#v", havPlan.EmptyAggregateRow)
+	}
+
+	// 2. Subquery inside CASE WHEN in WHERE (containsSubquery + hoistWhereSubqueries + compileAggExprWith).
+	caseSubStmt, err := ParseStmt(`SELECT name FROM users WHERE CASE WHEN _id IN (SELECT userId FROM vip) THEN true ELSE false END`)
+	if err != nil {
+		t.Fatalf("ParseStmt CASE IN subquery: %v", err)
+	}
+	caseSubPlan, err := CompileStmt(caseSubStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt CASE IN subquery: %v", err)
+	}
+	if caseSubPlan.Kind != PlanAggregate {
+		t.Fatalf("expected PlanAggregate for CASE IN subquery, got %s", caseSubPlan.Kind)
+	}
+	caseSubExp := caseSubPlan.FormatExplain()
+	for _, want := range []string{`"$lookup"`, `"from": "vip"`, `"$switch"`, `"$size"`, `"$__sub_0"`} {
+		if !strings.Contains(caseSubExp, want) {
+			t.Fatalf("expected %s in CASE IN subquery explain:\n%s", want, caseSubExp)
+		}
+	}
+
+	// 3. INSERT VALUES parsed with parseValueExpr() supports constant arithmetic expressions.
+	insArith, err := ParseStmt(`INSERT INTO items (name, qty, score) VALUES ('a', 10 + 5, 3 * 4 - 2)`)
+	if err != nil {
+		t.Fatalf("ParseStmt INSERT arithmetic VALUES: %v", err)
+	}
+	insPlan, err := CompileStmt(insArith)
+	if err != nil {
+		t.Fatalf("CompileStmt INSERT arithmetic VALUES: %v", err)
+	}
+	if len(insPlan.Documents) != 1 || insPlan.Documents[0][1].Value != int64(15) || insPlan.Documents[0][2].Value != int64(10) {
+		t.Fatalf("unexpected INSERT arithmetic VALUES doc: %#v", insPlan.Documents)
+	}
+
+	// Non-constant expression in INSERT VALUES parses cleanly and fails at compile time.
+	insNonConst, err := ParseStmt(`INSERT INTO items (name, qty) VALUES ('a', x + 1)`)
+	if err != nil {
+		t.Fatalf("expected non-constant VALUES expr to parse, got %v", err)
+	}
+	if _, err := CompileStmt(insNonConst); err == nil {
+		t.Fatal("expected compile error for non-constant expression in INSERT VALUES")
+	}
+
+	// 4. EmptyAggregateRow scalar functions (LCASE/UCASE/LENGTH/TRIM/SUBSTR/ROUND) and 3-valued HAVING/CASE.
+	fnStmt, err := ParseStmt(`
+		SELECT
+			LCASE('HeLLo') AS lc,
+			UCASE('HeLLo') AS uc,
+			LENGTH('héllo') AS ln,
+			TRIM('  hi  ') AS tr,
+			SUBSTR('abcdef', 2, 3) AS sb,
+			ROUND(2.5) AS r_even,
+			ROUND(3.5) AS r_odd,
+			ROUND(1234, -2) AS r_neg,
+			CASE WHEN SUM(x) > 0 THEN 'pos' ELSE 'none' END AS null_cond_case,
+			COUNT(*) AS cnt
+		FROM empty_coll
+	`)
+	if err != nil {
+		t.Fatalf("ParseStmt scalar empty agg: %v", err)
+	}
+	fnPlan, err := CompileStmt(fnStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt scalar empty agg: %v", err)
+	}
+	wantScalars := []struct {
+		key string
+		val any
+	}{
+		{"lc", "hello"},
+		{"uc", "HELLO"},
+		{"ln", int64(5)},
+		{"tr", "hi"},
+		{"sb", "bcd"},
+		{"r_even", float64(2)},
+		{"r_odd", float64(4)},
+		{"r_neg", float64(1200)},
+		{"null_cond_case", "none"},
+		{"cnt", int32(0)},
+	}
+	if len(fnPlan.EmptyAggregateRow) != len(wantScalars) {
+		t.Fatalf("expected %d columns in EmptyAggregateRow, got %#v", len(wantScalars), fnPlan.EmptyAggregateRow)
+	}
+	for i, w := range wantScalars {
+		if fnPlan.EmptyAggregateRow[i].Key != w.key || fnPlan.EmptyAggregateRow[i].Value != w.val {
+			t.Fatalf("EmptyAggregateRow[%d] = (%q, %#v), want (%q, %#v)",
+				i, fnPlan.EmptyAggregateRow[i].Key, fnPlan.EmptyAggregateRow[i].Value, w.key, w.val)
+		}
+	}
+
+	// Unevaluable expression in HAVING IS NULL must NOT be misclassified as NULL.
+	unEvalStmt, err := ParseStmt(`SELECT COUNT(*) AS cnt FROM empty_coll HAVING NOW() IS NULL`)
+	if err != nil {
+		t.Fatalf("ParseStmt HAVING NOW() IS NULL: %v", err)
+	}
+	unEvalPlan, err := CompileStmt(unEvalStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt HAVING NOW() IS NULL: %v", err)
+	}
+	if len(unEvalPlan.EmptyAggregateRow) != 0 {
+		t.Fatalf("expected no synthesized empty row for HAVING NOW() IS NULL, got %#v", unEvalPlan.EmptyAggregateRow)
+	}
+
+	// Known NULL aggregate in HAVING IS NULL synthesizes empty row; NOT (NULL > 0) stays UNKNOWN (no row).
+	nullIsNullStmt, err := ParseStmt(`SELECT COUNT(*) AS cnt FROM empty_coll HAVING SUM(x) IS NULL`)
+	if err != nil {
+		t.Fatalf("ParseStmt HAVING SUM(x) IS NULL: %v", err)
+	}
+	nullIsNullPlan, err := CompileStmt(nullIsNullStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt HAVING SUM(x) IS NULL: %v", err)
+	}
+	if len(nullIsNullPlan.EmptyAggregateRow) != 1 || nullIsNullPlan.EmptyAggregateRow[0].Value != int32(0) {
+		t.Fatalf("expected synthesized empty row for HAVING SUM(x) IS NULL, got %#v", nullIsNullPlan.EmptyAggregateRow)
+	}
+
+	notNullCmpStmt, err := ParseStmt(`SELECT COUNT(*) AS cnt FROM empty_coll HAVING NOT (SUM(x) > 0)`)
+	if err != nil {
+		t.Fatalf("ParseStmt HAVING NOT (SUM(x) > 0): %v", err)
+	}
+	notNullCmpPlan, err := CompileStmt(notNullCmpStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt HAVING NOT (SUM(x) > 0): %v", err)
+	}
+	if len(notNullCmpPlan.EmptyAggregateRow) != 0 {
+		t.Fatalf("expected no synthesized empty row for HAVING NOT (SUM(x) > 0), got %#v", notNullCmpPlan.EmptyAggregateRow)
 	}
 }
