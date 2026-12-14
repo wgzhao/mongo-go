@@ -254,3 +254,55 @@ func TestStreamWritersEmptyDocsBoundedSampling(t *testing.T) {
 		t.Fatalf("expected (0 rows)\\n for all-empty Markdown docs, got %q", mdBuf.String())
 	}
 }
+
+func TestIndexedFieldLookupAndWideDocuments(t *testing.T) {
+	// 1. Direct dotted top-level key takes precedence over nested sub-document;
+	//    duplicate top-level keys resolve to the first occurrence.
+	doc := bson.D{
+		{Key: "dup", Value: "first"},
+		{Key: "dup", Value: "second"},
+		{Key: "a.b", Value: "literal"},
+		{Key: "a", Value: bson.D{{Key: "b", Value: "nested"}, {Key: "c", Value: bson.D{{Key: "d", Value: int32(42)}}}}},
+		{Key: "scalar", Value: "not-a-doc"},
+	}
+
+	cols := []string{"dup", "a.b", "a.c.d", "scalar.sub", "missing", "a.missing"}
+	got := extractRowCells(doc, cols, false)
+	want := []string{"first", "literal", "42", "", "", ""}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("col %q: got %q, want %q", cols[i], got[i], want[i])
+		}
+	}
+
+	// 2. Wide documents across FormatTable, FormatCSV, and streaming writers.
+	const numCols = 60
+	const numRows = 50
+	wideCols := make([]string, numCols)
+	for c := 0; c < numCols; c++ {
+		wideCols[c] = "c" + string(rune('A'+(c%26))) + "_" + strings.Repeat("x", c/26) + string(rune('0'+(c%10)))
+	}
+	wideDocs := make([]bson.D, numRows)
+	for r := 0; r < numRows; r++ {
+		d := make(bson.D, 0, numCols)
+		for c := 0; c < numCols; c++ {
+			d = append(d, bson.E{Key: wideCols[c], Value: int32(r*numCols + c)})
+		}
+		wideDocs[r] = d
+	}
+
+	csvBatch := FormatCSV(wideDocs, nil)
+	var csvStream strings.Builder
+	cw := NewCSVStreamWriter(&csvStream, nil)
+	for _, d := range wideDocs {
+		if err := cw.Write(d); err != nil {
+			t.Fatalf("CSVStreamWriter.Write: %v", err)
+		}
+	}
+	if err := cw.Close(); err != nil {
+		t.Fatalf("CSVStreamWriter.Close: %v", err)
+	}
+	if strings.TrimSuffix(csvStream.String(), "\n") != csvBatch {
+		t.Fatalf("streaming wide CSV did not match batch FormatCSV")
+	}
+}

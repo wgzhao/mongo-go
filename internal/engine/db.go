@@ -12,6 +12,26 @@ import (
 
 const dbMarkerKey = "__mongo_go_db__"
 
+// ignoredDBDynamicKeys lists JS built-in / Object.prototype / internal marker
+// property names that must not be synthesized as collection objects by dbDynamic.Get.
+var ignoredDBDynamicKeys = map[string]bool{
+	"":                     true,
+	cursorMarkerKey:        true,
+	"constructor":          true,
+	"hasOwnProperty":       true,
+	"isPrototypeOf":        true,
+	"propertyIsEnumerable": true,
+	"toLocaleString":       true,
+	"toJSON":               true,
+	"valueOf":              true,
+	"then":                 true,
+	"__proto__":            true,
+	"__defineGetter__":     true,
+	"__defineSetter__":     true,
+	"__lookupGetter__":     true,
+	"__lookupSetter__":     true,
+}
+
 type dbDynamic struct {
 	eng     *Engine
 	dbName  string
@@ -65,7 +85,7 @@ func (d *dbDynamic) initMethods() {
 		return e.newDBObject(name)
 	})
 	d.methods["getCollection"] = vm.ToValue(func(name string) *goja.Object {
-		return e.newCollectionObject(d.activeName(), name)
+		return e.getCollectionObject(d.activeName(), name)
 	})
 
 	d.methods["getCollectionNames"] = vm.ToValue(func() goja.Value {
@@ -293,7 +313,10 @@ func (d *dbDynamic) Get(key string) goja.Value {
 	if fn, ok := d.methods[key]; ok {
 		return fn
 	}
-	return d.eng.newCollectionObject(d.activeName(), key)
+	if ignoredDBDynamicKeys[key] {
+		return nil
+	}
+	return d.eng.getCollectionObject(d.activeName(), key)
 }
 func (d *dbDynamic) Set(key string, val goja.Value) bool { d.methods[key] = val; return true }
 func (d *dbDynamic) Has(key string) bool                 { _, ok := d.methods[key]; return ok }

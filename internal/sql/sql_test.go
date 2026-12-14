@@ -3,6 +3,8 @@ package sql
 import (
 	"strings"
 	"testing"
+
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 func TestIsSQLQuery(t *testing.T) {
@@ -1301,5 +1303,252 @@ func TestCompileCTEAndSubqueries(t *testing.T) {
 		if err == nil {
 			t.Fatalf("expected error for invalid CTE/subquery SQL %q", bad)
 		}
+	}
+}
+
+func TestCompileWherePredicatePushdown(t *testing.T) {
+	stageKey := func(stage bson.D) string {
+		if len(stage) == 0 {
+			return ""
+		}
+		return stage[0].Key
+	}
+
+	// 1. INNER JOIN with base-only WHERE pushes $match before $lookup and omits post-join $match.
+	t.Run("inner_join_base_only", func(t *testing.T) {
+		stmt, err := Parse(`SELECT u.name, o.amount FROM users u INNER JOIN orders o ON u._id = o.userId WHERE u.status = 'active' AND u.age >= 21`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		plan, err := Compile(stmt)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		if len(plan.Pipeline) < 3 || stageKey(plan.Pipeline[0]) != "$match" || stageKey(plan.Pipeline[1]) != "$lookup" {
+			t.Fatalf("expected leading $match before $lookup, got:\n%s", plan.FormatExplain())
+		}
+		exp := plan.FormatExplain()
+		if strings.Count(exp, `"$match"`) != 1 {
+			t.Fatalf("expected single pushed $match stage, got:\n%s", exp)
+		}
+		if !strings.Contains(exp, `"status": "active"`) || !strings.Contains(exp, `"$gte": 21`) {
+			t.Fatalf("expected pushed base predicates in EXPLAIN:\n%s", exp)
+		}
+	})
+
+	// 2. LEFT JOIN with mixed base + joined predicates splits top-level AND conjuncts.
+	t.Run("left_join_mixed_and", func(t *testing.T) {
+		stmt, err := Parse(`SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON u._id = o.userId WHERE u.status = 'active' AND o.amount > 100`)
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		plan, err := Compile(stmt)
+		if err != nil {
+			t.Fatalf("Compile: %v", err)
+		}
+		exp := plan.FormatExplain()
+		idxStatus := strings.Index(exp, `"status": "active"`)
+		idxLookup := strings.Index(exp, `"$lookup"`)
+		idxUnwind := strings.Index(exp, `"$unwind"`)
+		idxAmount := strings.Index(exp, `"o.amount"`)
+		if !(idxStatus >= 0 && idxStatus < idxLookup && idxLookup < idxUnwind && idxUnwind < idxAmount) {
+			t.Fatalf("expected status match before $lookup and o.amount match after $unwind:\n%s", exp)
+		}
+	})
+
+	// 3. LEFT JOIN anti-join (IS NULL on joined field or bare join alias) stays after $unwind.
+	t.Run("left_join_anti_join", func(t *testing.T) {
+		for _, q := range []string{
+			`SELECT u.name FROM users u LEFT JOIN orders o ON u._id = o.userId WHERE u.status = 'active' AND o._id IS NULL`,
+			`SELECT u.name FROM users u LEFT JOIN orders o ON u._id = o.userId WHERE u.status = 'active' AND o IS NULL`,
+		} {
+			stmt, err := Parse(q)
+			if err != nil {
+				t.Fatalf("Parse(%q): %v", q, err)
+			}
+			plan, err := Compile(stmt)
+			if err != nil {
+				t.Fatalf("Compile(%q): %v", q, err)
+			}
+			exp := plan.FormatExplain()
+			if stageKey(plan.Pipeline[0]) != "$match" || strings.Count(exp, `"$match"`) != 2 {
+				t.Fatalf("expected 1 pushed $match + 1 post-join $match for %q:\n%s", q, exp)
+			}
+			if strings.Index(exp, `"status": "active"`) > strings.Index(exp, `"$lookup"`) {
+				t.Fatalf("expected u.status pushed before $lookup for %q:\n%s", q, exp)
+			}
+		}
+	})
+
+	// 4. Cross-table OR must NOT be pushed down; base-only OR inside AND IS pushed down.
+	t.Run("or_semantics", func(t *testing.T) {
+		stmtNoPush, err := Parse(`SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON u._id = o.userId WHERE u.status = 'active' OR o.amount > 100`)
+		if err != nil {
+			t.Fatalf("Parse cross-table OR: %v", err)
+		}
+		planNoPush, err := Compile(stmtNoPush)
+		if err != nil {
+			t.Fatalf("Compile cross-table OR: %v", err)
+		}
+		if stageKey(planNoPush.Pipeline[0]) != "$lookup" {
+			t.Fatalf("cross-table OR must not push $match before $lookup:\n%s", planNoPush.FormatExplain())
+		}
+
+		stmtPushOr, err := Parse(`SELECT u.name, o.amount FROM users u LEFT JOIN orders o ON u._id = o.userId WHERE (u.role = 'admin' OR u.age >= 30) AND o.amount > 100`)
+		if err != nil {
+			t.Fatalf("Parse base-only OR: %v", err)
+		}
+		planPushOr, err := Compile(stmtPushOr)
+		if err != nil {
+			t.Fatalf("Compile base-only OR: %v", err)
+		}
+		exp := planPushOr.FormatExplain()
+		if stageKey(planPushOr.Pipeline[0]) != "$match" || strings.Index(exp, `"$or"`) > strings.Index(exp, `"$lookup"`) {
+			t.Fatalf("expected base-only OR pushed before $lookup:\n%s", exp)
+		}
+		if strings.Index(exp, `"o.amount"`) < strings.Index(exp, `"$unwind"`) {
+			t.Fatalf("expected o.amount to stay after $unwind:\n%s", exp)
+		}
+	})
+
+	// 5. UNNEST: base fields push before $addFields/$unwind; unwound alias, default-name field, and ordinality stay after.
+	t.Run("unnest_pushdown_safety", func(t *testing.T) {
+		stmt1, err := Parse(`SELECT o.id, item.sku FROM orders o, UNNEST(o.items) AS item WHERE o.status = 'paid' AND item.qty > 1`)
+		if err != nil {
+			t.Fatalf("Parse UNNEST: %v", err)
+		}
+		plan1, err := Compile(stmt1)
+		if err != nil {
+			t.Fatalf("Compile UNNEST: %v", err)
+		}
+		exp1 := plan1.FormatExplain()
+		if stageKey(plan1.Pipeline[0]) != "$match" || strings.Index(exp1, `"status": "paid"`) > strings.Index(exp1, `"$unwind"`) {
+			t.Fatalf("expected o.status pushed before $unwind:\n%s", exp1)
+		}
+		if strings.Index(exp1, `"item.qty"`) < strings.Index(exp1, `"$unwind"`) {
+			t.Fatalf("expected item.qty to stay after $unwind:\n%s", exp1)
+		}
+
+		// Default alias UNNEST(tags): `tags` is overwritten by $unwind, so `tags = 'go'` must NOT be pushed!
+		stmt2, err := Parse(`SELECT id, tags FROM posts, UNNEST(tags) WHERE published = true AND tags = 'go'`)
+		if err != nil {
+			t.Fatalf("Parse default UNNEST: %v", err)
+		}
+		plan2, err := Compile(stmt2)
+		if err != nil {
+			t.Fatalf("Compile default UNNEST: %v", err)
+		}
+		exp2 := plan2.FormatExplain()
+		idxPub := strings.Index(exp2, `"published": true`)
+		idxUnw := strings.Index(exp2, `"$unwind"`)
+		idxTags := strings.Index(exp2, `"tags": "go"`)
+		if !(idxPub >= 0 && idxPub < idxUnw && idxUnw < idxTags) {
+			t.Fatalf("expected published before $unwind and tags='go' after $unwind:\n%s", exp2)
+		}
+
+		// WITH ORDINALITY AS t(tag, pos): neither t.tag nor pos may be pushed.
+		stmt3, err := Parse(`SELECT o.id, t.tag, t.pos FROM orders o CROSS JOIN UNNEST(o.tags) WITH ORDINALITY AS t(tag, pos) WHERE o.status = 'paid' AND t.tag = 'vip' AND pos = 1`)
+		if err != nil {
+			t.Fatalf("Parse ordinality UNNEST: %v", err)
+		}
+		plan3, err := Compile(stmt3)
+		if err != nil {
+			t.Fatalf("Compile ordinality UNNEST: %v", err)
+		}
+		exp3 := plan3.FormatExplain()
+		idxSt := strings.Index(exp3, `"status": "paid"`)
+		idxU3 := strings.Index(exp3, `"$unwind"`)
+		idxTag := strings.Index(exp3, `"tag": "vip"`)
+		idxPos := strings.Index(exp3, `"pos": 1`)
+		if !(idxSt >= 0 && idxSt < idxU3 && idxU3 < idxTag && idxU3 < idxPos) {
+			t.Fatalf("expected only o.status before $unwind for WITH ORDINALITY:\n%s", exp3)
+		}
+	})
+
+	// 6. WHERE ... IN (SELECT ...): base predicates push before the hoisted $lookup.
+	t.Run("where_in_subquery_pushdown", func(t *testing.T) {
+		stmt, err := Parse(`SELECT name FROM users WHERE status = 'active' AND _id IN (SELECT userId FROM orders WHERE paid = true)`)
+		if err != nil {
+			t.Fatalf("Parse IN subquery: %v", err)
+		}
+		plan, err := Compile(stmt)
+		if err != nil {
+			t.Fatalf("Compile IN subquery: %v", err)
+		}
+		exp := plan.FormatExplain()
+		if stageKey(plan.Pipeline[0]) != "$match" || strings.Index(exp, `"status": "active"`) > strings.Index(exp, `"$lookup"`) {
+			t.Fatalf("expected status='active' pushed before IN-subquery $lookup:\n%s", exp)
+		}
+		if strings.Index(exp, `"__sub_0.0"`) < strings.Index(exp, `"$lookup"`) {
+			t.Fatalf("expected subquery match after $lookup:\n%s", exp)
+		}
+	})
+
+	// 7. Self-join and computed/CASE predicates.
+	t.Run("self_join_and_computed_predicates", func(t *testing.T) {
+		stmt, err := Parse(`SELECT e.name, m.name AS mgr FROM employees e JOIN employees m ON e.managerId = m._id WHERE LOWER(e.dept) = 'eng' AND m.role = 'vp' AND CASE WHEN e.vip = true THEN m.bonus ELSE 0 END > 10`)
+		if err != nil {
+			t.Fatalf("Parse self-join: %v", err)
+		}
+		plan, err := Compile(stmt)
+		if err != nil {
+			t.Fatalf("Compile self-join: %v", err)
+		}
+		exp := plan.FormatExplain()
+		idxLower := strings.Index(exp, `"$toLower"`)
+		idxLookup := strings.Index(exp, `"$lookup"`)
+		idxMgrRole := strings.Index(exp, `"m.role"`)
+		idxSwitch := strings.Index(exp, `"$switch"`)
+		if !(idxLower >= 0 && idxLower < idxLookup && idxLookup < idxMgrRole && idxLookup < idxSwitch) {
+			t.Fatalf("expected LOWER(e.dept) pushed before $lookup and m.role/CASE after $lookup:\n%s", exp)
+		}
+	})
+
+	// 8. CTE in FROM + JOIN: base predicate pushes after CTE pipeline and before $lookup.
+	t.Run("cte_from_with_join_pushdown", func(t *testing.T) {
+		stmt, err := Parse(`
+			WITH active_u AS (SELECT _id, name, dept FROM users WHERE active = true)
+			SELECT a.name, o.amount
+			FROM active_u a
+			LEFT JOIN orders o ON a._id = o.userId
+			WHERE a.dept = 'eng' AND o.amount > 50
+		`)
+		if err != nil {
+			t.Fatalf("Parse CTE+JOIN: %v", err)
+		}
+		plan, err := Compile(stmt)
+		if err != nil {
+			t.Fatalf("Compile CTE+JOIN: %v", err)
+		}
+		exp := plan.FormatExplain()
+		idxDept := strings.Index(exp, `"dept": "eng"`)
+		idxLookup := strings.Index(exp, `"$lookup"`)
+		idxAmt := strings.Index(exp, `"o.amount"`)
+		if !(idxDept >= 0 && idxDept < idxLookup && idxLookup < idxAmt) {
+			t.Fatalf("expected a.dept pushed before $lookup and o.amount after $lookup:\n%s", exp)
+		}
+	})
+}
+
+func TestUnifiedScannerSplitStatements(t *testing.T) {
+	// Escaped single quotes (''), block comments, line comments, and unbalanced parens.
+	src := `
+		-- header; comment
+		SELECT 'it''s; fine' AS txt /* block ; comment */ FROM t1;
+		SELECT a FROM t2 WHERE x IN (1, 2);
+		-- trailing comment;
+	`
+	stmts := SplitStatements(src)
+	if len(stmts) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %#v", len(stmts), stmts)
+	}
+	if !strings.Contains(stmts[0], "it''s; fine") || !strings.Contains(stmts[1], "FROM t2") {
+		t.Fatalf("unexpected split statements: %#v", stmts)
+	}
+
+	// Extra closing paren must not swallow subsequent semicolons.
+	unbal := SplitStatements(`SELECT 1); SELECT 2;`)
+	if len(unbal) != 2 {
+		t.Fatalf("expected 2 statements despite stray ')', got %#v", unbal)
 	}
 }
