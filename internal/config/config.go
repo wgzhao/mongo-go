@@ -25,7 +25,7 @@ type Options struct {
 	DirectConnection *bool
 	NoDB             bool
 	Timeout          time.Duration
-	ConnTimout       time.Duration
+	ConnTimeout      time.Duration
 	SlowQuery        time.Duration
 	MaxRows          int64
 	MaxRowsSet       bool
@@ -54,11 +54,11 @@ type Options struct {
 // Parse parses command-line arguments in mongosh-compatible style.
 func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	opts := &Options{
-		Host:       "localhost",
-		Port:       27017,
-		Database:   "test",
-		Timeout:    30 * time.Second,
-		ConnTimout: 10 * time.Second,
+		Host:        "localhost",
+		Port:        27017,
+		Database:    "test",
+		Timeout:     30 * time.Second,
+		ConnTimeout: 10 * time.Second,
 	}
 
 	var directFlag bool
@@ -95,7 +95,7 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	fs.Lookup("json").NoOptDefVal = "relaxed"
 	fs.BoolVar(&opts.NoColor, "no-color", false, "Disable ANSI color output")
 	fs.DurationVar(&opts.Timeout, "timeout", opts.Timeout, "Default timeout per database operation")
-	fs.DurationVar(&opts.ConnTimout, "connect-timeout", opts.ConnTimout, "Timeout for initial connection and server selection")
+	fs.DurationVar(&opts.ConnTimeout, "connect-timeout", opts.ConnTimeout, "Timeout for initial connection and server selection")
 	fs.DurationVar(&opts.SlowQuery, "slow-query", 0, "Warn when a query takes at least this duration (e.g. 500ms, 1s)")
 	fs.Int64Var(&opts.MaxRows, "max-rows", 0, "Default row cap for SQL SELECT without LIMIT (0 = unlimited; interactive default: 1000)")
 	fs.BoolVarP(&opts.Version, "version", "v", false, "Show version information")
@@ -223,7 +223,7 @@ func (o *Options) applySavedProfile(fs *pflag.FlagSet) error {
 		if err != nil {
 			return fmt.Errorf("profile %q invalid connect_timeout %q: %w", o.Profile, p.ConnectTimeout, err)
 		}
-		o.ConnTimout = d
+		o.ConnTimeout = d
 	}
 	if p.SlowQuery != "" && !fs.Changed("slow-query") {
 		d, err := time.ParseDuration(p.SlowQuery)
@@ -282,7 +282,7 @@ func (o *Options) applyURIWithOverrides(rawURI string, fs *pflag.FlagSet) error 
 				u.Scheme = "mongodb"
 			}
 			if fs.Changed("host") {
-				u.Host = net.JoinHostPort(o.Host, strconv.Itoa(o.Port))
+				u.Host = formatHostPort(o.Host, o.Port)
 			} else if isMultiHost {
 				u.Host = replaceSeedPorts(u.Host, o.Port)
 			} else {
@@ -290,20 +290,20 @@ func (o *Options) applyURIWithOverrides(rawURI string, fs *pflag.FlagSet) error 
 				if h := u.Hostname(); h != "" {
 					host = h
 				}
-				u.Host = net.JoinHostPort(host, strconv.Itoa(o.Port))
+				u.Host = formatHostPort(host, o.Port)
 			}
 		} else {
 			// Only --host changed.
 			if u.Scheme == "mongodb+srv" {
 				u.Host = o.Host
 			} else if isMultiHost {
-				u.Host = net.JoinHostPort(o.Host, strconv.Itoa(o.Port))
+				u.Host = formatHostPort(o.Host, o.Port)
 			} else {
 				port := u.Port()
 				if port == "" {
 					port = strconv.Itoa(o.Port)
 				}
-				u.Host = net.JoinHostPort(o.Host, port)
+				u.Host = net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(o.Host, "["), "]"), port)
 			}
 		}
 	}
@@ -378,6 +378,92 @@ func replaceSeedPorts(hostList string, port int) string {
 	return strings.Join(out, ",")
 }
 
+func formatHostPort(host string, port int) string {
+	cleanHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	return net.JoinHostPort(cleanHost, strconv.Itoa(port))
+}
+
+func parseHostPortTarget(raw string) (host string, port int, hasPort bool, err error) {
+	if strings.HasPrefix(raw, "[") {
+		if strings.HasSuffix(raw, "]") {
+			inner := raw[1 : len(raw)-1]
+			if inner == "" {
+				return "", 0, false, fmt.Errorf("invalid host %q", raw)
+			}
+			return inner, 0, false, nil
+		}
+		h, pStr, splitErr := net.SplitHostPort(raw)
+		if splitErr != nil {
+			return "", 0, false, fmt.Errorf("invalid host:port %q: %w", raw, splitErr)
+		}
+		p, convErr := strconv.Atoi(pStr)
+		if convErr != nil || p <= 0 || p > 65535 {
+			return "", 0, false, fmt.Errorf("invalid port %q in %q", pStr, raw)
+		}
+		return h, p, true, nil
+	}
+
+	// Bare IPv6 literal without brackets (e.g. "::1", "2001:db8::1").
+	if strings.Count(raw, ":") >= 2 {
+		if ip := net.ParseIP(raw); ip != nil {
+			return raw, 0, false, nil
+		}
+		return "", 0, false, fmt.Errorf("invalid IPv6 host %q (wrap IPv6 address in brackets when specifying a port, e.g. [%s]:27017)", raw, raw)
+	}
+
+	if strings.Contains(raw, ":") {
+		h, pStr, splitErr := net.SplitHostPort(raw)
+		if splitErr != nil {
+			return "", 0, false, fmt.Errorf("invalid host:port %q: %w", raw, splitErr)
+		}
+		p, convErr := strconv.Atoi(pStr)
+		if convErr != nil || p <= 0 || p > 65535 {
+			return "", 0, false, fmt.Errorf("invalid port %q in %q", pStr, raw)
+		}
+		return h, p, true, nil
+	}
+
+	return raw, 0, false, nil
+}
+
+func (o *Options) overrideURIHostPort(host string, port int, hasPort bool) error {
+	u, err := url.Parse(o.URI)
+	if err != nil {
+		return fmt.Errorf("invalid connection URI %q: %w", o.URI, err)
+	}
+	cleanHost := strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
+	isIPv6 := strings.Contains(cleanHost, ":")
+	if hasPort || isIPv6 {
+		if u.Scheme == "mongodb+srv" {
+			u.Scheme = "mongodb"
+		}
+		effectivePort := port
+		if !hasPort {
+			if existing := u.Port(); existing != "" && !strings.Contains(u.Host, ",") {
+				if parsed, err := strconv.Atoi(existing); err == nil && parsed > 0 {
+					effectivePort = parsed
+				}
+			}
+			if effectivePort <= 0 {
+				effectivePort = o.Port
+			}
+		}
+		u.Host = net.JoinHostPort(cleanHost, strconv.Itoa(effectivePort))
+	} else if u.Scheme == "mongodb+srv" {
+		u.Host = cleanHost
+	} else {
+		effectivePort := strconv.Itoa(o.Port)
+		if !strings.Contains(u.Host, ",") {
+			if existing := u.Port(); existing != "" {
+				effectivePort = existing
+			}
+		}
+		u.Host = net.JoinHostPort(cleanHost, effectivePort)
+	}
+	o.URI = u.String()
+	return nil
+}
+
 func (o *Options) applyPositionalTarget(target string) error {
 	if strings.HasPrefix(target, "mongodb://") || strings.HasPrefix(target, "mongodb+srv://") {
 		u, err := url.Parse(target)
@@ -398,30 +484,45 @@ func (o *Options) applyPositionalTarget(target string) error {
 	}
 
 	if strings.Contains(target, "/") {
-		parts := strings.SplitN(target, "/", 2)
-		hostPort := parts[0]
-		if parts[1] != "" {
-			o.Database = parts[1]
+		hostPart, dbPart, _ := strings.Cut(target, "/")
+		if dbPart != "" {
+			o.Database = dbPart
 		}
-		if strings.Contains(hostPort, ":") {
-			hp := strings.SplitN(hostPort, ":", 2)
-			o.Host = hp[0]
-			var p int
-			if _, err := fmt.Sscanf(hp[1], "%d", &p); err == nil && p > 0 {
-				o.Port = p
+		if hostPart != "" {
+			host, port, hasPort, err := parseHostPortTarget(hostPart)
+			if err != nil {
+				return err
 			}
-		} else if hostPort != "" {
-			o.Host = hostPort
+			if host != "" {
+				o.Host = host
+			}
+			if hasPort {
+				o.Port = port
+			}
+			if o.URI != "" {
+				if err := o.overrideURIHostPort(o.Host, port, hasPort); err != nil {
+					return err
+				}
+			}
 		}
 		return nil
 	}
 
-	if strings.Contains(target, ":") {
-		hp := strings.SplitN(target, ":", 2)
-		o.Host = hp[0]
-		var p int
-		if _, err := fmt.Sscanf(hp[1], "%d", &p); err == nil && p > 0 {
-			o.Port = p
+	if strings.Contains(target, ":") || strings.HasPrefix(target, "[") {
+		host, port, hasPort, err := parseHostPortTarget(target)
+		if err != nil {
+			return err
+		}
+		if host != "" {
+			o.Host = host
+		}
+		if hasPort {
+			o.Port = port
+		}
+		if o.URI != "" {
+			if err := o.overrideURIHostPort(o.Host, port, hasPort); err != nil {
+				return err
+			}
 		}
 		return nil
 	}
@@ -433,7 +534,7 @@ func (o *Options) applyPositionalTarget(target string) error {
 func (o *Options) buildURI() string {
 	u := &url.URL{
 		Scheme: "mongodb",
-		Host:   fmt.Sprintf("%s:%d", o.Host, o.Port),
+		Host:   formatHostPort(o.Host, o.Port),
 		Path:   "/" + o.Database,
 	}
 	if o.Username != "" {

@@ -19,10 +19,14 @@ const (
 	PlanDelete    PlanKind = "delete"
 )
 
-// UpsertOp represents a single compiled updateOne(..., {upsert: true}) operation.
+// UpsertOp represents a single compiled upsert operation.
+// When InsertDoc is non-empty, execution performs UpdateOne(Filter, Update) without
+// upsert and falls back to InsertOne(InsertDoc) on zero matches (with duplicate-key
+// retry), avoiding ambiguity for existing _id-only documents on ON CONFLICT (_id).
 type UpsertOp struct {
-	Filter bson.D
-	Update any // bson.D (classic update operators) or bson.A (update pipeline)
+	Filter    bson.D
+	Update    any    // bson.D (classic update operators) or bson.A (update pipeline)
+	InsertDoc bson.D // non-empty when two-phase update-or-insert is required
 }
 
 // Plan is the compiled MongoDB execution plan for a SQL statement.

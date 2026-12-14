@@ -42,6 +42,7 @@ type Engine struct {
 	errOut        io.Writer
 	outFile       *os.File
 	collCache     map[collCacheKey]*goja.Object
+	openCursors   map[*ShellCursor]struct{}
 	lastCursor    *ShellCursor
 	lastSQLCursor *SQLCursor
 	sqlFormat     string
@@ -72,6 +73,7 @@ func New(session *client.Session, formatter *output.Formatter) *Engine {
 		out:          formatter.Out,
 		errOut:       os.Stderr,
 		collCache:    make(map[collCacheKey]*goja.Object),
+		openCursors:  make(map[*ShellCursor]struct{}),
 		sqlFormat:    "table",
 		sqlPageSize:  defaultSQLPageSize,
 	}
@@ -136,6 +138,23 @@ func (e *Engine) getCollectionObject(dbName, collName string) *goja.Object {
 	return obj
 }
 
+func (e *Engine) trackCursor(c *ShellCursor) {
+	if c == nil {
+		return
+	}
+	if e.openCursors == nil {
+		e.openCursors = make(map[*ShellCursor]struct{})
+	}
+	e.openCursors[c] = struct{}{}
+}
+
+func (e *Engine) untrackCursor(c *ShellCursor) {
+	if c == nil || e.openCursors == nil {
+		return
+	}
+	delete(e.openCursors, c)
+}
+
 func (e *Engine) closeActiveCursors() {
 	if e.lastCursor != nil {
 		e.lastCursor.Close()
@@ -145,6 +164,20 @@ func (e *Engine) closeActiveCursors() {
 		e.lastSQLCursor.Close()
 		e.lastSQLCursor = nil
 	}
+}
+
+func (e *Engine) closeAllTrackedCursors() {
+	if len(e.openCursors) == 0 {
+		return
+	}
+	cursors := make([]*ShellCursor, 0, len(e.openCursors))
+	for c := range e.openCursors {
+		cursors = append(cursors, c)
+	}
+	for _, c := range cursors {
+		c.Close()
+	}
+	clear(e.openCursors)
 }
 
 func (e *Engine) closeOutFile() error {
@@ -158,9 +191,12 @@ func (e *Engine) closeOutFile() error {
 	return nil
 }
 
-// Close releases any open cursors and flushes/closes any active \out output file.
+// Close releases all open cursors (including tracked JS cursors), clears cached
+// collection wrappers, and flushes/closes any active \out output file.
 func (e *Engine) Close() error {
 	e.closeActiveCursors()
+	e.closeAllTrackedCursors()
+	clear(e.collCache)
 	return e.closeOutFile()
 }
 
@@ -182,7 +218,11 @@ func (e *Engine) registerGlobals() {
 	})
 	_ = vm.Set("printjson", func(call goja.FunctionCall) goja.Value {
 		for _, arg := range call.Arguments {
-			e.outFormatter.Print(bsonconv.JSToBSON(vm, arg))
+			val, err := bsonconv.JSToBSON(vm, arg)
+			if err != nil {
+				panic(vm.NewTypeError("printjson: %v", err))
+			}
+			e.outFormatter.Print(val)
 		}
 		return goja.Undefined()
 	})
@@ -248,6 +288,11 @@ func (e *Engine) registerGlobals() {
 	}
 	_ = vm.Set("quit", exitFn)
 	_ = vm.Set("exit", exitFn)
+}
+
+// ExitRequested reports whether quit() or exit() has been invoked.
+func (e *Engine) ExitRequested() bool {
+	return e.exitReq
 }
 
 // ExitCode returns the exit code requested by quit(n) / exit(n).
@@ -349,7 +394,11 @@ func (e *Engine) evalSingle(trimmed string) (bool, error) {
 		return false, err
 	}
 
-	e.outFormatter.Print(bsonconv.JSToBSON(e.vm, val))
+	bsonVal, err := bsonconv.JSToBSON(e.vm, val)
+	if err != nil {
+		return false, err
+	}
+	e.outFormatter.Print(bsonVal)
 	printTiming()
 	return false, nil
 }

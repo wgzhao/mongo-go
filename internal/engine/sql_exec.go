@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strconv"
@@ -125,11 +126,43 @@ func (e *Engine) handleSQL(query string) error {
 	case sql.PlanUpsert:
 		if len(plan.UpsertOps) == 1 {
 			op := plan.UpsertOps[0]
-			res, err := coll.UpdateOne(ctx, op.Filter, op.Update, options.UpdateOne().SetUpsert(true))
+			res, err := executeSingleUpsert(ctx, coll, op)
 			if err != nil {
 				return err
 			}
 			e.printSQLValue(updateResultDoc(res))
+			e.printPlanWarnings(plan.Warnings)
+			return nil
+		}
+		hasTwoPhase := false
+		for _, op := range plan.UpsertOps {
+			if len(op.InsertDoc) > 0 {
+				hasTwoPhase = true
+				break
+			}
+		}
+		if hasTwoPhase {
+			var matched, modified, upserted int64
+			upsertedIDs := bson.D{}
+			for i, op := range plan.UpsertOps {
+				res, err := executeSingleUpsert(ctx, coll, op)
+				if err != nil {
+					return err
+				}
+				matched += res.MatchedCount
+				modified += res.ModifiedCount
+				upserted += res.UpsertedCount
+				if res.UpsertedID != nil {
+					upsertedIDs = append(upsertedIDs, bson.E{Key: strconv.Itoa(i), Value: res.UpsertedID})
+				}
+			}
+			e.printSQLValue(bson.D{
+				{Key: "acknowledged", Value: true},
+				{Key: "matchedCount", Value: countVal(matched)},
+				{Key: "modifiedCount", Value: countVal(modified)},
+				{Key: "upsertedCount", Value: countVal(upserted)},
+				{Key: "upsertedIds", Value: upsertedIDs},
+			})
 			e.printPlanWarnings(plan.Warnings)
 			return nil
 		}
@@ -181,6 +214,31 @@ func (e *Engine) handleSQL(query string) error {
 	}
 
 	return nil
+}
+
+func executeSingleUpsert(ctx context.Context, coll *mongo.Collection, op sql.UpsertOp) (*mongo.UpdateResult, error) {
+	if len(op.InsertDoc) == 0 {
+		return coll.UpdateOne(ctx, op.Filter, op.Update, options.UpdateOne().SetUpsert(true))
+	}
+	res, err := coll.UpdateOne(ctx, op.Filter, op.Update)
+	if err != nil {
+		return nil, err
+	}
+	if res.MatchedCount > 0 {
+		return res, nil
+	}
+	insRes, err := coll.InsertOne(ctx, op.InsertDoc)
+	if err == nil {
+		return &mongo.UpdateResult{
+			Acknowledged:  insRes.Acknowledged,
+			UpsertedCount: 1,
+			UpsertedID:    insRes.InsertedID,
+		}, nil
+	}
+	if mongo.IsDuplicateKeyError(err) {
+		return coll.UpdateOne(ctx, op.Filter, op.Update)
+	}
+	return nil, err
 }
 
 type rowStreamWriter interface {

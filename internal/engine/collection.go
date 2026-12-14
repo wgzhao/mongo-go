@@ -11,6 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/wgzhao/mongo-go/internal/bsonconv"
+	"github.com/wgzhao/mongo-go/internal/bsonutil"
 )
 
 type collectionWrapper struct {
@@ -164,7 +165,10 @@ func (w *collectionWrapper) insertMany(call goja.FunctionCall) goja.Value {
 		panic(vm.NewTypeError("insertMany requires an array of documents"))
 	}
 	coll := w.getColl()
-	raw := bsonconv.JSToBSON(vm, call.Arguments[0])
+	raw, err := bsonconv.JSToBSON(vm, call.Arguments[0])
+	if err != nil {
+		panic(vm.NewTypeError("insertMany: %v", err))
+	}
 	arr, ok := raw.(bson.A)
 	if !ok {
 		panic(vm.NewTypeError("insertMany requires an array of documents"))
@@ -221,7 +225,10 @@ func (w *collectionWrapper) updateOne(call goja.FunctionCall) goja.Value {
 	if err != nil {
 		panic(vm.NewTypeError("updateOne filter: %v", err))
 	}
-	update := bsonconv.JSToBSON(vm, call.Arguments[1])
+	update, err := bsonconv.JSToBSON(vm, call.Arguments[1])
+	if err != nil {
+		panic(vm.NewTypeError("updateOne update: %v", err))
+	}
 	opts := options.UpdateOne()
 	if len(call.Arguments) >= 3 {
 		if optDoc, err := bsonconv.JSToDoc(vm, call.Arguments[2]); err == nil {
@@ -253,7 +260,10 @@ func (w *collectionWrapper) updateMany(call goja.FunctionCall) goja.Value {
 	if err != nil {
 		panic(vm.NewTypeError("updateMany filter: %v", err))
 	}
-	update := bsonconv.JSToBSON(vm, call.Arguments[1])
+	update, err := bsonconv.JSToBSON(vm, call.Arguments[1])
+	if err != nil {
+		panic(vm.NewTypeError("updateMany update: %v", err))
+	}
 	opts := options.UpdateMany()
 	if len(call.Arguments) >= 3 {
 		if optDoc, err := bsonconv.JSToDoc(vm, call.Arguments[2]); err == nil {
@@ -386,7 +396,10 @@ func (w *collectionWrapper) findOneAndUpdate(call goja.FunctionCall) goja.Value 
 	if err != nil {
 		panic(vm.NewTypeError("findOneAndUpdate filter: %v", err))
 	}
-	update := bsonconv.JSToBSON(vm, call.Arguments[1])
+	update, err := bsonconv.JSToBSON(vm, call.Arguments[1])
+	if err != nil {
+		panic(vm.NewTypeError("findOneAndUpdate update: %v", err))
+	}
 	opts := options.FindOneAndUpdate()
 	if len(call.Arguments) >= 3 {
 		if optDoc, err := bsonconv.JSToDoc(vm, call.Arguments[2]); err == nil {
@@ -503,7 +516,10 @@ func (w *collectionWrapper) bulkWrite(call goja.FunctionCall) goja.Value {
 		panic(vm.NewTypeError("bulkWrite requires an array of operations"))
 	}
 	coll := w.getColl()
-	raw := bsonconv.JSToBSON(vm, call.Arguments[0])
+	raw, err := bsonconv.JSToBSON(vm, call.Arguments[0])
+	if err != nil {
+		panic(vm.NewTypeError("bulkWrite operations: %v", err))
+	}
 	arr, ok := raw.(bson.A)
 	if !ok {
 		panic(vm.NewTypeError("bulkWrite operations must be an array"))
@@ -634,7 +650,10 @@ func (w *collectionWrapper) aggregate(call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError("aggregate requires a pipeline array"))
 	}
-	raw := bsonconv.JSToBSON(vm, call.Arguments[0])
+	raw, err := bsonconv.JSToBSON(vm, call.Arguments[0])
+	if err != nil {
+		panic(vm.NewTypeError("aggregate pipeline: %v", err))
+	}
 	pipeline, ok := raw.(bson.A)
 	if !ok {
 		panic(vm.NewTypeError("aggregate pipeline must be an array"))
@@ -673,7 +692,10 @@ func (w *collectionWrapper) createIndexes(call goja.FunctionCall) goja.Value {
 		panic(vm.NewTypeError("createIndexes requires an array of key documents"))
 	}
 	coll := w.getColl()
-	raw := bsonconv.JSToBSON(vm, call.Arguments[0])
+	raw, err := bsonconv.JSToBSON(vm, call.Arguments[0])
+	if err != nil {
+		panic(vm.NewTypeError("createIndexes: %v", err))
+	}
 	arr, ok := raw.(bson.A)
 	if !ok {
 		panic(vm.NewTypeError("createIndexes requires an array"))
@@ -714,15 +736,51 @@ func (w *collectionWrapper) getIndexes(call goja.FunctionCall) goja.Value {
 	return bsonconv.BSONToJS(vm, idxs)
 }
 
+func parseDropIndexArg(vm *goja.Runtime, arg goja.Value) (indexName string, keySpec bson.D, err error) {
+	if arg == nil || goja.IsUndefined(arg) || goja.IsNull(arg) {
+		return "", nil, fmt.Errorf("dropIndex requires an index name or key specification document")
+	}
+	if obj, ok := arg.(*goja.Object); ok {
+		doc, err := bsonconv.JSToDoc(vm, obj)
+		if err != nil {
+			return "", nil, fmt.Errorf("dropIndex key specification: %w", err)
+		}
+		if len(doc) == 0 {
+			return "", nil, fmt.Errorf("dropIndex key specification cannot be empty")
+		}
+		return "", doc, nil
+	}
+	name := arg.String()
+	if name == "" {
+		return "", nil, fmt.Errorf("dropIndex index name cannot be empty")
+	}
+	return name, nil, nil
+}
+
 func (w *collectionWrapper) dropIndex(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
 	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError("dropIndex requires an index name"))
+		panic(vm.NewTypeError("dropIndex requires an index name or key specification document"))
+	}
+	indexName, keySpec, err := parseDropIndexArg(vm, call.Arguments[0])
+	if err != nil {
+		panic(vm.NewTypeError("%v", err))
 	}
 	coll := w.getColl()
 	ctx, cancel := w.eng.session.OpContext()
 	defer cancel()
-	if err := coll.Indexes().DropOne(ctx, call.Arguments[0].String()); err != nil {
+	if len(keySpec) > 0 {
+		var res bson.D
+		cmd := bson.D{
+			{Key: "dropIndexes", Value: w.collName},
+			{Key: "index", Value: keySpec},
+		}
+		if err := w.eng.session.SiblingDB(w.dbName).RunCommand(ctx, cmd).Decode(&res); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return bsonconv.BSONToJS(vm, res)
+	}
+	if err := coll.Indexes().DropOne(ctx, indexName); err != nil {
 		panic(vm.NewGoError(err))
 	}
 	return bsonconv.BSONToJS(vm, bson.D{{Key: "ok", Value: 1}})
@@ -751,15 +809,63 @@ func (w *collectionWrapper) drop(call goja.FunctionCall) goja.Value {
 	return vm.ToValue(true)
 }
 
+func flattenCollStats(raw bson.D) bson.D {
+	out := make(bson.D, 0, len(raw)+16)
+	var storageStats bson.D
+	hasOK := false
+	for _, kv := range raw {
+		if kv.Key == "storageStats" {
+			if sub, ok := kv.Value.(bson.D); ok {
+				storageStats = sub
+				continue
+			}
+		}
+		if kv.Key == "ok" {
+			hasOK = true
+		}
+		out = append(out, kv)
+	}
+	existing := make(map[string]bool, len(out))
+	for _, kv := range out {
+		existing[kv.Key] = true
+	}
+	for _, kv := range storageStats {
+		if !existing[kv.Key] {
+			out = append(out, kv)
+		}
+	}
+	if !hasOK {
+		out = append(out, bson.E{Key: "ok", Value: int32(1)})
+	}
+	return out
+}
+
 func (w *collectionWrapper) getCollStats() bson.D {
-	_ = w.getColl()
+	coll := w.getColl()
 	ctx, cancel := w.eng.session.OpContext()
 	defer cancel()
-	var res bson.D
-	if err := w.eng.session.SiblingDB(w.dbName).RunCommand(ctx, bson.D{{Key: "collStats", Value: w.collName}}).Decode(&res); err != nil {
+	pipeline := bson.A{
+		bson.D{{Key: "$collStats", Value: bson.D{{Key: "storageStats", Value: bson.D{}}}}},
+	}
+	cur, err := coll.Aggregate(ctx, pipeline)
+	if err != nil {
 		panic(w.eng.vm.NewGoError(err))
 	}
-	return res
+	defer cur.Close(ctx)
+	if !cur.Next(ctx) {
+		if err := cur.Err(); err != nil {
+			panic(w.eng.vm.NewGoError(err))
+		}
+		return bson.D{
+			{Key: "ns", Value: w.dbName + "." + w.collName},
+			{Key: "ok", Value: int32(1)},
+		}
+	}
+	var raw bson.D
+	if err := cur.Decode(&raw); err != nil {
+		panic(w.eng.vm.NewGoError(err))
+	}
+	return flattenCollStats(raw)
 }
 
 func (w *collectionWrapper) stats() goja.Value {
@@ -780,7 +886,14 @@ func (w *collectionWrapper) totalIndexSize() goja.Value {
 
 func (w *collectionWrapper) totalSize() goja.Value {
 	st := w.getCollStats()
-	return w.eng.vm.ToValue(toInt64(docField(st, "storageSize")) + toInt64(docField(st, "totalIndexSize")))
+	if total := docField(st, "totalSize"); total != nil {
+		if n, ok := bsonutil.ToInt64(total); ok {
+			return w.eng.vm.ToValue(n)
+		}
+	}
+	storage, _ := bsonutil.ToInt64(docField(st, "storageSize"))
+	index, _ := bsonutil.ToInt64(docField(st, "totalIndexSize"))
+	return w.eng.vm.ToValue(storage + index)
 }
 
 func (w *collectionWrapper) isCapped() bool {
@@ -846,8 +959,8 @@ func applyIndexOpts(idxOpts *options.IndexOptionsBuilder, optDoc bson.D) {
 				idxOpts.SetSparse(b)
 			}
 		case "expireAfterSeconds":
-			if n, ok := kv.Value.(int32); ok {
-				idxOpts.SetExpireAfterSeconds(n)
+			if n, ok := bsonutil.ToInt64(kv.Value); ok && n >= math.MinInt32 && n <= math.MaxInt32 {
+				idxOpts.SetExpireAfterSeconds(int32(n))
 			}
 		}
 	}
@@ -860,19 +973,6 @@ func docField(doc bson.D, key string) any {
 		}
 	}
 	return nil
-}
-
-func toInt64(v any) int64 {
-	switch n := v.(type) {
-	case int32:
-		return int64(n)
-	case int64:
-		return n
-	case float64:
-		return int64(n)
-	default:
-		return 0
-	}
 }
 
 func countVal(n int64) any {

@@ -51,9 +51,34 @@ func (p *Plan) FormatExplain() string {
 	case PlanUpsert:
 		if len(p.UpsertOps) == 1 {
 			op := p.UpsertOps[0]
+			if len(op.InsertDoc) > 0 {
+				return fmt.Sprintf("if (db.%s.updateOne(%s, %s).matchedCount === 0) { db.%s.insertOne(%s); }",
+					p.Collection, mustExtJSON(op.Filter), mustExtJSONUpdate(op.Update), p.Collection, mustExtJSON(op.InsertDoc))
+			}
 			return fmt.Sprintf("db.%s.updateOne(%s, %s, {\"upsert\":true})", p.Collection, mustExtJSON(op.Filter), mustExtJSONUpdate(op.Update))
 		}
+		hasTwoPhase := false
+		for _, op := range p.UpsertOps {
+			if len(op.InsertDoc) > 0 {
+				hasTwoPhase = true
+				break
+			}
+		}
 		var sb strings.Builder
+		if hasTwoPhase {
+			for i, op := range p.UpsertOps {
+				if i > 0 {
+					sb.WriteByte('\n')
+				}
+				if len(op.InsertDoc) > 0 {
+					sb.WriteString(fmt.Sprintf("if (db.%s.updateOne(%s, %s).matchedCount === 0) { db.%s.insertOne(%s); }",
+						p.Collection, mustExtJSON(op.Filter), mustExtJSONUpdate(op.Update), p.Collection, mustExtJSON(op.InsertDoc)))
+				} else {
+					sb.WriteString(fmt.Sprintf("db.%s.updateOne(%s, %s, {\"upsert\":true});", p.Collection, mustExtJSON(op.Filter), mustExtJSONUpdate(op.Update)))
+				}
+			}
+			return sb.String()
+		}
 		sb.WriteString(fmt.Sprintf("db.%s.bulkWrite([\n", p.Collection))
 		for i, op := range p.UpsertOps {
 			sb.WriteString(fmt.Sprintf("  {\"updateOne\":{\"filter\":%s,\"update\":%s,\"upsert\":true}}", mustExtJSON(op.Filter), mustExtJSONUpdate(op.Update)))

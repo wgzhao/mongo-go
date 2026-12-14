@@ -15,6 +15,7 @@ import (
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/output"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 func TestIsIncomplete(t *testing.T) {
@@ -1149,5 +1150,195 @@ func TestEngineOutputAndErrOutDecoupling(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "Warning: slow query (") {
 		t.Fatalf("expected slow query warning on injected errOut, got:\n%s", errBuf.String())
+	}
+}
+
+func TestCursorTrackingCloseAndEngineClose(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+
+	// 1. JS cursor.close() and cursor.isClosed() release underlying iterator and untrack cursor.
+	iter1 := &sliceDocIterator{docs: makeTestDocs(5)}
+	cur1 := newFindCursor(eng, "test", "users", bson.D{}, nil)
+	cur1.opened = true
+	cur1.live.iter = iter1
+	_ = eng.vm.Set("c1", cur1.toJSObject(eng.vm))
+
+	if _, err := eng.Eval(`
+		if (c1.isClosed()) { throw new Error("c1 should start open"); }
+		c1.next();
+		c1.close();
+		if (!c1.isClosed()) { throw new Error("c1 should be closed after close()"); }
+		if (c1.hasNext()) { throw new Error("closed cursor should not have next"); }
+	`); err != nil {
+		t.Fatalf("cursor.close()/isClosed() check failed: %v", err)
+	}
+	if !iter1.closed {
+		t.Fatal("expected underlying iterator to be closed by JS close()")
+	}
+	if _, tracked := eng.openCursors[cur1]; tracked {
+		t.Fatal("expected closed cursor to be untracked from eng.openCursors")
+	}
+
+	// 2. Drained cursor automatically untracks itself on exhaustion.
+	iter2 := &sliceDocIterator{docs: makeTestDocs(2)}
+	cur2 := newFindCursor(eng, "test", "users", bson.D{}, nil)
+	cur2.opened = true
+	cur2.live.iter = iter2
+	_ = eng.vm.Set("c2", cur2.toJSObject(eng.vm))
+	if _, err := eng.Eval(`c2.toArray(); if (!c2.isClosed()) { throw new Error("drained cursor should report closed"); }`); err != nil {
+		t.Fatalf("drained cursor check failed: %v", err)
+	}
+	if _, tracked := eng.openCursors[cur2]; tracked {
+		t.Fatal("expected exhausted cursor to be untracked from eng.openCursors")
+	}
+
+	// 3. Undrained JS cursor is closed by Engine.Close(), and collCache is cleared.
+	if _, err := eng.Eval(`db.users.getName()`); err != nil {
+		t.Fatalf("populate collCache: %v", err)
+	}
+	if len(eng.collCache) == 0 {
+		t.Fatal("expected collCache to be populated")
+	}
+	iter3 := &sliceDocIterator{docs: makeTestDocs(10)}
+	cur3 := newFindCursor(eng, "test", "users", bson.D{}, nil)
+	cur3.opened = true
+	cur3.live.iter = iter3
+	_ = eng.vm.Set("c3", cur3.toJSObject(eng.vm))
+	if _, err := eng.Eval(`c3.next()`); err != nil {
+		t.Fatalf("c3.next(): %v", err)
+	}
+	if iter3.closed {
+		t.Fatal("expected c3 to remain open before Engine.Close()")
+	}
+
+	if err := eng.Close(); err != nil {
+		t.Fatalf("Engine.Close(): %v", err)
+	}
+	if !iter3.closed || !cur3.IsClosed() {
+		t.Fatal("expected Engine.Close() to close tracked undrained JS cursor")
+	}
+	if len(eng.openCursors) != 0 {
+		t.Fatalf("expected openCursors empty after Close(), got %d", len(eng.openCursors))
+	}
+	if len(eng.collCache) != 0 {
+		t.Fatalf("expected collCache cleared after Close(), got %d", len(eng.collCache))
+	}
+}
+
+func TestCircularJSObjectSafeInEngine(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+	defer eng.Close()
+
+	// Returning a circular JS object to REPL printer must return an error, not panic.
+	if _, err := eng.Eval(`var cyc = { a: 1 }; cyc.self = cyc; cyc`); err == nil || !strings.Contains(err.Error(), "circular reference") {
+		t.Fatalf("expected circular reference error from Eval, got %v", err)
+	}
+
+	// printjson and collection methods throw catchable JS TypeErrors on circular input.
+	if _, err := eng.Eval(`
+		var caught = 0;
+		try { printjson(cyc); } catch (e) { if (String(e).indexOf("circular") >= 0) caught++; }
+		try { db.users.find(cyc); } catch (e) { if (String(e).indexOf("circular") >= 0) caught++; }
+		try { db.users.aggregate([cyc]); } catch (e) { if (String(e).indexOf("circular") >= 0) caught++; }
+		if (caught !== 3) { throw new Error("expected 3 caught circular errors, got " + caught); }
+	`); err != nil {
+		t.Fatalf("JS circular error catch test failed: %v", err)
+	}
+}
+
+func TestCollStatsFlattenAndIndexHelpers(t *testing.T) {
+	// 1. flattenCollStats flattens nested storageStats from $collStats while keeping ns/ok.
+	raw := bson.D{
+		{Key: "ns", Value: "app.orders"},
+		{Key: "host", Value: "localhost:27017"},
+		{Key: "storageStats", Value: bson.D{
+			{Key: "size", Value: int64(512)},
+			{Key: "storageSize", Value: int64(4096)},
+			{Key: "totalIndexSize", Value: int64(8192)},
+			{Key: "totalSize", Value: int64(12288)},
+			{Key: "capped", Value: false},
+		}},
+	}
+	flat := flattenCollStats(raw)
+	if docField(flat, "ns") != "app.orders" ||
+		docField(flat, "size") != int64(512) ||
+		docField(flat, "storageSize") != int64(4096) ||
+		docField(flat, "totalIndexSize") != int64(8192) ||
+		docField(flat, "totalSize") != int64(12288) ||
+		docField(flat, "capped") != false ||
+		docField(flat, "ok") != int32(1) {
+		t.Fatalf("unexpected flattened collStats: %#v", flat)
+	}
+
+	// 2. applyIndexOpts accepts int32, int64, and float64 expireAfterSeconds (and ignores out-of-range values).
+	for _, tc := range []struct {
+		val  any
+		want int32
+	}{
+		{int32(60), 60},
+		{int64(3600), 3600},
+		{float64(7200), 7200},
+	} {
+		ib := options.Index()
+		applyIndexOpts(ib, bson.D{{Key: "expireAfterSeconds", Value: tc.val}})
+		var resolved options.IndexOptions
+		for _, fn := range ib.List() {
+			if err := fn(&resolved); err != nil {
+				t.Fatalf("apply index opt (%T): %v", tc.val, err)
+			}
+		}
+		if resolved.ExpireAfterSeconds == nil || *resolved.ExpireAfterSeconds != tc.want {
+			t.Fatalf("expireAfterSeconds(%T=%v) = %v, want %d", tc.val, tc.val, resolved.ExpireAfterSeconds, tc.want)
+		}
+	}
+	ibOverflow := options.Index()
+	applyIndexOpts(ibOverflow, bson.D{{Key: "expireAfterSeconds", Value: int64(1 << 40)}})
+	var resolvedOverflow options.IndexOptions
+	for _, fn := range ibOverflow.List() {
+		_ = fn(&resolvedOverflow)
+	}
+	if resolvedOverflow.ExpireAfterSeconds != nil {
+		t.Fatalf("expected out-of-range expireAfterSeconds to be ignored, got %d", *resolvedOverflow.ExpireAfterSeconds)
+	}
+
+	// 3. parseDropIndexArg accepts string index names and key-spec documents.
+	opts, _, _ := config.Parse([]string{"--nodb"})
+	sess, _ := client.Connect(context.Background(), opts)
+	eng := New(sess, output.New(&bytes.Buffer{}, "", false))
+	defer eng.Close()
+
+	strArg, _ := eng.vm.RunString(`"idx_email"`)
+	name, spec, err := parseDropIndexArg(eng.vm, strArg)
+	if err != nil || name != "idx_email" || len(spec) != 0 {
+		t.Fatalf("parseDropIndexArg(string) = (%q, %#v, %v)", name, spec, err)
+	}
+
+	docArg, _ := eng.vm.RunString(`({ email: 1, createdAt: -1 })`)
+	name, spec, err = parseDropIndexArg(eng.vm, docArg)
+	if err != nil || name != "" || len(spec) != 2 || spec[0].Key != "email" || spec[1].Key != "createdAt" {
+		t.Fatalf("parseDropIndexArg(doc) = (%q, %#v, %v)", name, spec, err)
+	}
+
+	emptyDocArg, _ := eng.vm.RunString(`({})`)
+	if _, _, err := parseDropIndexArg(eng.vm, emptyDocArg); err == nil {
+		t.Fatal("expected error for empty dropIndex key spec")
 	}
 }

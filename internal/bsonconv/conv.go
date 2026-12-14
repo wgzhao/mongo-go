@@ -3,6 +3,7 @@ package bsonconv
 import (
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -11,7 +12,12 @@ import (
 
 	"github.com/dop251/goja"
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/wgzhao/mongo-go/internal/bsonutil"
 )
+
+// ErrCircularReference is returned when a JS object or array contains a reference cycle.
+var ErrCircularReference = errors.New("circular reference detected in JS value")
 
 // Custom BSON wrapper tags stored inside Goja JS objects so round-trip conversions
 // preserve exact BSON types (ObjectId, ISODate, NumberInt, NumberLong, Decimal128, etc.).
@@ -44,7 +50,11 @@ func RegisterHelpers(vm *goja.Runtime) {
 		if len(call.Arguments) == 0 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
 			return vm.ToValue(false)
 		}
-		switch v := JSToBSON(vm, call.Arguments[0]).(type) {
+		raw, err := JSToBSON(vm, call.Arguments[0])
+		if err != nil {
+			return vm.ToValue(false)
+		}
+		switch v := raw.(type) {
 		case bson.ObjectID:
 			return vm.ToValue(true)
 		case string:
@@ -62,7 +72,7 @@ func RegisterHelpers(vm *goja.Runtime) {
 			return WrapBSON(vm, bson.NewDateTimeFromTime(time.Now().UTC()))
 		}
 		s := call.Arguments[0].String()
-		t, err := parseISODate(s)
+		t, err := bsonutil.ParseISODate(s)
 		if err != nil {
 			panic(vm.NewTypeError("invalid ISODate %q: %v", s, err))
 		}
@@ -212,9 +222,14 @@ func WrapBSON(vm *goja.Runtime, val any) goja.Value {
 }
 
 // JSToBSON converts a Goja JS value into an ordered BSON-compatible Go value (bson.D, bson.A, etc.).
-func JSToBSON(vm *goja.Runtime, v goja.Value) any {
+// It returns ErrCircularReference if an object or array contains a reference cycle.
+func JSToBSON(vm *goja.Runtime, v goja.Value) (any, error) {
+	return jsToBSON(vm, v, make(map[*goja.Object]bool))
+}
+
+func jsToBSON(vm *goja.Runtime, v goja.Value, visiting map[*goja.Object]bool) (any, error) {
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
-		return nil
+		return nil, nil
 	}
 
 	if obj, ok := v.(*goja.Object); ok {
@@ -222,23 +237,16 @@ func JSToBSON(vm *goja.Runtime, v goja.Value) any {
 		if marker := obj.Get(bsonMarkerKey); marker != nil && !goja.IsUndefined(marker) {
 			exported := marker.Export()
 			if box, ok := exported.(bsonBox); ok {
-				return box.val
+				return box.val, nil
 			}
-			return exported
+			return exported, nil
 		}
 
 		className := obj.ClassName()
 		switch className {
-		case "Array":
-			length := int(obj.Get("length").ToInteger())
-			arr := make(bson.A, 0, length)
-			for i := 0; i < length; i++ {
-				arr = append(arr, JSToBSON(vm, obj.Get(fmt.Sprintf("%d", i))))
-			}
-			return arr
 		case "Date":
 			if t, ok := obj.Export().(time.Time); ok {
-				return bson.NewDateTimeFromTime(t)
+				return bson.NewDateTimeFromTime(t), nil
 			}
 		case "RegExp":
 			pattern := ""
@@ -249,7 +257,26 @@ func JSToBSON(vm *goja.Runtime, v goja.Value) any {
 			if fl := obj.Get("flags"); fl != nil && !goja.IsUndefined(fl) {
 				flags = fl.String()
 			}
-			return bson.Regex{Pattern: pattern, Options: flags}
+			return bson.Regex{Pattern: pattern, Options: flags}, nil
+		}
+
+		if visiting[obj] {
+			return nil, ErrCircularReference
+		}
+		visiting[obj] = true
+		defer delete(visiting, obj)
+
+		if className == "Array" {
+			length := int(obj.Get("length").ToInteger())
+			arr := make(bson.A, 0, length)
+			for i := 0; i < length; i++ {
+				elem, err := jsToBSON(vm, obj.Get(strconv.Itoa(i)), visiting)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, elem)
+			}
+			return arr, nil
 		}
 
 		// Preserve key insertion order as bson.D (critical for MongoDB commands & sort specs).
@@ -260,20 +287,24 @@ func JSToBSON(vm *goja.Runtime, v goja.Value) any {
 			if goja.IsUndefined(val) {
 				continue
 			}
-			doc = append(doc, bson.E{Key: k, Value: JSToBSON(vm, val)})
+			converted, err := jsToBSON(vm, val, visiting)
+			if err != nil {
+				return nil, err
+			}
+			doc = append(doc, bson.E{Key: k, Value: converted})
 		}
-		return doc
+		return doc, nil
 	}
 
 	exported := v.Export()
 	switch n := exported.(type) {
 	case int64:
 		if n >= math.MinInt32 && n <= math.MaxInt32 {
-			return int32(n)
+			return int32(n), nil
 		}
-		return n
+		return n, nil
 	default:
-		return exported
+		return exported, nil
 	}
 }
 
@@ -282,7 +313,10 @@ func JSToDoc(vm *goja.Runtime, v goja.Value) (bson.D, error) {
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return bson.D{}, nil
 	}
-	res := JSToBSON(vm, v)
+	res, err := JSToBSON(vm, v)
+	if err != nil {
+		return nil, err
+	}
 	doc, ok := res.(bson.D)
 	if !ok {
 		return nil, fmt.Errorf("expected document object, got %T", res)
@@ -338,20 +372,4 @@ func BSONToJS(vm *goja.Runtime, v any) goja.Value {
 	default:
 		return vm.ToValue(val)
 	}
-}
-
-func parseISODate(s string) (time.Time, error) {
-	layouts := []string{
-		time.RFC3339Nano,
-		time.RFC3339,
-		"2006-01-02T15:04:05",
-		"2006-01-02 15:04:05",
-		"2006-01-02",
-	}
-	for _, layout := range layouts {
-		if t, err := time.Parse(layout, s); err == nil {
-			return t.UTC(), nil
-		}
-	}
-	return time.Time{}, fmt.Errorf("unsupported date format")
 }

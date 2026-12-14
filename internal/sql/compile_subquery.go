@@ -179,6 +179,15 @@ func containsSubquery(e Expr) bool {
 		return containsSubquery(node.Left) || containsSubquery(node.Right)
 	case *UnaryExpr:
 		return containsSubquery(node.Expr)
+	case *CaseExpr:
+		if containsSubquery(node.Operand) || containsSubquery(node.Else) {
+			return true
+		}
+		for _, w := range node.Whens {
+			if containsSubquery(w.Cond) || containsSubquery(w.Then) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -195,6 +204,19 @@ func (c *compiler) hoistWhereSubqueries(e Expr, plan *Plan) error {
 		return c.hoistWhereSubqueries(node.Right, plan)
 	case *UnaryExpr:
 		return c.hoistWhereSubqueries(node.Expr, plan)
+	case *CaseExpr:
+		if err := c.hoistWhereSubqueries(node.Operand, plan); err != nil {
+			return err
+		}
+		for _, w := range node.Whens {
+			if err := c.hoistWhereSubqueries(w.Cond, plan); err != nil {
+				return err
+			}
+			if err := c.hoistWhereSubqueries(w.Then, plan); err != nil {
+				return err
+			}
+		}
+		return c.hoistWhereSubqueries(node.Else, plan)
 	case *InSubqueryExpr:
 		sub, err := compileToSubquery(node.Subquery, compileScope{ctes: c.ctes, pendingCTEs: c.pendingCTEs, outerAliases: c.allVisibleAliases()})
 		if err != nil {

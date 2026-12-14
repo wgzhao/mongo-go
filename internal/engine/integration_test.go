@@ -246,7 +246,7 @@ func TestIntegrationAggregationIndexesAndShellCommands(t *testing.T) {
 		t.Fatalf("unexpected distinct output:\n%s", out)
 	}
 
-	// indexes: createIndex -> getIndexes -> dropIndex
+	// indexes: createIndex -> getIndexes -> dropIndex (by name and by key spec) + TTL expireAfterSeconds
 	out = mustEval(t, eng, buf, `db.orders.createIndex({ customer: 1 }, { name: "idx_customer" })`)
 	if !strings.Contains(out, "'idx_customer'") {
 		t.Fatalf("unexpected createIndex output:\n%s", out)
@@ -258,6 +258,21 @@ func TestIntegrationAggregationIndexesAndShellCommands(t *testing.T) {
 	out = mustEval(t, eng, buf, `db.orders.dropIndex("idx_customer")`)
 	if !strings.Contains(out, "ok: 1") {
 		t.Fatalf("unexpected dropIndex output:\n%s", out)
+	}
+	mustEval(t, eng, buf, `db.orders.createIndex({ status: 1 }, { expireAfterSeconds: NumberLong(3600) })`)
+	out = mustEval(t, eng, buf, `db.orders.dropIndex({ status: 1 })`)
+	if !strings.Contains(out, "ok: 1") {
+		t.Fatalf("unexpected dropIndex(keySpec) output:\n%s", out)
+	}
+
+	// collection stats via $collStats
+	out = mustEval(t, eng, buf, `db.orders.stats()`)
+	if !strings.Contains(out, "ns: '"+dbName+".orders'") || !strings.Contains(out, "storageSize:") {
+		t.Fatalf("unexpected db.orders.stats() output:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `[db.orders.dataSize() > 0, db.orders.storageSize() >= 0, db.orders.totalIndexSize() >= 0, db.orders.totalSize() >= 0, db.orders.isCapped()]`)
+	if !strings.Contains(out, "[ true, true, true, true, false ]") {
+		t.Fatalf("unexpected collection size/capped helpers output:\n%s", out)
 	}
 
 	// shell commands: show collections, show dbs, db.stats(), db.version(), db.runCommand()
@@ -781,6 +796,14 @@ func TestIntegrationSQLUpsert(t *testing.T) {
 	out = mustEval(t, eng, buf, `SELECT _id, visits FROM upsert_dup WHERE _id = 1`)
 	if !strings.Contains(out, "| 3") {
 		t.Fatalf("expected sequential application visits=3 for duplicate keys in one batch:\n%s", out)
+	}
+
+	// 8. Existing document containing ONLY _id must take the conflict update path (not fresh insert)
+	mustEval(t, eng, buf, `db.upsert_counters.insertOne({ _id: "onlyid" })`)
+	mustEval(t, eng, buf, `INSERT INTO upsert_counters (_id, hits, label) VALUES ('onlyid', 10, 'new') ON CONFLICT (_id) DO UPDATE SET hits = hits + 1`)
+	out = mustEval(t, eng, buf, `SELECT _id, hits, label FROM upsert_counters WHERE _id = 'onlyid'`)
+	if !strings.Contains(out, "| onlyid") || !strings.Contains(out, "| 1") || strings.Contains(out, "new") {
+		t.Fatalf("expected conflict path (hits=1, no label='new') on _id-only existing doc:\n%s", out)
 	}
 }
 

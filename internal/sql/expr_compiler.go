@@ -5,6 +5,8 @@ import (
 	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+
+	"github.com/wgzhao/mongo-go/internal/bsonutil"
 )
 
 // isAggregateFunc reports whether name (uppercase) is a SQL aggregate function.
@@ -301,6 +303,27 @@ func (c *compiler) compileAggExprWith(
 			return bson.D{{Key: "$not", Value: bson.A{inner}}}, nil
 		}
 
+	case *InSubqueryExpr:
+		tmpField, ok := c.subqueryLookup[node]
+		if !ok {
+			return nil, fmt.Errorf("IN (SELECT ...) subquery is only supported in SELECT WHERE clauses (not UPDATE/DELETE or HAVING)")
+		}
+		if !node.Not {
+			return bson.D{{Key: "$gt", Value: bson.A{bson.D{{Key: "$size", Value: "$" + tmpField}}, int32(0)}}}, nil
+		}
+		lhsExpr, err := sub(node.Expr)
+		if err != nil {
+			return nil, err
+		}
+		return bson.D{{
+			Key: "$and",
+			Value: bson.A{
+				bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: lhsExpr}}, "missing"}}},
+				bson.D{{Key: "$ne", Value: bson.A{lhsExpr, nil}}},
+				bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$size", Value: "$" + tmpField}}, int32(0)}}},
+			},
+		}}, nil
+
 	case *InExpr:
 		lhs, err := sub(node.Expr)
 		if err != nil {
@@ -532,7 +555,7 @@ func (c *compiler) compileScalarFunc(fn *FuncExpr, sub func(Expr) (any, error)) 
 		// SQL SUBSTR is 1-based; MongoDB $substrCP is 0-based.
 		var startExpr any
 		if lit, ok := rawArgs[1].(*LiteralExpr); ok {
-			if n, okInt := toInt64(lit.Value); okInt {
+			if n, okInt := bsonutil.ExactInt64(lit.Value); okInt {
 				idx := n - 1
 				if idx < 0 {
 					idx = 0

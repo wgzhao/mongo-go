@@ -87,8 +87,8 @@ func TestParseWithProfileAndOverrides(t *testing.T) {
 	if opts.Database != "stage_db" {
 		t.Fatalf("expected database stage_db, got %q", opts.Database)
 	}
-	if opts.Timeout != 45*time.Second || opts.ConnTimout != 7*time.Second || opts.SlowQuery != 250*time.Millisecond {
-		t.Fatalf("unexpected durations: timeout=%v conn=%v slow=%v", opts.Timeout, opts.ConnTimout, opts.SlowQuery)
+	if opts.Timeout != 45*time.Second || opts.ConnTimeout != 7*time.Second || opts.SlowQuery != 250*time.Millisecond {
+		t.Fatalf("unexpected durations: timeout=%v conn=%v slow=%v", opts.Timeout, opts.ConnTimeout, opts.SlowQuery)
 	}
 
 	// CLI flags override profile values.
@@ -105,8 +105,8 @@ func TestParseWithProfileAndOverrides(t *testing.T) {
 	if opts2.Database != "analytics" {
 		t.Fatalf("expected positional database override analytics, got %q", opts2.Database)
 	}
-	if opts2.ConnTimout != 3*time.Second || opts2.SlowQuery != time.Second {
-		t.Fatalf("expected overridden durations, got conn=%v slow=%v", opts2.ConnTimout, opts2.SlowQuery)
+	if opts2.ConnTimeout != 3*time.Second || opts2.SlowQuery != time.Second {
+		t.Fatalf("expected overridden durations, got conn=%v slow=%v", opts2.ConnTimeout, opts2.SlowQuery)
 	}
 	if opts2.URI != "mongodb://user:pw@db.staging.local:27018/stage_db" {
 		t.Fatalf("expected profile URI preserved when only db overridden, got %q", opts2.URI)
@@ -400,5 +400,80 @@ func TestURIBackedProfileOptionsUsernamePreservesAuthSource(t *testing.T) {
 	if opts3.Username != "alice" || opts3.AuthDB != "custom" || opts3.AuthMech != "SCRAM-SHA-256" || !opts3.PromptPassword {
 		t.Fatalf("expected user=alice authDB=custom mech=SCRAM-SHA-256 prompt=true, got user=%q authDB=%q mech=%q prompt=%v",
 			opts3.Username, opts3.AuthDB, opts3.AuthMech, opts3.PromptPassword)
+	}
+}
+
+func TestProfileWithPositionalHostPortOverride(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	store := &ProfileStore{
+		Profiles: map[string]Profile{
+			"staging": {
+				URI: "mongodb://user:pw@db.staging.local:27018/stage_db?authSource=admin&tls=true",
+			},
+			"srv": {
+				URI: "mongodb+srv://user:pw@cluster.example.com/app?authSource=admin",
+			},
+			"hostonly": {
+				Host:     "10.0.0.1",
+				Port:     27017,
+				Database: "olddb",
+				Username: "bob",
+				Password: "pw",
+			},
+		},
+	}
+	if err := SaveProfileStore(cfgPath, store); err != nil {
+		t.Fatalf("SaveProfileStore: %v", err)
+	}
+
+	// 1. URI-backed profile + positional host:port/db overrides host, port, and db while preserving auth & query.
+	opts1, _, err := Parse([]string{"--config", cfgPath, "--profile", "staging", "db2.local:27019/override_db"})
+	if err != nil {
+		t.Fatalf("Parse(staging + host:port/db): %v", err)
+	}
+	u1, err := url.Parse(opts1.URI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", opts1.URI, err)
+	}
+	if u1.Host != "db2.local:27019" || opts1.Database != "override_db" {
+		t.Fatalf("expected db2.local:27019 / override_db, got host=%q db=%q uri=%q", u1.Host, opts1.Database, opts1.URI)
+	}
+	if u1.User == nil || u1.User.Username() != "user" || u1.Query().Get("tls") != "true" || u1.Query().Get("authSource") != "admin" {
+		t.Fatalf("expected credentials and query options preserved, got %q", opts1.URI)
+	}
+
+	// 2. URI-backed profile + positional IPv6 [::1]:27020 updates URI host cleanly.
+	opts2, _, err := Parse([]string{"--config", cfgPath, "--profile", "staging", "[::1]:27020"})
+	if err != nil {
+		t.Fatalf("Parse(staging + [::1]:27020): %v", err)
+	}
+	u2, err := url.Parse(opts2.URI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", opts2.URI, err)
+	}
+	if u2.Host != "[::1]:27020" || opts2.Database != "stage_db" {
+		t.Fatalf("expected [::1]:27020 / stage_db, got host=%q db=%q uri=%q", u2.Host, opts2.Database, opts2.URI)
+	}
+
+	// 3. SRV profile + positional host:port switches scheme to mongodb.
+	opts3, _, err := Parse([]string{"--config", cfgPath, "--profile", "srv", "local.dev:27017/devdb"})
+	if err != nil {
+		t.Fatalf("Parse(srv + host:port/db): %v", err)
+	}
+	u3, err := url.Parse(opts3.URI)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", opts3.URI, err)
+	}
+	if u3.Scheme != "mongodb" || u3.Host != "local.dev:27017" || opts3.Database != "devdb" {
+		t.Fatalf("expected mongodb://...@local.dev:27017 + devdb, got %q / %q", opts3.URI, opts3.Database)
+	}
+
+	// 4. Host/port profile + positional IPv6/db builds proper IPv6 URI.
+	opts4, _, err := Parse([]string{"--config", cfgPath, "--profile", "hostonly", "[::1]:27021/newdb"})
+	if err != nil {
+		t.Fatalf("Parse(hostonly + [::1]:27021/newdb): %v", err)
+	}
+	if opts4.URI != "mongodb://bob:pw@[::1]:27021/newdb" {
+		t.Fatalf("unexpected URI: %q", opts4.URI)
 	}
 }

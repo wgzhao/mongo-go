@@ -1,11 +1,18 @@
 package repl
 
 import (
+	"bytes"
+	"context"
+	"os"
 	"reflect"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/ergochat/readline"
+
+	"github.com/wgzhao/mongo-go/internal/client"
+	"github.com/wgzhao/mongo-go/internal/config"
 )
 
 type mockProvider struct {
@@ -242,5 +249,32 @@ func TestFilterInputRuneMacOSOptionKeys(t *testing.T) {
 		if !ok || got != tc.want {
 			t.Errorf("filterInputRune(%q) = (%v, %v), want (%v, true)", tc.in, got, ok, tc.want)
 		}
+	}
+}
+
+func TestStartInterruptHandlerStopsCleanly(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+
+	ctx, cancel := sess.OpContext()
+	defer cancel()
+
+	sigCh := make(chan os.Signal, 1)
+	var errOut bytes.Buffer
+	stop := startInterruptHandler(sigCh, sess, &errOut)
+
+	sigCh <- os.Interrupt
+	<-ctx.Done()
+	// Calling stop() must terminate the goroutine cleanly without closing sigCh.
+	stop()
+
+	if !strings.Contains(errOut.String(), "Operation cancelled.") {
+		t.Fatalf("expected cancellation message, got %q", errOut.String())
 	}
 }
