@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -25,12 +26,13 @@ type ServerInfo struct {
 }
 
 type Session struct {
-	mu           sync.RWMutex
-	client       *mongo.Client
-	currentDB    string
-	timeout      time.Duration
-	serverInfo   ServerInfo
-	activeCancel context.CancelFunc
+	mu            sync.RWMutex
+	client        *mongo.Client
+	currentDB     string
+	timeout       time.Duration
+	serverInfo    ServerInfo
+	activeCancels map[uint64]context.CancelFunc
+	nextCancelID  uint64
 }
 
 func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
@@ -41,40 +43,9 @@ func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 		}, nil
 	}
 
-	clientOpts := options.Client().
-		ApplyURI(opts.URI).
-		SetConnectTimeout(opts.ConnTimout).
-		SetServerSelectionTimeout(opts.ConnTimout)
-
-	if opts.DirectConnection != nil {
-		clientOpts.SetDirect(*opts.DirectConnection)
-	} else if clientOpts.Direct == nil &&
-		clientOpts.ReplicaSet == nil &&
-		len(clientOpts.Hosts) == 1 &&
-		!strings.HasPrefix(opts.URI, "mongodb+srv://") {
-		// Align with mongosh: default to directConnection=true for single-host seeds.
-		clientOpts.SetDirect(true)
-	}
-
-	if opts.Username != "" {
-		cred := options.Credential{
-			Username:      opts.Username,
-			Password:      opts.Password,
-			AuthSource:    opts.AuthDB,
-			AuthMechanism: opts.AuthMech,
-		}
-		if cred.AuthSource == "" {
-			cred.AuthSource = "admin"
-		}
-		clientOpts.SetAuth(cred)
-	}
-
-	if opts.TLSCAFile != "" || opts.TLSCertKeyFile != "" {
-		tlsCfg, err := buildTLSConfig(opts)
-		if err != nil {
-			return nil, fmt.Errorf("tls configuration error: %w", err)
-		}
-		clientOpts.SetTLSConfig(tlsCfg)
+	clientOpts, err := buildClientOptions(opts)
+	if err != nil {
+		return nil, err
 	}
 
 	mc, err := mongo.Connect(clientOpts)
@@ -103,8 +74,83 @@ func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 	return s, nil
 }
 
-func buildTLSConfig(opts *config.Options) (*tls.Config, error) {
-	cfg := &tls.Config{MinVersion: tls.VersionTLS12}
+func buildClientOptions(opts *config.Options) (*options.ClientOptions, error) {
+	clientOpts := options.Client().
+		ApplyURI(opts.URI).
+		SetConnectTimeout(opts.ConnTimout).
+		SetServerSelectionTimeout(opts.ConnTimout)
+
+	if opts.DirectConnection != nil {
+		clientOpts.SetDirect(*opts.DirectConnection)
+	} else if clientOpts.Direct == nil &&
+		clientOpts.ReplicaSet == nil &&
+		len(clientOpts.Hosts) == 1 &&
+		!strings.HasPrefix(opts.URI, "mongodb+srv://") {
+		// Align with mongosh: default to directConnection=true for single-host seeds.
+		clientOpts.SetDirect(true)
+	}
+
+	if opts.Username != "" {
+		cred := options.Credential{
+			Username:      opts.Username,
+			Password:      opts.Password,
+			AuthSource:    opts.AuthDB,
+			AuthMechanism: opts.AuthMech,
+		}
+		if cred.AuthSource == "" {
+			cred.AuthSource = "admin"
+		}
+		clientOpts.SetAuth(cred)
+	}
+
+	uriAllowCerts, uriAllowHostnames := parseURITLSFlags(opts.URI)
+	needsTLS := clientOpts.TLSConfig != nil ||
+		opts.TLS ||
+		opts.TLSCAFile != "" ||
+		opts.TLSCertKeyFile != "" ||
+		opts.TLSAllowInvalidCerts ||
+		opts.TLSAllowInvalidHostnames
+	if needsTLS {
+		tlsCfg, err := buildTLSConfig(clientOpts.TLSConfig, opts, uriAllowCerts, uriAllowHostnames)
+		if err != nil {
+			return nil, fmt.Errorf("tls configuration error: %w", err)
+		}
+		clientOpts.SetTLSConfig(tlsCfg)
+	}
+
+	return clientOpts, nil
+}
+
+func parseURITLSFlags(rawURI string) (allowInvalidCerts, allowInvalidHostnames bool) {
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return false, false
+	}
+	for k, vals := range u.Query() {
+		if len(vals) == 0 {
+			continue
+		}
+		last := strings.ToLower(vals[len(vals)-1])
+		switch strings.ToLower(k) {
+		case "tlsallowinvalidcertificates":
+			allowInvalidCerts = last == "true"
+		case "tlsallowinvalidhostnames":
+			allowInvalidHostnames = last == "true"
+		}
+	}
+	return allowInvalidCerts, allowInvalidHostnames
+}
+
+func buildTLSConfig(base *tls.Config, opts *config.Options, uriAllowInvalidCerts, uriAllowInvalidHostnames bool) (*tls.Config, error) {
+	var cfg *tls.Config
+	if base != nil {
+		cfg = base.Clone()
+	} else {
+		cfg = &tls.Config{}
+	}
+	if cfg.MinVersion == 0 {
+		cfg.MinVersion = tls.VersionTLS12
+	}
 	if opts.TLSCAFile != "" {
 		pemBytes, err := os.ReadFile(opts.TLSCAFile)
 		if err != nil {
@@ -122,6 +168,32 @@ func buildTLSConfig(opts *config.Options) (*tls.Config, error) {
 			return nil, fmt.Errorf("load tlsCertificateKeyFile: %w", err)
 		}
 		cfg.Certificates = []tls.Certificate{cert}
+	}
+
+	allowInvalidCerts := cfg.InsecureSkipVerify || opts.TLSAllowInvalidCerts || uriAllowInvalidCerts
+	allowInvalidHostnames := opts.TLSAllowInvalidHostnames || uriAllowInvalidHostnames
+	if allowInvalidCerts {
+		cfg.InsecureSkipVerify = true
+		cfg.VerifyConnection = nil
+	} else if allowInvalidHostnames {
+		// Validate the certificate chain against RootCAs (or system roots) while
+		// omitting DNSName so mismatched hostnames are permitted.
+		rootCAs := cfg.RootCAs
+		cfg.InsecureSkipVerify = true
+		cfg.VerifyConnection = func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return fmt.Errorf("no peer certificates presented")
+			}
+			intermediates := x509.NewCertPool()
+			for _, cert := range cs.PeerCertificates[1:] {
+				intermediates.AddCert(cert)
+			}
+			_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
+				Roots:         rootCAs,
+				Intermediates: intermediates,
+			})
+			return err
+		}
 	}
 	return cfg, nil
 }
@@ -187,31 +259,52 @@ func (s *Session) Timeout() time.Duration {
 	return s.timeout
 }
 
-// OpContext returns a cancellable context registered as the active operation,
+// OpContext returns a cancellable context registered as an active operation,
 // allowing Ctrl+C in the REPL to abort an in-flight query without exiting.
 func (s *Session) OpContext() (context.Context, context.CancelFunc) {
-	ctx, cancel := context.WithTimeout(context.Background(), s.Timeout())
+	return s.OpContextWithTimeout(s.Timeout())
+}
+
+// OpContextWithTimeout returns a cancellable context with the requested timeout
+// (falling back to s.Timeout() when timeout <= 0) registered as an active
+// operation so Ctrl+C can cancel it even with custom maxTimeMS timeouts or nested calls.
+func (s *Session) OpContextWithTimeout(timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		timeout = s.Timeout()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	s.mu.Lock()
-	s.activeCancel = cancel
+	s.nextCancelID++
+	id := s.nextCancelID
+	if s.activeCancels == nil {
+		s.activeCancels = make(map[uint64]context.CancelFunc)
+	}
+	s.activeCancels[id] = cancel
 	s.mu.Unlock()
 	return ctx, func() {
 		s.mu.Lock()
-		s.activeCancel = nil
+		delete(s.activeCancels, id)
 		s.mu.Unlock()
 		cancel()
 	}
 }
 
-// CancelActiveOp cancels the currently running database operation, if any.
+// CancelActiveOp cancels all currently running database operations, if any.
 func (s *Session) CancelActiveOp() bool {
 	s.mu.RLock()
-	cancel := s.activeCancel
-	s.mu.RUnlock()
-	if cancel != nil {
-		cancel()
-		return true
+	if len(s.activeCancels) == 0 {
+		s.mu.RUnlock()
+		return false
 	}
-	return false
+	cancels := make([]context.CancelFunc, 0, len(s.activeCancels))
+	for _, cancel := range s.activeCancels {
+		cancels = append(cancels, cancel)
+	}
+	s.mu.RUnlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return true
 }
 
 func (s *Session) Prompt() string {

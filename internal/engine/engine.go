@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -648,6 +650,7 @@ func (e *Engine) handleSQL(query string) error {
 		if mc != nil {
 			iter = mc
 		}
+		cancel()
 		sqlCur := newSQLCursor(e, iter, plan.Columns, e.sqlFormat, e.sqlPageSize, effectiveMaxRows, emptyRow, plan.Warnings)
 		return e.streamSQLCursor(sqlCur)
 	case sql.PlanInsert:
@@ -1117,16 +1120,73 @@ func (e *Engine) DatabaseNames() []string {
 	return names
 }
 
-// IsIncomplete checks whether brackets, parens, quotes, or block comments remain unclosed.
-func IsIncomplete(code string) bool {
+var jsRegexPrefixKeywords = map[string]bool{
+	"return":     true,
+	"throw":      true,
+	"case":       true,
+	"in":         true,
+	"instanceof": true,
+	"typeof":     true,
+	"void":       true,
+	"delete":     true,
+	"new":        true,
+	"of":         true,
+	"yield":      true,
+	"await":      true,
+	"else":       true,
+	"do":         true,
+}
+
+func isJSIdentStart(r rune) bool {
+	return r == '_' || r == '$' || unicode.IsLetter(r)
+}
+
+func isJSIdentPart(r rune) bool {
+	return isJSIdentStart(r) || unicode.IsDigit(r)
+}
+
+func isSQLSegment(seg string, prevWasSQL bool) bool {
+	if sql.IsSQLQuery(seg) {
+		return true
+	}
+	trimmed := strings.TrimSpace(seg)
+	if !strings.HasPrefix(trimmed, "--") {
+		return false
+	}
+	if prevWasSQL || len(trimmed) == 2 {
+		return true
+	}
+	r, _ := utf8.DecodeRuneInString(trimmed[2:])
+	return !isJSIdentStart(r)
+}
+
+type codeScanResult struct {
+	stmts      []string
+	incomplete bool
+}
+
+// scanCode scans JS and SQL input with shared comment, string, template literal,
+// and JS regex literal rules for both IsIncomplete and splitTopLevelStatements.
+func scanCode(code string) codeScanResult {
 	var (
+		stmts                 []string
+		start                 int
 		curly, paren, bracket int
 		inSingle, inDouble    bool
+		inBacktick            bool
 		inLineComment         bool
 		inBlockComment        bool
+		inRegex, inRegexClass bool
 		escaped               bool
+		templateExprDepths    []int
+		prevWasSQL            bool
 	)
+
 	runes := []rune(code)
+	isSQLStmt := isSQLSegment(code, false)
+	canStartRegex := true
+	afterDot := false
+
 	for i := 0; i < len(runes); i++ {
 		r := runes[i]
 		next := rune(0)
@@ -1147,23 +1207,101 @@ func IsIncomplete(code string) bool {
 			}
 			continue
 		}
-		if escaped {
-			escaped = false
-			continue
-		}
-		if r == '\\' && (inSingle || inDouble) {
-			escaped = true
+		if inRegex {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if r == '\\' {
+				escaped = true
+				continue
+			}
+			if r == '\n' || r == '\r' {
+				inRegex = false
+				inRegexClass = false
+				canStartRegex = true
+				continue
+			}
+			if inRegexClass {
+				if r == ']' {
+					inRegexClass = false
+				}
+				continue
+			}
+			if r == '[' {
+				inRegexClass = true
+				continue
+			}
+			if r == '/' {
+				inRegex = false
+				canStartRegex = false
+				for i+1 < len(runes) && ((runes[i+1] >= 'a' && runes[i+1] <= 'z') || (runes[i+1] >= 'A' && runes[i+1] <= 'Z')) {
+					i++
+				}
+			}
 			continue
 		}
 		if inSingle {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if r == '\\' {
+				escaped = true
+				continue
+			}
 			if r == '\'' {
+				if isSQLStmt && next == '\'' {
+					i++
+					continue
+				}
 				inSingle = false
+				canStartRegex = false
 			}
 			continue
 		}
 		if inDouble {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if r == '\\' && !isSQLStmt {
+				escaped = true
+				continue
+			}
 			if r == '"' {
 				inDouble = false
+				canStartRegex = false
+			}
+			continue
+		}
+		if inBacktick {
+			if isSQLStmt {
+				if r == '`' {
+					inBacktick = false
+					canStartRegex = false
+				}
+				continue
+			}
+			if escaped {
+				escaped = false
+				continue
+			}
+			if r == '\\' {
+				escaped = true
+				continue
+			}
+			if r == '$' && next == '{' {
+				templateExprDepths = append(templateExprDepths, curly)
+				curly++
+				inBacktick = false
+				canStartRegex = true
+				i++
+				continue
+			}
+			if r == '`' {
+				inBacktick = false
+				canStartRegex = false
 			}
 			continue
 		}
@@ -1178,27 +1316,137 @@ func IsIncomplete(code string) bool {
 			i++
 			continue
 		}
+		if isSQLStmt && r == '-' && next == '-' {
+			inLineComment = true
+			i++
+			continue
+		}
+
+		if unicode.IsSpace(r) {
+			continue
+		}
+
+		if r == '/' {
+			afterDot = false
+			if !isSQLStmt && canStartRegex {
+				inRegex = true
+				inRegexClass = false
+			} else {
+				canStartRegex = true
+			}
+			continue
+		}
+
+		if (r == '+' && next == '+') || (r == '-' && next == '-') {
+			// Preserve whether ++/-- is postfix (after value) vs prefix (before value).
+			afterDot = false
+			i++
+			continue
+		}
+
+		if isJSIdentStart(r) {
+			end := i + 1
+			for end < len(runes) && isJSIdentPart(runes[end]) {
+				end++
+			}
+			word := string(runes[i:end])
+			if afterDot {
+				canStartRegex = false
+				afterDot = false
+			} else {
+				canStartRegex = jsRegexPrefixKeywords[word]
+			}
+			i = end - 1
+			continue
+		}
+
+		if r >= '0' && r <= '9' {
+			end := i + 1
+			for end < len(runes) && (isJSIdentPart(runes[end]) || runes[end] == '.') {
+				end++
+			}
+			afterDot = false
+			canStartRegex = false
+			i = end - 1
+			continue
+		}
 
 		switch r {
 		case '\'':
+			afterDot = false
 			inSingle = true
 		case '"':
+			afterDot = false
 			inDouble = true
+		case '`':
+			afterDot = false
+			inBacktick = true
 		case '{':
+			afterDot = false
 			curly++
+			canStartRegex = true
 		case '}':
-			curly--
+			afterDot = false
+			if len(templateExprDepths) > 0 && curly-1 == templateExprDepths[len(templateExprDepths)-1] {
+				curly--
+				templateExprDepths = templateExprDepths[:len(templateExprDepths)-1]
+				inBacktick = true
+			} else {
+				curly--
+				canStartRegex = true
+			}
 		case '(':
+			afterDot = false
 			paren++
+			canStartRegex = true
 		case ')':
+			afterDot = false
 			paren--
+			canStartRegex = false
 		case '[':
+			afterDot = false
 			bracket++
+			canStartRegex = true
 		case ']':
+			afterDot = false
 			bracket--
+			canStartRegex = false
+		case '.':
+			afterDot = true
+			canStartRegex = false
+		case ';':
+			afterDot = false
+			canStartRegex = true
+			if curly == 0 && paren == 0 && bracket == 0 {
+				if part := strings.TrimSpace(string(runes[start:i])); part != "" {
+					stmts = append(stmts, part)
+					prevWasSQL = sql.IsSQLQuery(part) || (prevWasSQL && sql.IsSQLCommentOrBlank(part))
+				}
+				start = i + 1
+				isSQLStmt = isSQLSegment(string(runes[start:]), prevWasSQL)
+			}
+		default:
+			afterDot = false
+			canStartRegex = true
 		}
 	}
-	if curly > 0 || paren > 0 || bracket > 0 || inSingle || inDouble || inBlockComment {
+
+	if tail := strings.TrimSpace(string(runes[start:])); tail != "" {
+		stmts = append(stmts, tail)
+	}
+
+	incomplete := curly > 0 || paren > 0 || bracket > 0 ||
+		inSingle || inDouble || inBacktick || inBlockComment ||
+		len(templateExprDepths) > 0
+	return codeScanResult{
+		stmts:      stmts,
+		incomplete: incomplete,
+	}
+}
+
+// IsIncomplete checks whether brackets, parens, quotes, template literals, or block comments remain unclosed.
+func IsIncomplete(code string) bool {
+	if scanCode(code).incomplete {
 		return true
 	}
 	return sql.IsIncompleteSQL(code)
@@ -1274,95 +1522,7 @@ func containsShellCommand(stmts []string) bool {
 }
 
 func splitTopLevelStatements(code string) []string {
-	var (
-		stmts                 []string
-		start                 int
-		curly, paren, bracket int
-		inSingle, inDouble    bool
-		inLineComment         bool
-		inBlockComment        bool
-		escaped               bool
-	)
-	runes := []rune(code)
-	for i := 0; i < len(runes); i++ {
-		r := runes[i]
-		next := rune(0)
-		if i+1 < len(runes) {
-			next = runes[i+1]
-		}
-		if inLineComment {
-			if r == '\n' {
-				inLineComment = false
-			}
-			continue
-		}
-		if inBlockComment {
-			if r == '*' && next == '/' {
-				inBlockComment = false
-				i++
-			}
-			continue
-		}
-		if escaped {
-			escaped = false
-			continue
-		}
-		if r == '\\' && (inSingle || inDouble) {
-			escaped = true
-			continue
-		}
-		if inSingle {
-			if r == '\'' {
-				inSingle = false
-			}
-			continue
-		}
-		if inDouble {
-			if r == '"' {
-				inDouble = false
-			}
-			continue
-		}
-		if r == '/' && next == '/' {
-			inLineComment = true
-			i++
-			continue
-		}
-		if r == '/' && next == '*' {
-			inBlockComment = true
-			i++
-			continue
-		}
-		switch r {
-		case '\'':
-			inSingle = true
-		case '"':
-			inDouble = true
-		case '{':
-			curly++
-		case '}':
-			curly--
-		case '(':
-			paren++
-		case ')':
-			paren--
-		case '[':
-			bracket++
-		case ']':
-			bracket--
-		case ';':
-			if curly == 0 && paren == 0 && bracket == 0 {
-				if part := strings.TrimSpace(string(runes[start:i])); part != "" {
-					stmts = append(stmts, part)
-				}
-				start = i + 1
-			}
-		}
-	}
-	if tail := strings.TrimSpace(string(runes[start:])); tail != "" {
-		stmts = append(stmts, tail)
-	}
-	return stmts
+	return scanCode(code).stmts
 }
 
 func humanBytes(b int64) string {

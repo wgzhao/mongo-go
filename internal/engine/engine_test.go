@@ -32,11 +32,141 @@ func TestIsIncomplete(t *testing.T) {
 		{"SELECT name, age\nFROM users", true},
 		{"SELECT name, age\nFROM users;", false},
 		{"SELECT name, age FROM users", false},
+		// SQL -- comments with apostrophes or unmatched punctuation
+		{"-- user's query", false},
+		{"SELECT name -- user's name\nFROM users;", false},
+		{"-- user's query\nSELECT name FROM users;", false},
+		// JS template literals (closed, unclosed, nested interpolation)
+		{"const s = `hello 'world'`", false},
+		{"const s = `unclosed template", true},
+		{"const s = `outer ${ `inner ${1 + 2}` } end`", false},
+		{"const s = `outer ${ {a: 1}.a`", true},
+		// JS regex literals with apostrophes/brackets vs division
+		{`db.users.find({ name: /o'brien/i })`, false},
+		{`db.users.find({ path: /[a/b']/ })`, false},
+		{`const x = 10 / 2; const y = 'ok'`, false},
+		{`const x = (a + b) / (c + d)`, false},
+		// JS decrement operator must not be mistaken for SQL -- comment
+		{`for (let i = 5; i > 0; i--) {`, true},
+		{`for (let i = 5; i > 0; i--) { print(i); }`, false},
+		{`--i + (`, true},
 	}
 	for _, tc := range cases {
 		if got := IsIncomplete(tc.code); got != tc.want {
 			t.Errorf("IsIncomplete(%q) = %v, want %v", tc.code, got, tc.want)
 		}
+	}
+}
+
+func TestSplitTopLevelStatementsJSSQL(t *testing.T) {
+	cases := []struct {
+		name string
+		code string
+		want []string
+	}{
+		{
+			name: "sql_line_comment_with_semicolon_and_quote",
+			code: "SELECT name -- user's; comment\nFROM users; SELECT 1 FROM orders",
+			want: []string{
+				"SELECT name -- user's; comment\nFROM users",
+				"SELECT 1 FROM orders",
+			},
+		},
+		{
+			name: "trailing_sql_comment_with_semicolon",
+			code: "EXPLAIN SELECT name FROM users WHERE _id = 1; -- user's; trailing note",
+			want: []string{
+				"EXPLAIN SELECT name FROM users WHERE _id = 1",
+				"-- user's; trailing note",
+			},
+		},
+		{
+			name: "js_regex_with_semicolon_and_quote",
+			code: `use app; db.users.find({ name: /o'brien;jr/i })`,
+			want: []string{
+				"use app",
+				`db.users.find({ name: /o'brien;jr/i })`,
+			},
+		},
+		{
+			name: "js_template_literal_with_semicolon",
+			code: "use app; const s = `a; b ${1 + 2}`; print(s)",
+			want: []string{
+				"use app",
+				"const s = `a; b ${1 + 2}`",
+				"print(s)",
+			},
+		},
+		{
+			name: "js_decrement_not_comment",
+			code: "let i = 2; i--; print(i)",
+			want: []string{
+				"let i = 2",
+				"i--",
+				"print(i)",
+			},
+		},
+		{
+			name: "js_keyword_property_followed_by_division",
+			code: "const o = { return: 4 }; o.return / 2; use app",
+			want: []string{
+				"const o = { return: 4 }",
+				"o.return / 2",
+				"use app",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := splitTopLevelStatements(tc.code)
+			if len(got) != len(tc.want) {
+				t.Fatalf("splitTopLevelStatements(%q) = %#v, want %#v", tc.code, got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("stmt[%d] = %q, want %q", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestNoDBExplainAndMaxTimeMSCancel(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+	defer eng.Close()
+
+	// Must return a clean error instead of panicking with nil pointer in --nodb mode.
+	for _, expr := range []string{
+		`db.users.find().explain()`,
+		`db.users.find({ a: 1 }).explain("executionStats")`,
+		`db.users.aggregate([]).explain()`,
+	} {
+		if _, err := eng.Eval(expr); err == nil || !strings.Contains(err.Error(), "not connected") {
+			t.Fatalf("Eval(%q): expected not-connected error, got %v", expr, err)
+		}
+	}
+
+	// ShellCursor with maxTimeMS must remain cancellable via session.CancelActiveOp().
+	ms := int64(5000)
+	cur := newFindCursor(eng, "test", "users", bson.D{}, nil)
+	cur.maxTimeMS = &ms
+	ctx, cancel := cur.opContext()
+	defer cancel()
+	if !sess.CancelActiveOp() {
+		t.Fatal("expected maxTimeMS cursor opContext to be registered with session")
+	}
+	if ctx.Err() == nil {
+		t.Fatal("expected maxTimeMS cursor context to be cancelled by CancelActiveOp")
 	}
 }
 

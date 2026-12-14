@@ -1,0 +1,226 @@
+package client
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/wgzhao/mongo-go/internal/config"
+)
+
+func generateTestCerts(t *testing.T, dnsName string) (caPath, leafPath string, caCert, leafCert *x509.Certificate) {
+	t.Helper()
+	dir := t.TempDir()
+
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate CA key: %v", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Test CA"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err = x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caDER})
+	caPath = filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(caPath, caPEM, 0600); err != nil {
+		t.Fatalf("write CA pem: %v", err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate leaf key: %v", err)
+	}
+	leafTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: dnsName},
+		DNSNames:     []string{dnsName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create leaf cert: %v", err)
+	}
+	leafCert, err = x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatalf("parse leaf cert: %v", err)
+	}
+	leafKeyDER, err := x509.MarshalECPrivateKey(leafKey)
+	if err != nil {
+		t.Fatalf("marshal leaf key: %v", err)
+	}
+	combinedPEM := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: leafKeyDER})...,
+	)
+	leafPath = filepath.Join(dir, "client.pem")
+	if err := os.WriteFile(leafPath, combinedPEM, 0600); err != nil {
+		t.Fatalf("write leaf pem: %v", err)
+	}
+	return caPath, leafPath, caCert, leafCert
+}
+
+func TestBuildClientOptionsTLSFlagPreservation(t *testing.T) {
+	caPath, certKeyPath, _, leafCert := generateTestCerts(t, "other.example.com")
+	_, _, _, untrustedLeaf := generateTestCerts(t, "untrusted.example.com")
+
+	t.Run("ca_file_with_allow_invalid_certs", func(t *testing.T) {
+		opts, _, err := config.Parse([]string{
+			"--tlsCAFile", caPath,
+			"--tlsAllowInvalidCertificates",
+			"--host", "db.internal",
+		})
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+		clientOpts, err := buildClientOptions(opts)
+		if err != nil {
+			t.Fatalf("buildClientOptions: %v", err)
+		}
+		if clientOpts.TLSConfig == nil {
+			t.Fatal("expected non-nil TLSConfig")
+		}
+		if clientOpts.TLSConfig.RootCAs == nil {
+			t.Fatal("expected RootCAs loaded from --tlsCAFile")
+		}
+		if !clientOpts.TLSConfig.InsecureSkipVerify {
+			t.Fatal("expected InsecureSkipVerify=true when --tlsAllowInvalidCertificates is set")
+		}
+		if clientOpts.TLSConfig.VerifyConnection != nil {
+			t.Fatal("expected VerifyConnection=nil when --tlsAllowInvalidCertificates is set")
+		}
+	})
+
+	t.Run("ca_file_with_allow_invalid_hostnames", func(t *testing.T) {
+		opts, _, err := config.Parse([]string{
+			"--tlsCAFile", caPath,
+			"--tlsAllowInvalidHostnames",
+			"--host", "db.internal",
+		})
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+		clientOpts, err := buildClientOptions(opts)
+		if err != nil {
+			t.Fatalf("buildClientOptions: %v", err)
+		}
+		if clientOpts.TLSConfig == nil || !clientOpts.TLSConfig.InsecureSkipVerify || clientOpts.TLSConfig.VerifyConnection == nil {
+			t.Fatalf("expected InsecureSkipVerify=true with custom VerifyConnection, got %+v", clientOpts.TLSConfig)
+		}
+		// Cert signed by caPath for "other.example.com" must pass despite hostname mismatch.
+		if err := clientOpts.TLSConfig.VerifyConnection(tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{leafCert},
+		}); err != nil {
+			t.Fatalf("expected cert signed by --tlsCAFile to pass VerifyConnection, got: %v", err)
+		}
+		// Cert signed by a different untrusted CA must still be rejected.
+		if err := clientOpts.TLSConfig.VerifyConnection(tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{untrustedLeaf},
+		}); err == nil {
+			t.Fatal("expected untrusted cert to be rejected by VerifyConnection")
+		}
+	})
+
+	t.Run("cert_key_file_preserves_uri_tls_insecure", func(t *testing.T) {
+		opts, _, err := config.Parse([]string{
+			"--tlsCertificateKeyFile", certKeyPath,
+			"mongodb://db.internal:27017/app?tls=true&tlsInsecure=true",
+		})
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+		clientOpts, err := buildClientOptions(opts)
+		if err != nil {
+			t.Fatalf("buildClientOptions: %v", err)
+		}
+		if clientOpts.TLSConfig == nil {
+			t.Fatal("expected non-nil TLSConfig")
+		}
+		if len(clientOpts.TLSConfig.Certificates) != 1 {
+			t.Fatalf("expected 1 client certificate, got %d", len(clientOpts.TLSConfig.Certificates))
+		}
+		if !clientOpts.TLSConfig.InsecureSkipVerify {
+			t.Fatal("expected URI tlsInsecure=true to be preserved when --tlsCertificateKeyFile is set")
+		}
+	})
+
+	t.Run("uri_tlsAllowInvalidCertificates_without_cli_files", func(t *testing.T) {
+		opts, _, err := config.Parse([]string{
+			"mongodb://db.internal:27017/app?tls=true&tlsAllowInvalidCertificates=true",
+		})
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+		clientOpts, err := buildClientOptions(opts)
+		if err != nil {
+			t.Fatalf("buildClientOptions: %v", err)
+		}
+		if clientOpts.TLSConfig == nil || !clientOpts.TLSConfig.InsecureSkipVerify {
+			t.Fatalf("expected InsecureSkipVerify=true from URI tlsAllowInvalidCertificates, got %+v", clientOpts.TLSConfig)
+		}
+	})
+}
+
+func TestSessionNestedOpContextAndTimeout(t *testing.T) {
+	s := &Session{timeout: 5 * time.Second}
+
+	outerCtx, outerCancel := s.OpContext()
+	defer outerCancel()
+
+	innerCtx, innerCancel := s.OpContextWithTimeout(200 * time.Millisecond)
+	// Cancelling inner must NOT clear or cancel outer.
+	innerCancel()
+	if innerCtx.Err() == nil {
+		t.Fatal("expected innerCtx to be cancelled")
+	}
+	if outerCtx.Err() != nil {
+		t.Fatalf("innerCancel must not cancel outerCtx: %v", outerCtx.Err())
+	}
+
+	// Ctrl+C (CancelActiveOp) must still cancel outerCtx.
+	if !s.CancelActiveOp() {
+		t.Fatal("expected CancelActiveOp to report active operation")
+	}
+	if outerCtx.Err() == nil {
+		t.Fatal("expected outerCtx to be cancelled by CancelActiveOp")
+	}
+
+	outerCancel()
+	if s.CancelActiveOp() {
+		t.Fatal("expected no active operations after all cancels")
+	}
+
+	// Custom timeout context must also be cancellable via CancelActiveOp.
+	customCtx, customCancel := s.OpContextWithTimeout(10 * time.Second)
+	defer customCancel()
+	if !s.CancelActiveOp() {
+		t.Fatal("expected CancelActiveOp to cancel custom-timeout context")
+	}
+	if customCtx.Err() == nil {
+		t.Fatal("expected customCtx to be cancelled by CancelActiveOp")
+	}
+}

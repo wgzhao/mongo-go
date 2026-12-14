@@ -129,3 +129,34 @@ func TestObjectIdMethodsAndJSONStringify(t *testing.T) {
 		t.Fatalf("JSON.stringify leaked internals: got %q, want %q", got, wantJSON)
 	}
 }
+
+func TestBSONToJSRegexSafety(t *testing.T) {
+	vm := goja.New()
+	RegisterHelpers(vm)
+
+	// Normal regex with slash should construct a valid JS RegExp.
+	val := BSONToJS(vm, bson.Regex{Pattern: "^foo/bar$", Options: "i"})
+	_ = vm.Set("re", val)
+	matched, err := vm.RunString(`re instanceof RegExp && re.test("FOO/BAR")`)
+	if err != nil {
+		t.Fatalf("RunString failed: %v", err)
+	}
+	if !matched.ToBoolean() {
+		t.Fatalf("expected RegExp to match FOO/BAR")
+	}
+
+	// Malicious regex patterns/options must never execute JavaScript.
+	payloads := []bson.Regex{
+		{Pattern: `foo\/; (globalThis.pwned = true);//`, Options: "i"},
+		{Pattern: "foo\n; globalThis.pwned = true; //", Options: ""},
+		{Pattern: "foo", Options: "i; globalThis.pwned = true"},
+		{Pattern: `\/; globalThis.pwned = 1; \/`, Options: "g"},
+	}
+	for _, p := range payloads {
+		_ = BSONToJS(vm, p)
+		pwned := vm.Get("pwned")
+		if pwned != nil && !goja.IsUndefined(pwned) {
+			t.Fatalf("JS code injection executed for regex %+v: pwned=%v", p, pwned)
+		}
+	}
+}

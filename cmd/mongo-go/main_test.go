@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -111,6 +112,81 @@ func TestEvalStdinTrailingCommentAfterSemicolon(t *testing.T) {
 	if !strings.Contains(out.String(), `db.users.find({"_id":1}`) {
 		t.Fatalf("unexpected output:\n%s", out.String())
 	}
+}
+
+type failingReader struct {
+	data string
+	sent bool
+	err  error
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent && len(f.data) > 0 {
+		f.sent = true
+		n := copy(p, f.data)
+		return n, nil
+	}
+	return 0, f.err
+}
+
+func TestEvalStdinLargeLineAndReadError(t *testing.T) {
+	t.Run("line_exceeding_64kb", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		eng := newTestNoDBEngine(t, &out)
+
+		// Single line > 100KB (exceeds bufio.Scanner's default 64KB token limit).
+		bigPayload := strings.Repeat("a", 100*1024)
+		input := `print("` + bigPayload + `".length)` + "\n"
+
+		if code := evalStdinTo(strings.NewReader(input), eng, &errOut); code != 0 {
+			t.Fatalf("expected exit code 0 for >64KB line, got %d; stderr=%q", code, errOut.String())
+		}
+		if strings.TrimSpace(out.String()) != "102400" {
+			t.Fatalf("expected length 102400, got %q", out.String())
+		}
+	})
+
+	t.Run("read_error_propagated", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		eng := newTestNoDBEngine(t, &out)
+
+		r := &failingReader{
+			data: `print("ok")` + "\n",
+			err:  errors.New("simulated broken pipe"),
+		}
+		code := evalStdinTo(r, eng, &errOut)
+		if code != 1 {
+			t.Fatalf("expected exit code 1 on stdin read error, got %d; stderr=%q", code, errOut.String())
+		}
+		if !strings.Contains(errOut.String(), "simulated broken pipe") {
+			t.Fatalf("expected error message on stderr, got %q", errOut.String())
+		}
+	})
+
+	t.Run("early_exit_closes_blocking_reader", func(t *testing.T) {
+		var out, errOut bytes.Buffer
+		eng := newTestNoDBEngine(t, &out)
+
+		pr, pw := io.Pipe()
+		defer pw.Close()
+
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := io.WriteString(pw, "quit(0)\n")
+			writeErr <- err
+		}()
+
+		if code := evalStdinTo(pr, eng, &errOut); code != 0 {
+			t.Fatalf("expected exit code 0 on quit(0), got %d; stderr=%q", code, errOut.String())
+		}
+		if err := <-writeErr; err != nil {
+			t.Fatalf("WriteString: %v", err)
+		}
+		// Writing again to pw must fail with ErrClosedPipe because evalStdinTo closed pr on early exit.
+		if _, err := io.WriteString(pw, "print(1)\n"); !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("expected io.ErrClosedPipe after early exit teardown, got %v", err)
+		}
+	})
 }
 
 func TestHandleProfileActions(t *testing.T) {

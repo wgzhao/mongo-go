@@ -131,7 +131,7 @@ func newAggCursor(eng *Engine, dbName, collName string, pipeline bson.A) *ShellC
 
 func (c *ShellCursor) opContext() (context.Context, context.CancelFunc) {
 	if c.maxTimeMS != nil && *c.maxTimeMS > 0 {
-		return context.WithTimeout(context.Background(), time.Duration(*c.maxTimeMS)*time.Millisecond)
+		return c.eng.session.OpContextWithTimeout(time.Duration(*c.maxTimeMS) * time.Millisecond)
 	}
 	return c.eng.session.OpContext()
 }
@@ -499,6 +499,9 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		return vm.ToValue(results)
 	})
 	_ = obj.Set("explain", func(call goja.FunctionCall) goja.Value {
+		if !c.eng.session.Connected() {
+			panic(vm.NewGoError(fmt.Errorf("not connected to a MongoDB server (--nodb mode)")))
+		}
 		verbosity := "queryPlanner"
 		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) {
 			verbosity = call.Arguments[0].String()
