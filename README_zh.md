@@ -55,7 +55,7 @@
 
 ```bash
 # 示例：Linux amd64（按需替换版本号、系统与架构）
-tar -xzf mongo-go_v0.5.0_linux_amd64.tar.gz
+tar -xzf mongo-go_v0.5.1_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```

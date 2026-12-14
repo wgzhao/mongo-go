@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-14
+
+### Highlights
+
+- **Comprehensive v0.5.0 Codebase Audit Fixes (#14)**: Resolved all P0/P1/P2 findings across PRs `#15`, `#16`, and `#17`, covering security hardening, SQL compiler correctness, MongoDB query performance optimizations, resource cleanup, and modular architecture refactoring.
+
+### Security & Bug Fixes
+
+- **SQL `UPDATE SET` Operator Validation (`internal/sql/compile_dml.go`)**: Validated arithmetic operators (`+`/`-`) in `compileUpdate` so unsupported operators (`*`, `/`, `%`) return an error instead of silently compiling to `$inc`.
+- **Safe `bson.Regex` JS Conversion & Cycle Detection (`internal/bsonconv/conv.go`)**: Constructed `RegExp` instances via Goja's native constructor instead of `vm.RunString` (closing a JS code injection vector), and added circular reference detection (`ErrCircularReference`) in `JSToBSON`.
+- **TLS Flag Preservation (`internal/client/client.go`)**: Preserved `--tlsAllowInvalidCertificates` and `--tlsAllowInvalidHostnames` alongside `--tlsCAFile` and `--tlsCertificateKeyFile`.
+- **Unified JS/SQL Scanner (`internal/sql/splitter.go`, `internal/engine/scanner.go`)**: Properly handles SQL `--` line comments, JS template literals, and JS regex literals in multiline detection and top-level statement splitting.
+- **Cancellation & `--nodb` Safety (`internal/client/client.go`, `internal/engine/cursor.go`)**: Tracked active operation cancellations by ID (including `maxTimeMS` cursors) so nested `OpContext()` calls do not clobber each other and `Ctrl+C` cancels `maxTimeMS` queries; guarded `ShellCursor.explain()` against nil clients in `--nodb` mode.
+- **CLI, Config & IPv6 Fixes (`cmd/mongo-go/main.go`, `internal/config/`)**:
+  - Replaced `bufio.Scanner` with `bufio.Reader` in `evalStdin` to remove the 64KB line limit, propagate read errors, and tear down reader goroutines cleanly.
+  - Stopped executing subsequent `-f` / positional `.js` files when `quit(0)` / `exit(0)` is invoked.
+  - Added full IPv6 host/port parsing and formatting via `net.JoinHostPort` / `net.SplitHostPort` and fixed positional `host:port/db` overrides on top of `--profile` URIs.
+- **SQL Compiler Edge Cases (`internal/sql/`)**:
+  - Evaluated compound expressions (arithmetic, `COALESCE`/`IFNULL`, `CASE WHEN`, scalar functions) for empty-collection ungrouped aggregates and `HAVING`.
+  - Replaced the `$size($objectToArray($$ROOT))` heuristic in `ON CONFLICT (_id) DO UPDATE` with exact update-or-insert semantics.
+  - Enabled `IN (SELECT ...)` subqueries inside `CASE WHEN` expressions and arithmetic expressions in `INSERT ... VALUES (...)`.
+- **Output Determinism & MongoDB Compatibility (`internal/output/`, `internal/engine/collection.go`)**:
+  - Sorted map keys when pretty-printing `bson.M` / `map[string]any`, ensured `formatExtJSON` and `JSONStreamWriter` never emit invalid JSON on marshal errors, and excluded ANSI escape codes from `writeArray`'s 80-char width check.
+  - Migrated deprecated `collStats` command to `$collStats`, accepted numeric `expireAfterSeconds` values in `createIndex`, and supported key-spec documents in `dropIndex`.
+
+### Performance
+
+- **SQL `WHERE` Predicate Pushdown (`internal/sql/compile_select.go`)**: Splits top-level `AND` conjuncts and pushes base-collection-only predicates into a leading `$match` stage before `$lookup` / `$unwind` (`JOIN`, `UNNEST`, and `WHERE IN` subqueries) to enable index usage and reduce lookup fan-out.
+- **Batch/Stream-Scoped Cursor Contexts (`internal/engine/cursor.go`)**: Eliminated per-row `context.WithTimeout` timer allocations and `session.mu` locks during cursor iteration and streaming exports.
+- **Collection Wrapper Caching & Faster Table Rendering (`internal/engine/db.go`, `internal/output/table.go`)**: Cached `db.<coll>` wrapper objects per `(dbName, collName)` while ignoring JS built-in properties, and indexed top-level fields once per row in table rendering.
+- **Resource Leak Fixes (`internal/repl/repl.go`, `internal/engine/cursor.go`)**: Cleanly terminated the REPL signal-handler goroutine on exit, tracked JS-created cursors on `Engine`, and exposed `cursor.close()` / `cursor.isClosed()`.
+
+### Refactored
+
+- **Modularized Core Packages**: Split monolithic files (`internal/sql/compiler.go`, `internal/sql/parser.go`, `internal/engine/engine.go`, `internal/engine/collection.go`) by responsibility, decoupled `Engine` output/stderr handling, consolidated shared date/int helpers into `internal/bsonutil`, and renamed `config.Options.ConnTimout` to `ConnTimeout`.
+
 ## [0.5.0] - 2026-12-13
 
 ### Highlights
