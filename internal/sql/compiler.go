@@ -587,7 +587,7 @@ func compileUpdate(stmt *UpdateStmt) (*Plan, error) {
 		case *ArithExpr:
 			lhs, ok1 := val.Left.(*IdentExpr)
 			rhs, ok2 := val.Right.(*LiteralExpr)
-			if !ok1 || !ok2 || c.resolveField(lhs.Name) != field {
+			if !ok1 || !ok2 || c.resolveField(lhs.Name) != field || (val.Op != "+" && val.Op != "-") {
 				return nil, fmt.Errorf("UPDATE arithmetic for %q only supports '%s = %s +/- <number>'", field, field, field)
 			}
 			delta, err := signedNumber(rhs.Value, val.Op == "-")

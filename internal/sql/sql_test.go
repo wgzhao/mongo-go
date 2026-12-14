@@ -203,6 +203,9 @@ func TestParseErrors(t *testing.T) {
 		"DELETE FROM users",
 		"INSERT INTO users (a, b) VALUES (1)",
 		"UPDATE users SET a = b + 1 WHERE _id = 1",
+		"UPDATE users SET score = score * 2 WHERE _id = 1",
+		"UPDATE users SET score = score / 2 WHERE _id = 1",
+		"UPDATE users SET score = score % 2 WHERE _id = 1",
 	}
 	for _, q := range bad {
 		stmt, err := ParseStmt(q)

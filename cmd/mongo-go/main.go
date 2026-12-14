@@ -145,47 +145,93 @@ func isTerminal(f *os.File) bool {
 }
 
 func evalStdin(r io.Reader, eng *engine.Engine) int {
+	return evalStdinTo(r, eng, os.Stderr)
+}
+
+func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 	const sqlLookaheadTimeout = 20 * time.Millisecond
 
-	lineCh := make(chan string, 16)
+	type stdinLine struct {
+		text string
+		err  error
+	}
+
+	lineCh := make(chan stdinLine, 16)
+	doneCh := make(chan struct{})
+	defer close(doneCh)
 	go func() {
-		scanner := bufio.NewScanner(r)
-		for scanner.Scan() {
-			lineCh <- scanner.Text()
+		defer close(lineCh)
+		br := bufio.NewReader(r)
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil && err != io.EOF {
+				select {
+				case lineCh <- stdinLine{err: err}:
+				case <-doneCh:
+				}
+				return
+			}
+			if len(line) > 0 {
+				line = strings.TrimSuffix(line, "\n")
+				line = strings.TrimSuffix(line, "\r")
+				select {
+				case lineCh <- stdinLine{text: line}:
+				case <-doneCh:
+					return
+				}
+			}
+			if err == io.EOF {
+				return
+			}
 		}
-		close(lineCh)
 	}()
 
 	var pending []string
-	nextLine := func() (string, bool) {
+	nextLine := func() (string, bool, error) {
 		if len(pending) > 0 {
 			l := pending[0]
 			pending = pending[1:]
-			return l, true
+			return l, true, nil
 		}
-		l, ok := <-lineCh
-		return l, ok
+		item, ok := <-lineCh
+		if !ok {
+			return "", false, nil
+		}
+		if item.err != nil {
+			return "", false, item.err
+		}
+		return item.text, true, nil
 	}
 
-	peekLine := func(timeout time.Duration) (string, bool, bool) {
+	peekLine := func(timeout time.Duration) (string, bool, bool, error) {
 		if len(pending) > 0 {
 			l := pending[0]
 			pending = pending[1:]
-			return l, true, true
+			return l, true, true, nil
 		}
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 		select {
-		case l, ok := <-lineCh:
-			return l, ok, true
+		case item, ok := <-lineCh:
+			if !ok {
+				return "", false, true, nil
+			}
+			if item.err != nil {
+				return "", false, true, item.err
+			}
+			return item.text, true, true, nil
 		case <-timer.C:
-			return "", false, false
+			return "", false, false, nil
 		}
 	}
 
 	var buf strings.Builder
 	for {
-		line, ok := nextLine()
+		line, ok, err := nextLine()
+		if err != nil {
+			fmt.Fprintf(stderr, "Error reading stdin: %v\n", err)
+			return 1
+		}
 		if !ok {
 			break
 		}
@@ -205,7 +251,11 @@ func evalStdin(r io.Reader, eng *engine.Engine) int {
 			var skipped []string
 			continued := false
 			for {
-				next, hasNext, ready := peekLine(sqlLookaheadTimeout)
+				next, hasNext, ready, perr := peekLine(sqlLookaheadTimeout)
+				if perr != nil {
+					fmt.Fprintf(stderr, "Error reading stdin: %v\n", perr)
+					return 1
+				}
 				if !ready || !hasNext {
 					break
 				}
@@ -238,7 +288,7 @@ func evalStdin(r io.Reader, eng *engine.Engine) int {
 		}
 		exit, err := eng.Eval(stmt)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %v\n", err)
 			return 1
 		}
 		if exit {
@@ -251,7 +301,7 @@ func evalStdin(r io.Reader, eng *engine.Engine) int {
 		if !engine.IsSQLCommentOrBlank(stmt) {
 			exit, err := eng.Eval(stmt)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+				fmt.Fprintf(stderr, "Error: %v\n", err)
 				return 1
 			}
 			if exit {

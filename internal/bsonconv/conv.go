@@ -299,9 +299,10 @@ func BSONToJS(vm *goja.Runtime, v any) goja.Value {
 	case bson.ObjectID, bson.DateTime, bson.Decimal128, bson.Binary, bson.Timestamp, int64:
 		return WrapBSON(vm, val)
 	case bson.Regex:
-		re, err := vm.RunString(fmt.Sprintf("/%s/%s", strings.ReplaceAll(val.Pattern, "/", `\/`), val.Options))
-		if err == nil {
-			return re
+		if ctor := vm.Get("RegExp"); ctor != nil && !goja.IsUndefined(ctor) {
+			if re, err := vm.New(ctor, vm.ToValue(val.Pattern), vm.ToValue(val.Options)); err == nil {
+				return re
+			}
 		}
 		return vm.ToValue(val.Pattern)
 	case bson.D:
