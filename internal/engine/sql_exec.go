@@ -216,7 +216,12 @@ func (e *Engine) handleSQL(query string) error {
 	return nil
 }
 
-func executeSingleUpsert(ctx context.Context, coll *mongo.Collection, op sql.UpsertOp) (*mongo.UpdateResult, error) {
+type upsertCollection interface {
+	UpdateOne(ctx context.Context, filter any, update any, opts ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error)
+	InsertOne(ctx context.Context, document any, opts ...options.Lister[options.InsertOneOptions]) (*mongo.InsertOneResult, error)
+}
+
+func executeSingleUpsert(ctx context.Context, coll upsertCollection, op sql.UpsertOp) (*mongo.UpdateResult, error) {
 	if len(op.InsertDoc) == 0 {
 		return coll.UpdateOne(ctx, op.Filter, op.Update, options.UpdateOne().SetUpsert(true))
 	}
@@ -236,7 +241,15 @@ func executeSingleUpsert(ctx context.Context, coll *mongo.Collection, op sql.Ups
 		}, nil
 	}
 	if mongo.IsDuplicateKeyError(err) {
-		return coll.UpdateOne(ctx, op.Filter, op.Update)
+		dupErr := err
+		retryRes, retryErr := coll.UpdateOne(ctx, op.Filter, op.Update)
+		if retryErr != nil {
+			return nil, retryErr
+		}
+		if retryRes != nil && retryRes.MatchedCount > 0 {
+			return retryRes, nil
+		}
+		return nil, dupErr
 	}
 	return nil, err
 }

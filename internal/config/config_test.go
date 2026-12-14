@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseHostPort(t *testing.T) {
 	opts, _, err := Parse([]string{"--host", "10.0.0.1", "--port", "37017", "mydb"})
@@ -143,6 +146,11 @@ func TestParseIPv6TargetsAndRedactedSummary(t *testing.T) {
 
 	if _, _, err := Parse([]string{"[::1]:notaport/app"}); err == nil {
 		t.Fatal("expected error for invalid IPv6 port")
+	}
+	if _, _, err := Parse([]string{"::1:27017/app"}); err == nil {
+		t.Fatal("expected error for unbracketed IPv6 host:port")
+	} else if !strings.Contains(err.Error(), "[<ipv6>]:<port>") || strings.Contains(err.Error(), "[::1:27017]:27017") {
+		t.Fatalf("unexpected unbracketed IPv6 error message: %v", err)
 	}
 
 	p := Profile{Host: "::1", Port: 27018, Database: "app", Username: "alice", Password: "secret"}

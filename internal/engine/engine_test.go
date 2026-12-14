@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,11 +12,13 @@ import (
 	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/output"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"github.com/wgzhao/mongo-go/internal/sql"
 )
 
 func TestIsIncomplete(t *testing.T) {
@@ -1341,4 +1344,180 @@ func TestCollStatsFlattenAndIndexHelpers(t *testing.T) {
 	if _, _, err := parseDropIndexArg(eng.vm, emptyDocArg); err == nil {
 		t.Fatal("expected error for empty dropIndex key spec")
 	}
+
+	// 4. flattenCollStats fills consistent zero defaults when storageStats is absent/partial,
+	// and defaultCollStats builds a canonical zero-value stats doc for nonexistent namespaces.
+	partial := flattenCollStats(bson.D{
+		{Key: "ns", Value: "app.empty"},
+		{Key: "storageStats", Value: bson.D{
+			{Key: "storageSize", Value: int64(4096)},
+			{Key: "totalIndexSize", Value: int64(2048)},
+		}},
+	})
+	if docField(partial, "size") != int64(0) ||
+		docField(partial, "count") != int64(0) ||
+		docField(partial, "storageSize") != int64(4096) ||
+		docField(partial, "totalIndexSize") != int64(2048) ||
+		docField(partial, "totalSize") != int64(6144) ||
+		docField(partial, "capped") != false ||
+		docField(partial, "nindexes") != int64(0) ||
+		docField(partial, "ok") != int32(1) {
+		t.Fatalf("unexpected partial flattened collStats: %#v", partial)
+	}
+	if idxSizes, ok := docField(partial, "indexSizes").(bson.D); !ok || len(idxSizes) != 0 {
+		t.Fatalf("expected empty bson.D indexSizes default, got %#v", docField(partial, "indexSizes"))
+	}
+
+	missing := defaultCollStats("app.nonexistent")
+	if docField(missing, "ns") != "app.nonexistent" ||
+		docField(missing, "size") != int64(0) ||
+		docField(missing, "count") != int64(0) ||
+		docField(missing, "storageSize") != int64(0) ||
+		docField(missing, "totalIndexSize") != int64(0) ||
+		docField(missing, "totalSize") != int64(0) ||
+		docField(missing, "capped") != false ||
+		docField(missing, "nindexes") != int64(0) ||
+		docField(missing, "ok") != int32(1) {
+		t.Fatalf("unexpected defaultCollStats: %#v", missing)
+	}
+
+	// 5. isNamespaceNotFound detects MongoDB NamespaceNotFound errors (code 26 / name) including wrapped ones.
+	if !isNamespaceNotFound(mongo.CommandError{Code: 26, Message: "ns not found"}) {
+		t.Fatal("expected code 26 CommandError to be detected as NamespaceNotFound")
+	}
+	if !isNamespaceNotFound(mongo.CommandError{Name: "NamespaceNotFound"}) {
+		t.Fatal("expected Name=NamespaceNotFound CommandError to be detected")
+	}
+	if !isNamespaceNotFound(fmt.Errorf("aggregate failed: %w", mongo.CommandError{Code: 26})) {
+		t.Fatal("expected wrapped code 26 CommandError to be detected")
+	}
+	if isNamespaceNotFound(mongo.CommandError{Code: 13, Name: "Unauthorized"}) {
+		t.Fatal("Unauthorized must not be treated as NamespaceNotFound")
+	}
+	if isNamespaceNotFound(errors.New("network timeout")) || isNamespaceNotFound(nil) {
+		t.Fatal("non-NamespaceNotFound error must return false")
+	}
+}
+
+type fakeUpsertColl struct {
+	updateCalls int
+	insertCalls int
+	updateFn    func(call int, filter any, update any, opts ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error)
+	insertFn    func(call int, doc any) (*mongo.InsertOneResult, error)
+}
+
+func (f *fakeUpsertColl) UpdateOne(_ context.Context, filter any, update any, opts ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+	f.updateCalls++
+	return f.updateFn(f.updateCalls, filter, update, opts...)
+}
+
+func (f *fakeUpsertColl) InsertOne(_ context.Context, doc any, _ ...options.Lister[options.InsertOneOptions]) (*mongo.InsertOneResult, error) {
+	f.insertCalls++
+	return f.insertFn(f.insertCalls, doc)
+}
+
+func TestExecuteSingleUpsertDuplicateKeyHandling(t *testing.T) {
+	dupEmailErr := mongo.WriteException{
+		WriteErrors: mongo.WriteErrors{{Code: 11000, Message: "E11000 duplicate key error index: db.users.$email_1 dup key: { email: \"a@b.com\" }"}},
+	}
+	dupIDErr := mongo.WriteException{
+		WriteErrors: mongo.WriteErrors{{Code: 11000, Message: "E11000 duplicate key error index: db.users.$_id_ dup key: { _id: 1 }"}},
+	}
+	op := sql.UpsertOp{
+		Filter:    bson.D{{Key: "_id", Value: int64(2)}},
+		Update:    bson.D{{Key: "$set", Value: bson.D{{Key: "email", Value: "a@b.com"}}}},
+		InsertDoc: bson.D{{Key: "_id", Value: int64(2)}, {Key: "email", Value: "a@b.com"}},
+	}
+
+	t.Run("other unique index conflict returns original duplicate key error", func(t *testing.T) {
+		coll := &fakeUpsertColl{
+			updateFn: func(call int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				// Both initial update and retry update match 0 docs because _id=2 doesn't exist;
+				// the duplicate key came from unique index on email.
+				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return nil, dupEmailErr
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, op)
+		if res != nil || err == nil || !mongo.IsDuplicateKeyError(err) || err.Error() != dupEmailErr.Error() {
+			t.Fatalf("expected original dupEmailErr, got res=%#v err=%v", res, err)
+		}
+		if coll.updateCalls != 2 || coll.insertCalls != 1 {
+			t.Fatalf("unexpected call counts: updates=%d inserts=%d", coll.updateCalls, coll.insertCalls)
+		}
+	})
+
+	t.Run("composite conflict target (_id, slug) duplicate _id returns original error", func(t *testing.T) {
+		compOp := sql.UpsertOp{
+			Filter:    bson.D{{Key: "_id", Value: int64(1)}, {Key: "slug", Value: "new-slug"}},
+			Update:    bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "updated"}}}},
+			InsertDoc: bson.D{{Key: "_id", Value: int64(1)}, {Key: "slug", Value: "new-slug"}, {Key: "name", Value: "updated"}},
+		}
+		coll := &fakeUpsertColl{
+			updateFn: func(_ int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return nil, dupIDErr
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, compOp)
+		if res != nil || err == nil || !mongo.IsDuplicateKeyError(err) || err.Error() != dupIDErr.Error() {
+			t.Fatalf("expected original dupIDErr for composite conflict target mismatch, got res=%#v err=%v", res, err)
+		}
+	})
+
+	t.Run("concurrent race on target _id converges when retry matches", func(t *testing.T) {
+		coll := &fakeUpsertColl{
+			updateFn: func(call int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				if call == 1 {
+					return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+				}
+				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 1, ModifiedCount: 1}, nil
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return nil, dupIDErr
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, op)
+		if err != nil || res == nil || res.MatchedCount != 1 || res.ModifiedCount != 1 {
+			t.Fatalf("expected converged retry result, got res=%#v err=%v", res, err)
+		}
+	})
+
+	t.Run("retry update error is propagated", func(t *testing.T) {
+		retryBoom := errors.New("write concern failed")
+		coll := &fakeUpsertColl{
+			updateFn: func(call int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				if call == 1 {
+					return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+				}
+				return nil, retryBoom
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return nil, dupIDErr
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, op)
+		if res != nil || !errors.Is(err, retryBoom) {
+			t.Fatalf("expected retryBoom, got res=%#v err=%v", res, err)
+		}
+	})
+
+	t.Run("fresh insert synthesizes upserted result", func(t *testing.T) {
+		coll := &fakeUpsertColl{
+			updateFn: func(_ int, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
+				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
+			},
+			insertFn: func(_ int, _ any) (*mongo.InsertOneResult, error) {
+				return &mongo.InsertOneResult{Acknowledged: true, InsertedID: int64(2)}, nil
+			},
+		}
+		res, err := executeSingleUpsert(context.Background(), coll, op)
+		if err != nil || res == nil || res.UpsertedCount != 1 || res.UpsertedID != int64(2) {
+			t.Fatalf("expected upserted result, got res=%#v err=%v", res, err)
+		}
+	})
 }

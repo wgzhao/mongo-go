@@ -408,7 +408,7 @@ func parseHostPortTarget(raw string) (host string, port int, hasPort bool, err e
 		if ip := net.ParseIP(raw); ip != nil {
 			return raw, 0, false, nil
 		}
-		return "", 0, false, fmt.Errorf("invalid IPv6 host %q (wrap IPv6 address in brackets when specifying a port, e.g. [%s]:27017)", raw, raw)
+		return "", 0, false, fmt.Errorf("invalid IPv6 host %q (wrap IPv6 address in brackets when specifying a port, e.g. [<ipv6>]:<port>)", raw)
 	}
 
 	if strings.Contains(raw, ":") {

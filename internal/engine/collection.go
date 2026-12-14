@@ -809,10 +809,36 @@ func (w *collectionWrapper) drop(call goja.FunctionCall) goja.Value {
 	return vm.ToValue(true)
 }
 
+const mongoErrCodeNamespaceNotFound = 26
+
+func isNamespaceNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	var cmdErr mongo.CommandError
+	if errors.As(err, &cmdErr) {
+		if cmdErr.HasErrorCode(mongoErrCodeNamespaceNotFound) || cmdErr.Name == "NamespaceNotFound" {
+			return true
+		}
+	}
+	var srvErr mongo.ServerError
+	if errors.As(err, &srvErr) && srvErr.HasErrorCode(mongoErrCodeNamespaceNotFound) {
+		return true
+	}
+	return false
+}
+
+func defaultCollStats(ns string) bson.D {
+	return flattenCollStatsWithNS(nil, ns)
+}
+
 func flattenCollStats(raw bson.D) bson.D {
+	return flattenCollStatsWithNS(raw, "")
+}
+
+func flattenCollStatsWithNS(raw bson.D, fallbackNS string) bson.D {
 	out := make(bson.D, 0, len(raw)+16)
 	var storageStats bson.D
-	hasOK := false
 	for _, kv := range raw {
 		if kv.Key == "storageStats" {
 			if sub, ok := kv.Value.(bson.D); ok {
@@ -820,27 +846,46 @@ func flattenCollStats(raw bson.D) bson.D {
 				continue
 			}
 		}
-		if kv.Key == "ok" {
-			hasOK = true
-		}
 		out = append(out, kv)
 	}
-	existing := make(map[string]bool, len(out))
+	existing := make(map[string]bool, len(out)+len(storageStats)+10)
 	for _, kv := range out {
 		existing[kv.Key] = true
+	}
+	if !existing["ns"] && fallbackNS != "" {
+		out = append(bson.D{{Key: "ns", Value: fallbackNS}}, out...)
+		existing["ns"] = true
 	}
 	for _, kv := range storageStats {
 		if !existing[kv.Key] {
 			out = append(out, kv)
+			existing[kv.Key] = true
 		}
 	}
-	if !hasOK {
-		out = append(out, bson.E{Key: "ok", Value: int32(1)})
+	storage, _ := bsonutil.ToInt64(docField(out, "storageSize"))
+	index, _ := bsonutil.ToInt64(docField(out, "totalIndexSize"))
+	defaults := []bson.E{
+		{Key: "size", Value: int64(0)},
+		{Key: "count", Value: int64(0)},
+		{Key: "storageSize", Value: int64(0)},
+		{Key: "totalIndexSize", Value: int64(0)},
+		{Key: "totalSize", Value: storage + index},
+		{Key: "capped", Value: false},
+		{Key: "nindexes", Value: int64(0)},
+		{Key: "indexSizes", Value: bson.D{}},
+		{Key: "ok", Value: int32(1)},
+	}
+	for _, def := range defaults {
+		if !existing[def.Key] {
+			out = append(out, def)
+			existing[def.Key] = true
+		}
 	}
 	return out
 }
 
 func (w *collectionWrapper) getCollStats() bson.D {
+	ns := w.dbName + "." + w.collName
 	coll := w.getColl()
 	ctx, cancel := w.eng.session.OpContext()
 	defer cancel()
@@ -849,23 +894,26 @@ func (w *collectionWrapper) getCollStats() bson.D {
 	}
 	cur, err := coll.Aggregate(ctx, pipeline)
 	if err != nil {
+		if isNamespaceNotFound(err) {
+			return defaultCollStats(ns)
+		}
 		panic(w.eng.vm.NewGoError(err))
 	}
 	defer cur.Close(ctx)
 	if !cur.Next(ctx) {
 		if err := cur.Err(); err != nil {
+			if isNamespaceNotFound(err) {
+				return defaultCollStats(ns)
+			}
 			panic(w.eng.vm.NewGoError(err))
 		}
-		return bson.D{
-			{Key: "ns", Value: w.dbName + "." + w.collName},
-			{Key: "ok", Value: int32(1)},
-		}
+		return defaultCollStats(ns)
 	}
 	var raw bson.D
 	if err := cur.Decode(&raw); err != nil {
 		panic(w.eng.vm.NewGoError(err))
 	}
-	return flattenCollStats(raw)
+	return flattenCollStatsWithNS(raw, ns)
 }
 
 func (w *collectionWrapper) stats() goja.Value {

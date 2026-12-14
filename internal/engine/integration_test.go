@@ -264,8 +264,24 @@ func TestIntegrationAggregationIndexesAndShellCommands(t *testing.T) {
 	if !strings.Contains(out, "ok: 1") {
 		t.Fatalf("unexpected dropIndex(keySpec) output:\n%s", out)
 	}
+	// dropIndex by key spec: descending, compound, and 2dsphere indexes
+	mustEval(t, eng, buf, `db.orders.createIndex({ amount: -1 })`)
+	out = mustEval(t, eng, buf, `db.orders.dropIndex({ amount: -1 })`)
+	if !strings.Contains(out, "ok: 1") {
+		t.Fatalf("unexpected dropIndex(descending keySpec) output:\n%s", out)
+	}
+	mustEval(t, eng, buf, `db.orders.createIndex({ customer: 1, status: -1 })`)
+	out = mustEval(t, eng, buf, `db.orders.dropIndex({ customer: 1, status: -1 })`)
+	if !strings.Contains(out, "ok: 1") {
+		t.Fatalf("unexpected dropIndex(compound keySpec) output:\n%s", out)
+	}
+	mustEval(t, eng, buf, `db.orders.createIndex({ loc: "2dsphere" })`)
+	out = mustEval(t, eng, buf, `db.orders.dropIndex({ loc: "2dsphere" })`)
+	if !strings.Contains(out, "ok: 1") {
+		t.Fatalf("unexpected dropIndex(2dsphere keySpec) output:\n%s", out)
+	}
 
-	// collection stats via $collStats
+	// collection stats via $collStats (populated, empty created, and nonexistent collections)
 	out = mustEval(t, eng, buf, `db.orders.stats()`)
 	if !strings.Contains(out, "ns: '"+dbName+".orders'") || !strings.Contains(out, "storageSize:") {
 		t.Fatalf("unexpected db.orders.stats() output:\n%s", out)
@@ -273,6 +289,23 @@ func TestIntegrationAggregationIndexesAndShellCommands(t *testing.T) {
 	out = mustEval(t, eng, buf, `[db.orders.dataSize() > 0, db.orders.storageSize() >= 0, db.orders.totalIndexSize() >= 0, db.orders.totalSize() >= 0, db.orders.isCapped()]`)
 	if !strings.Contains(out, "[ true, true, true, true, false ]") {
 		t.Fatalf("unexpected collection size/capped helpers output:\n%s", out)
+	}
+	mustEval(t, eng, buf, `db.createCollection("empty_stats_coll")`)
+	out = mustEval(t, eng, buf, `db.empty_stats_coll.stats()`)
+	if !strings.Contains(out, "ns: '"+dbName+".empty_stats_coll'") || !strings.Contains(out, "ok: 1") {
+		t.Fatalf("unexpected empty collection stats() output:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `[db.empty_stats_coll.dataSize() === 0, db.empty_stats_coll.storageSize() >= 0, db.empty_stats_coll.totalIndexSize() >= 0, db.empty_stats_coll.totalSize() >= 0, db.empty_stats_coll.isCapped()]`)
+	if !strings.Contains(out, "[ true, true, true, true, false ]") {
+		t.Fatalf("unexpected empty collection size/capped helpers output:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `db.nonexistent_stats_coll.stats()`)
+	if !strings.Contains(out, "ns: '"+dbName+".nonexistent_stats_coll'") || !strings.Contains(out, "ok: 1") {
+		t.Fatalf("unexpected nonexistent collection stats() output:\n%s", out)
+	}
+	out = mustEval(t, eng, buf, `[db.nonexistent_stats_coll.dataSize(), db.nonexistent_stats_coll.storageSize(), db.nonexistent_stats_coll.totalIndexSize(), db.nonexistent_stats_coll.totalSize(), db.nonexistent_stats_coll.isCapped()]`)
+	if !strings.Contains(out, "[ 0, 0, 0, 0, false ]") {
+		t.Fatalf("unexpected nonexistent collection size/capped helpers output:\n%s", out)
 	}
 
 	// shell commands: show collections, show dbs, db.stats(), db.version(), db.runCommand()
@@ -804,6 +837,29 @@ func TestIntegrationSQLUpsert(t *testing.T) {
 	out = mustEval(t, eng, buf, `SELECT _id, hits, label FROM upsert_counters WHERE _id = 'onlyid'`)
 	if !strings.Contains(out, "| onlyid") || !strings.Contains(out, "| 1") || strings.Contains(out, "new") {
 		t.Fatalf("expected conflict path (hits=1, no label='new') on _id-only existing doc:\n%s", out)
+	}
+
+	// 9. Two-phase _id upsert must surface duplicate key errors from another unique index (never silently succeed)
+	mustEval(t, eng, buf, `db.upsert_uniq.createIndex({ email: 1 }, { unique: true })`)
+	mustEval(t, eng, buf, `db.upsert_uniq.insertOne({ _id: 1, email: "alice@example.com", hits: 1 })`)
+	buf.Reset()
+	if _, err := eng.Eval(`INSERT INTO upsert_uniq (_id, email, hits) VALUES (2, 'alice@example.com', 10) ON CONFLICT (_id) DO UPDATE SET hits = hits + 1`); err == nil {
+		t.Fatalf("expected duplicate key error on secondary unique index email, got output:\n%s", buf.String())
+	}
+	out = mustEval(t, eng, buf, `SELECT COUNT(*) AS cnt FROM upsert_uniq`)
+	if !strings.Contains(out, "| 1") {
+		t.Fatalf("expected only original row to remain after unique email conflict:\n%s", out)
+	}
+
+	// 10. Composite conflict target ON CONFLICT (_id, slug) with colliding _id and different slug must surface duplicate key error
+	mustEval(t, eng, buf, `db.upsert_comp.insertOne({ _id: 1, slug: "orig", hits: 5 })`)
+	buf.Reset()
+	if _, err := eng.Eval(`INSERT INTO upsert_comp (_id, slug, hits) VALUES (1, 'other', 10) ON CONFLICT (_id, slug) DO UPDATE SET hits = hits + 1`); err == nil {
+		t.Fatalf("expected duplicate key error on composite (_id, slug) mismatch, got output:\n%s", buf.String())
+	}
+	out = mustEval(t, eng, buf, `SELECT _id, slug, hits FROM upsert_comp WHERE _id = 1`)
+	if !strings.Contains(out, "| orig") || !strings.Contains(out, "| 5") {
+		t.Fatalf("expected original composite doc preserved after duplicate _id error:\n%s", out)
 	}
 }
 

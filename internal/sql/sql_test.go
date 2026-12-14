@@ -1659,4 +1659,89 @@ func TestP2SQLCompilerEdgeCases(t *testing.T) {
 	if _, err := CompileStmt(insNonConst); err == nil {
 		t.Fatal("expected compile error for non-constant expression in INSERT VALUES")
 	}
+
+	// 4. EmptyAggregateRow scalar functions (LCASE/UCASE/LENGTH/TRIM/SUBSTR/ROUND) and 3-valued HAVING/CASE.
+	fnStmt, err := ParseStmt(`
+		SELECT
+			LCASE('HeLLo') AS lc,
+			UCASE('HeLLo') AS uc,
+			LENGTH('héllo') AS ln,
+			TRIM('  hi  ') AS tr,
+			SUBSTR('abcdef', 2, 3) AS sb,
+			ROUND(2.5) AS r_even,
+			ROUND(3.5) AS r_odd,
+			ROUND(1234, -2) AS r_neg,
+			CASE WHEN SUM(x) > 0 THEN 'pos' ELSE 'none' END AS null_cond_case,
+			COUNT(*) AS cnt
+		FROM empty_coll
+	`)
+	if err != nil {
+		t.Fatalf("ParseStmt scalar empty agg: %v", err)
+	}
+	fnPlan, err := CompileStmt(fnStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt scalar empty agg: %v", err)
+	}
+	wantScalars := []struct {
+		key string
+		val any
+	}{
+		{"lc", "hello"},
+		{"uc", "HELLO"},
+		{"ln", int64(5)},
+		{"tr", "hi"},
+		{"sb", "bcd"},
+		{"r_even", float64(2)},
+		{"r_odd", float64(4)},
+		{"r_neg", float64(1200)},
+		{"null_cond_case", "none"},
+		{"cnt", int32(0)},
+	}
+	if len(fnPlan.EmptyAggregateRow) != len(wantScalars) {
+		t.Fatalf("expected %d columns in EmptyAggregateRow, got %#v", len(wantScalars), fnPlan.EmptyAggregateRow)
+	}
+	for i, w := range wantScalars {
+		if fnPlan.EmptyAggregateRow[i].Key != w.key || fnPlan.EmptyAggregateRow[i].Value != w.val {
+			t.Fatalf("EmptyAggregateRow[%d] = (%q, %#v), want (%q, %#v)",
+				i, fnPlan.EmptyAggregateRow[i].Key, fnPlan.EmptyAggregateRow[i].Value, w.key, w.val)
+		}
+	}
+
+	// Unevaluable expression in HAVING IS NULL must NOT be misclassified as NULL.
+	unEvalStmt, err := ParseStmt(`SELECT COUNT(*) AS cnt FROM empty_coll HAVING NOW() IS NULL`)
+	if err != nil {
+		t.Fatalf("ParseStmt HAVING NOW() IS NULL: %v", err)
+	}
+	unEvalPlan, err := CompileStmt(unEvalStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt HAVING NOW() IS NULL: %v", err)
+	}
+	if len(unEvalPlan.EmptyAggregateRow) != 0 {
+		t.Fatalf("expected no synthesized empty row for HAVING NOW() IS NULL, got %#v", unEvalPlan.EmptyAggregateRow)
+	}
+
+	// Known NULL aggregate in HAVING IS NULL synthesizes empty row; NOT (NULL > 0) stays UNKNOWN (no row).
+	nullIsNullStmt, err := ParseStmt(`SELECT COUNT(*) AS cnt FROM empty_coll HAVING SUM(x) IS NULL`)
+	if err != nil {
+		t.Fatalf("ParseStmt HAVING SUM(x) IS NULL: %v", err)
+	}
+	nullIsNullPlan, err := CompileStmt(nullIsNullStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt HAVING SUM(x) IS NULL: %v", err)
+	}
+	if len(nullIsNullPlan.EmptyAggregateRow) != 1 || nullIsNullPlan.EmptyAggregateRow[0].Value != int32(0) {
+		t.Fatalf("expected synthesized empty row for HAVING SUM(x) IS NULL, got %#v", nullIsNullPlan.EmptyAggregateRow)
+	}
+
+	notNullCmpStmt, err := ParseStmt(`SELECT COUNT(*) AS cnt FROM empty_coll HAVING NOT (SUM(x) > 0)`)
+	if err != nil {
+		t.Fatalf("ParseStmt HAVING NOT (SUM(x) > 0): %v", err)
+	}
+	notNullCmpPlan, err := CompileStmt(notNullCmpStmt)
+	if err != nil {
+		t.Fatalf("CompileStmt HAVING NOT (SUM(x) > 0): %v", err)
+	}
+	if len(notNullCmpPlan.EmptyAggregateRow) != 0 {
+		t.Fatalf("expected no synthesized empty row for HAVING NOT (SUM(x) > 0), got %#v", notNullCmpPlan.EmptyAggregateRow)
+	}
 }
