@@ -87,7 +87,7 @@ func run() int {
 		fmt.Println(`Type "help" for help, "exit" to quit.`)
 	}
 
-	useColor := !opts.NoColor && isTerminal(os.Stdout)
+	useColor := shouldUseColor(opts.NoColor, isTerminal(os.Stdout))
 	formatter := output.New(os.Stdout, opts.JSON, useColor)
 	eng := engine.New(session, formatter)
 	defer eng.Close()
@@ -125,11 +125,18 @@ func run() int {
 		return evalStdin(os.Stdin, eng)
 	}
 
-	if err := repl.Run(session, eng); err != nil {
+	if err := repl.Run(session, eng, useColor); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		return 1
 	}
 	return eng.ExitCode()
+}
+
+func shouldUseColor(noColorFlag bool, stdoutIsTTY bool) bool {
+	if noColorFlag || !stdoutIsTTY {
+		return false
+	}
+	return os.Getenv("NO_COLOR") == ""
 }
 
 func isTerminal(f *os.File) bool {

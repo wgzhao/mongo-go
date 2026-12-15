@@ -277,3 +277,33 @@ func TestEvalFilesStopsOnQuitZero(t *testing.T) {
 		t.Fatalf("expected exited=true code=3 without running f2; got exited=%v code=%d out=%q", exited2, code2, out.String())
 	}
 }
+
+func TestShouldUseColor(t *testing.T) {
+	t.Run("tty_default_enabled", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		if !shouldUseColor(false, true) {
+			t.Fatal("expected color enabled for TTY without --no-color or NO_COLOR")
+		}
+	})
+
+	t.Run("non_tty_disabled", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		if shouldUseColor(false, false) {
+			t.Fatal("expected color disabled when stdout is not a TTY")
+		}
+	})
+
+	t.Run("flag_disabled", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "")
+		if shouldUseColor(true, true) {
+			t.Fatal("expected color disabled when --no-color is set")
+		}
+	})
+
+	t.Run("no_color_env_disabled", func(t *testing.T) {
+		t.Setenv("NO_COLOR", "1")
+		if shouldUseColor(false, true) {
+			t.Fatal("expected color disabled when NO_COLOR is non-empty")
+		}
+	})
+}

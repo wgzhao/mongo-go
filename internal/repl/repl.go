@@ -319,11 +319,13 @@ func startInterruptHandler(sigCh <-chan os.Signal, session *client.Session, errO
 	}
 }
 
-func Run(session *client.Session, eng *engine.Engine) error {
+func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 	histFile := ""
 	if home, err := os.UserHomeDir(); err == nil {
 		histFile = filepath.Join(home, ".mongo_go_history")
 	}
+
+	var buf strings.Builder
 
 	cfg := &readline.Config{
 		Prompt:            session.Prompt(),
@@ -334,6 +336,11 @@ func Run(session *client.Session, eng *engine.Engine) error {
 		Undo:              true,
 		InterruptPrompt:   "^C",
 		EOFPrompt:         "exit",
+	}
+	if useColor {
+		cfg.Painter = func(line []rune, _ int) []rune {
+			return highlightLine(line, scanHighlightState(buf.String()))
+		}
 	}
 	if runtime.GOOS == "darwin" {
 		cfg.FuncFilterInputRune = filterInputRune
@@ -354,7 +361,6 @@ func Run(session *client.Session, eng *engine.Engine) error {
 		stopSig()
 	}()
 
-	var buf strings.Builder
 	for {
 		if buf.Len() == 0 {
 			rl.SetPrompt(session.Prompt())
