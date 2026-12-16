@@ -199,16 +199,19 @@ func (e *Engine) handleFormatCommand(args []string) error {
 		return nil
 	}
 	mode := strings.ToLower(args[0])
-	if mode == "md" {
+	switch mode {
+	case "md":
 		mode = "markdown"
+	case "v":
+		mode = "vertical"
 	}
 	switch mode {
-	case "table", "json", "csv", "tsv", "markdown":
+	case "table", "json", "csv", "tsv", "markdown", "vertical":
 		e.sqlFormat = mode
 		fmt.Fprintf(e.baseOut, "SQL output format set to %s\n", mode)
 		return nil
 	default:
-		return fmt.Errorf("invalid format %q: expected table, json, csv, tsv, or markdown", args[0])
+		return fmt.Errorf("invalid format %q: expected table, json, csv, tsv, markdown, or vertical", args[0])
 	}
 }
 
@@ -274,7 +277,7 @@ func (e *Engine) handleSQLMetaCommand(args []string) error {
 	if len(args) > 0 {
 		return e.handleFormatCommand(args)
 	}
-	fmt.Fprintf(e.baseOut, "SQL queries are active directly (format: %s). Run SELECT ..., EXPLAIN SELECT ..., or \\format table|json|csv|tsv|markdown.\n", e.sqlFormat)
+	fmt.Fprintf(e.baseOut, "SQL queries are active directly (format: %s). Run SELECT ..., EXPLAIN SELECT ..., or \\format table|json|csv|tsv|markdown|vertical.\n", e.sqlFormat)
 	return nil
 }
 
@@ -299,7 +302,7 @@ SQL Queries & DML:
   UPDATE <coll> SET ... WHERE  Update documents ($set / $inc; WHERE required by default)
   DELETE FROM <coll> WHERE ... Delete documents (WHERE required; use WHERE 1 = 1 for all)
   EXPLAIN <SQL>                Print the compiled MongoDB command / Aggregation Pipeline
-  \format [table|json|csv|tsv|markdown]  Switch SQL output format (alias: md)
+  \format [table|json|csv|tsv|markdown|vertical]  Switch SQL output format (aliases: md, v)
   \limit [N|off]               Set default row cap for SQL SELECT without LIMIT (0/off = unlimited)
   \timing [on|off]             Toggle execution timing for queries and commands
   \out [file] / \o [file]      Redirect query output to a file (omit file to restore stdout)

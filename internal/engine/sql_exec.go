@@ -325,6 +325,13 @@ func (e *Engine) streamSQLCursor(sc *SQLCursor) error {
 			return e.printSQLCursorPage(sc)
 		}
 		return e.writeSQLStream(sc, output.NewMarkdownStreamWriter(e.out, sc.columns))
+	case "vertical":
+		if e.interactive && e.outFile == nil {
+			e.closeActiveCursors()
+			e.lastSQLCursor = sc
+			return e.printSQLCursorPage(sc)
+		}
+		return e.writeSQLStream(sc, output.NewVerticalStreamWriter(e.out, sc.columns))
 	default:
 		if e.interactive && e.outFile == nil {
 			e.closeActiveCursors()
@@ -379,14 +386,17 @@ func (e *Engine) printSQLCursorPage(sc *SQLCursor) error {
 		return err
 	}
 	if startRow == 1 && !hasMore {
-		if sc.format == "markdown" {
+		switch sc.format {
+		case "markdown":
 			fmt.Fprintln(e.out, output.FormatMarkdown(docs, sc.columns))
 			if len(docs) == 1 {
 				fmt.Fprintln(e.out, "(1 row)")
 			} else if len(docs) > 1 {
 				fmt.Fprintf(e.out, "(%d rows)\n", len(docs))
 			}
-		} else {
+		case "vertical":
+			fmt.Fprintln(e.out, output.FormatVertical(docs, sc.columns))
+		default:
 			fmt.Fprintln(e.out, output.FormatTable(docs, sc.columns))
 		}
 	} else {
@@ -394,10 +404,13 @@ func (e *Engine) printSQLCursorPage(sc *SQLCursor) error {
 		if !hasMore {
 			footer = fmt.Sprintf("(rows %d-%d, %d total)", startRow, endRow, endRow)
 		}
-		if sc.format == "markdown" {
+		switch sc.format {
+		case "markdown":
 			fmt.Fprintln(e.out, output.FormatMarkdown(docs, sc.columns))
 			fmt.Fprintln(e.out, footer)
-		} else {
+		case "vertical":
+			fmt.Fprintln(e.out, output.FormatVerticalWithFooter(docs, sc.columns, startRow, footer))
+		default:
 			fmt.Fprintln(e.out, output.FormatTableWithFooter(docs, sc.columns, footer))
 		}
 	}

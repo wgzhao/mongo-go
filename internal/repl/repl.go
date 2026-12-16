@@ -32,7 +32,7 @@ var (
 		"show dbs", "show databases", "show collections", "show tables",
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
-		"\\format table", "\\format json", "\\format csv", "\\format tsv", "\\format markdown",
+		"\\format table", "\\format json", "\\format csv", "\\format tsv", "\\format markdown", "\\format vertical",
 		"\\limit ", "\\timing", "\\out ", "\\sql",
 		"db.", "rs.", "sh.",
 	}
@@ -42,7 +42,7 @@ var (
 	showTargets = []string{
 		"dbs", "databases", "collections", "tables", "users", "roles", "profile", "log",
 	}
-	formatTargets     = []string{"table", "json", "csv", "tsv", "markdown", "md"}
+	formatTargets     = []string{"table", "json", "csv", "tsv", "markdown", "md", "vertical", "v"}
 	timingTargets     = []string{"on", "off"}
 	limitTargets      = []string{"off", "0", "100", "1000"}
 	sqlClauseKeywords = []string{

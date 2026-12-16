@@ -174,6 +174,95 @@ func FormatMarkdown(docs []bson.D, columns []string) string {
 	return buf.String()
 }
 
+const verticalRowBanner = "***************************"
+
+// FormatVertical renders a slice of BSON documents in MySQL \G vertical style
+// (1-based row headers with right-aligned column names).
+func FormatVertical(docs []bson.D, columns []string) string {
+	footer := fmt.Sprintf("(%d rows)", len(docs))
+	if len(docs) == 1 {
+		footer = "(1 row)"
+	}
+	return FormatVerticalWithFooter(docs, columns, 1, footer)
+}
+
+// FormatVerticalWithFooter renders docs in MySQL \G vertical style starting at
+// 1-based row number startRow, followed by an optional footer line.
+func FormatVerticalWithFooter(docs []bson.D, columns []string, startRow int64, footer string) string {
+	if len(docs) == 0 {
+		return "(0 rows)"
+	}
+	if startRow < 1 {
+		startRow = 1
+	}
+
+	var buf bytes.Buffer
+	colWidth := maxDisplayWidth(columns)
+	var rowIndex map[string]any
+	for i, doc := range docs {
+		if len(columns) > 0 {
+			rowIndex = indexDocFields(rowIndex, doc)
+			writeVerticalRowWithCols(&buf, startRow+int64(i), rowIndex, columns, colWidth)
+		} else {
+			writeVerticalDoc(&buf, startRow+int64(i), doc)
+		}
+	}
+	if footer != "" {
+		buf.WriteString(footer)
+		return buf.String()
+	}
+	return strings.TrimSuffix(buf.String(), "\n")
+}
+
+func maxDisplayWidth(names []string) int {
+	w := 0
+	for _, n := range names {
+		if dw := displayWidth(n); dw > w {
+			w = dw
+		}
+	}
+	return w
+}
+
+func writeVerticalHeader(buf *bytes.Buffer, rowNum int64) {
+	fmt.Fprintf(buf, "%s %d. row %s\n", verticalRowBanner, rowNum, verticalRowBanner)
+}
+
+func writeVerticalKV(buf *bytes.Buffer, key, val string, maxKeyWidth int) {
+	if pad := maxKeyWidth - displayWidth(key); pad > 0 {
+		buf.WriteString(strings.Repeat(" ", pad))
+	}
+	buf.WriteString(key)
+	buf.WriteString(": ")
+	buf.WriteString(val)
+	buf.WriteByte('\n')
+}
+
+func writeVerticalRowWithCols(buf *bytes.Buffer, rowNum int64, rowIndex map[string]any, cols []string, maxKeyWidth int) {
+	writeVerticalHeader(buf, rowNum)
+	for _, col := range cols {
+		val, ok := lookupIndexedField(rowIndex, col)
+		cell := ""
+		if ok {
+			cell = formatCellValue(val)
+		}
+		writeVerticalKV(buf, col, cell, maxKeyWidth)
+	}
+}
+
+func writeVerticalDoc(buf *bytes.Buffer, rowNum int64, doc bson.D) {
+	writeVerticalHeader(buf, rowNum)
+	maxW := 0
+	for _, elem := range doc {
+		if dw := displayWidth(elem.Key); dw > maxW {
+			maxW = dw
+		}
+	}
+	for _, elem := range doc {
+		writeVerticalKV(buf, elem.Key, formatCellValue(elem.Value), maxW)
+	}
+}
+
 const defaultHeaderSampleSize = 100
 
 func extractRowCells(doc bson.D, cols []string, preserveNewlines bool) []string {
@@ -395,6 +484,55 @@ func (mw *MarkdownStreamWriter) Close() error {
 		return err
 	}
 	return nil
+}
+
+// VerticalStreamWriter streams BSON documents in MySQL \G vertical style with O(1) memory.
+type VerticalStreamWriter struct {
+	w        io.Writer
+	columns  []string
+	colWidth int
+	count    int64
+	rowIndex map[string]any
+	buf      bytes.Buffer
+}
+
+// NewVerticalStreamWriter creates a streaming MySQL \G vertical writer.
+func NewVerticalStreamWriter(w io.Writer, columns []string) *VerticalStreamWriter {
+	cols := append([]string(nil), columns...)
+	return &VerticalStreamWriter{
+		w:        w,
+		columns:  cols,
+		colWidth: maxDisplayWidth(cols),
+	}
+}
+
+// Write streams one BSON document in vertical format.
+func (vw *VerticalStreamWriter) Write(doc bson.D) error {
+	vw.count++
+	vw.buf.Reset()
+	if len(vw.columns) > 0 {
+		vw.rowIndex = indexDocFields(vw.rowIndex, doc)
+		writeVerticalRowWithCols(&vw.buf, vw.count, vw.rowIndex, vw.columns, vw.colWidth)
+	} else {
+		writeVerticalDoc(&vw.buf, vw.count, doc)
+	}
+	_, err := vw.w.Write(vw.buf.Bytes())
+	return err
+}
+
+// Close emits the trailing row-count footer (or "(0 rows)" when empty).
+func (vw *VerticalStreamWriter) Close() error {
+	switch vw.count {
+	case 0:
+		_, err := io.WriteString(vw.w, "(0 rows)\n")
+		return err
+	case 1:
+		_, err := io.WriteString(vw.w, "(1 row)\n")
+		return err
+	default:
+		_, err := fmt.Fprintf(vw.w, "(%d rows)\n", vw.count)
+		return err
+	}
 }
 
 func formatRawCellValue(v any) string {
