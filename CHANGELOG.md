@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Interactive REPL Syntax Highlighting & `NO_COLOR` Support (`internal/repl/`, `cmd/mongo-go/`)**:
+  - Added zero-dependency real-time input syntax highlighting for MongoDB/JS, SQL, and shell commands via `ergochat/readline` (`Config.Painter` + `Config.Listener`), with cross-line context tracking and a 4096-rune paste guard.
+  - Honored the standard `NO_COLOR` environment variable alongside `--no-color` and TTY detection for both output formatting and REPL highlighting.
+
 ## [0.5.1] - 2026-12-14
 
 ### Highlights

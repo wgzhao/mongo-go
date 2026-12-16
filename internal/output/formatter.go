@@ -54,7 +54,7 @@ func New(out io.Writer, jsonMode string, color bool) *Formatter {
 // Print renders a single value to the configured output writer.
 func (f *Formatter) Print(v any) {
 	if v == nil {
-		fmt.Fprintln(f.Out, f.colorize("null", ansiDim))
+		fmt.Fprintln(f.Out, f.colorize("null", ANSIDim))
 		return
 	}
 	fmt.Fprintln(f.Out, f.Format(v))
@@ -228,70 +228,70 @@ func formatExtJSONSlice(items []any, canonical bool) string {
 }
 
 const (
-	ansiReset   = "\033[0m"
-	ansiDim     = "\033[2m"
-	ansiGreen   = "\033[32m"
-	ansiYellow  = "\033[33m"
-	ansiCyan    = "\033[36m"
-	ansiMagenta = "\033[35m"
-	ansiBlue    = "\033[34m"
+	ANSIReset   = "\033[0m"
+	ANSIDim     = "\033[2m"
+	ANSIGreen   = "\033[32m"
+	ANSIYellow  = "\033[33m"
+	ANSICyan    = "\033[36m"
+	ANSIMagenta = "\033[35m"
+	ANSIBlue    = "\033[34m"
 )
 
 func (f *Formatter) colorize(s, code string) string {
 	if !f.Color {
 		return s
 	}
-	return code + s + ansiReset
+	return code + s + ANSIReset
 }
 
 func (f *Formatter) writePretty(buf *bytes.Buffer, v any, indent int) {
 	switch val := v.(type) {
 	case nil:
-		buf.WriteString(f.colorize("null", ansiDim))
+		buf.WriteString(f.colorize("null", ANSIDim))
 	case bson.Undefined:
-		buf.WriteString(f.colorize("undefined", ansiDim))
+		buf.WriteString(f.colorize("undefined", ANSIDim))
 	case bool:
-		buf.WriteString(f.colorize(strconv.FormatBool(val), ansiYellow))
+		buf.WriteString(f.colorize(strconv.FormatBool(val), ANSIYellow))
 	case int:
-		buf.WriteString(f.colorize(strconv.Itoa(val), ansiYellow))
+		buf.WriteString(f.colorize(strconv.Itoa(val), ANSIYellow))
 	case int32:
-		buf.WriteString(f.colorize(strconv.FormatInt(int64(val), 10), ansiYellow))
+		buf.WriteString(f.colorize(strconv.FormatInt(int64(val), 10), ANSIYellow))
 	case int64:
-		buf.WriteString(f.colorize(fmt.Sprintf("Long('%d')", val), ansiYellow))
+		buf.WriteString(f.colorize(fmt.Sprintf("Long('%d')", val), ANSIYellow))
 	case float64:
 		if math.IsNaN(val) {
-			buf.WriteString(f.colorize("NaN", ansiYellow))
+			buf.WriteString(f.colorize("NaN", ANSIYellow))
 		} else if math.IsInf(val, 1) {
-			buf.WriteString(f.colorize("Infinity", ansiYellow))
+			buf.WriteString(f.colorize("Infinity", ANSIYellow))
 		} else if math.IsInf(val, -1) {
-			buf.WriteString(f.colorize("-Infinity", ansiYellow))
+			buf.WriteString(f.colorize("-Infinity", ANSIYellow))
 		} else {
-			buf.WriteString(f.colorize(strconv.FormatFloat(val, 'f', -1, 64), ansiYellow))
+			buf.WriteString(f.colorize(strconv.FormatFloat(val, 'f', -1, 64), ANSIYellow))
 		}
 	case string:
-		buf.WriteString(f.colorize(quoteSingle(val), ansiGreen))
+		buf.WriteString(f.colorize(quoteSingle(val), ANSIGreen))
 	case bson.ObjectID:
-		buf.WriteString(f.colorize(fmt.Sprintf("ObjectId('%s')", val.Hex()), ansiMagenta))
+		buf.WriteString(f.colorize(fmt.Sprintf("ObjectId('%s')", val.Hex()), ANSIMagenta))
 	case bson.DateTime:
 		t := val.Time().UTC().Format(time.RFC3339Nano)
-		buf.WriteString(f.colorize(fmt.Sprintf("ISODate('%s')", t), ansiCyan))
+		buf.WriteString(f.colorize(fmt.Sprintf("ISODate('%s')", t), ANSICyan))
 	case time.Time:
 		t := val.UTC().Format(time.RFC3339Nano)
-		buf.WriteString(f.colorize(fmt.Sprintf("ISODate('%s')", t), ansiCyan))
+		buf.WriteString(f.colorize(fmt.Sprintf("ISODate('%s')", t), ANSICyan))
 	case bson.Regex:
-		buf.WriteString(f.colorize(fmt.Sprintf("/%s/%s", val.Pattern, val.Options), ansiCyan))
+		buf.WriteString(f.colorize(fmt.Sprintf("/%s/%s", val.Pattern, val.Options), ANSICyan))
 	case bson.Decimal128:
-		buf.WriteString(f.colorize(fmt.Sprintf("Decimal128('%s')", val.String()), ansiYellow))
+		buf.WriteString(f.colorize(fmt.Sprintf("Decimal128('%s')", val.String()), ANSIYellow))
 	case bson.Binary:
 		if val.Subtype == 4 && len(val.Data) == 16 {
 			h := hex.EncodeToString(val.Data)
 			uuidStr := fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32])
-			buf.WriteString(f.colorize(fmt.Sprintf("UUID('%s')", uuidStr), ansiMagenta))
+			buf.WriteString(f.colorize(fmt.Sprintf("UUID('%s')", uuidStr), ANSIMagenta))
 		} else {
-			buf.WriteString(f.colorize(fmt.Sprintf("Binary.createFromHexString('%s', %d)", hex.EncodeToString(val.Data), val.Subtype), ansiBlue))
+			buf.WriteString(f.colorize(fmt.Sprintf("Binary.createFromHexString('%s', %d)", hex.EncodeToString(val.Data), val.Subtype), ANSIBlue))
 		}
 	case bson.Timestamp:
-		buf.WriteString(f.colorize(fmt.Sprintf("Timestamp({ t: %d, i: %d })", val.T, val.I), ansiCyan))
+		buf.WriteString(f.colorize(fmt.Sprintf("Timestamp({ t: %d, i: %d })", val.T, val.I), ANSICyan))
 	case bson.D:
 		f.writeDoc(buf, val, indent)
 	case bson.M:

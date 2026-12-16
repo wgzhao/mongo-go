@@ -144,6 +144,11 @@ var jsRegexPrefixKeywords = map[string]bool{
 	"do":         true,
 }
 
+// IsJSRegexPrefixKeyword reports whether a JS keyword can be immediately followed by a regex literal.
+func IsJSRegexPrefixKeyword(word string) bool {
+	return jsRegexPrefixKeywords[word]
+}
+
 func isJSIdentStart(r rune) bool {
 	return r == '_' || r == '$' || unicode.IsLetter(r)
 }
@@ -170,8 +175,11 @@ func isSQLSegment(seg string, prevWasSQL bool) bool {
 // ScanResult holds the top-level semicolon-delimited statements and delimiter
 // balance status produced by scanning JS/SQL shell input or pure SQL scripts.
 type ScanResult struct {
-	Statements []string
-	Incomplete bool
+	Statements     []string
+	Incomplete     bool
+	InBlockComment bool
+	InTemplate     bool
+	InSQL          bool
 }
 
 // ScanMixed scans mixed JavaScript and SQL input with unified comment, quoting,
@@ -487,7 +495,10 @@ func scanStatements(code string, sqlOnly bool) ScanResult {
 		inSingle || inDouble || inBacktick || inBlockComment ||
 		len(templateExprDepths) > 0
 	return ScanResult{
-		Statements: stmts,
-		Incomplete: incomplete,
+		Statements:     stmts,
+		Incomplete:     incomplete,
+		InBlockComment: inBlockComment,
+		InTemplate:     inBacktick && !isSQLStmt,
+		InSQL:          isSQLStmt,
 	}
 }
