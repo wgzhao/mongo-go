@@ -5,9 +5,9 @@
   function getInstallCmd(os) {
     const repo = APP.repoUrl ? APP.repoUrl("") : "";
     const modPath = repo.replace(/^https?:\/\//, "");
-    if (os === "release") return "gh release download v0.5.1 -R wgzhao/mongo-go";
+    if (os === "release") return "gh release download v0.6.0 -R wgzhao/mongo-go";
     if (os === "source") return "git clone " + repo + " && cd mongo-go && make build";
-    return "go install " + modPath + "/cmd/mongo-go@v0.5.1";
+    return "go install " + modPath + "/cmd/mongo-go@v0.6.0";
   }
 
   let activeOs = "go";

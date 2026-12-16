@@ -55,7 +55,7 @@ Download the latest static binary archive for your platform (`linux/amd64`, `lin
 
 ```bash
 # Example: Linux amd64 (replace version, OS, and arch as needed)
-tar -xzf mongo-go_v0.5.1_linux_amd64.tar.gz
+tar -xzf mongo-go_v0.6.0_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
