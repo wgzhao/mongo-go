@@ -326,6 +326,7 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 	}
 
 	var buf strings.Builder
+	var cachedHighlight atomicHighlightState
 
 	cfg := &readline.Config{
 		Prompt:            session.Prompt(),
@@ -339,8 +340,9 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 	}
 	if useColor {
 		cfg.Painter = func(line []rune, _ int) []rune {
-			return highlightLine(line, scanHighlightState(buf.String()))
+			return highlightLine(line, cachedHighlight.Load())
 		}
+		cfg.Listener = repaintOnInsertListener
 	}
 	if runtime.GOOS == "darwin" {
 		cfg.FuncFilterInputRune = filterInputRune
@@ -372,6 +374,7 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 		if err != nil {
 			if errors.Is(err, readline.ErrInterrupt) {
 				buf.Reset()
+				cachedHighlight.Store(highlightState{})
 				continue
 			}
 			if errors.Is(err, io.EOF) {
@@ -387,9 +390,13 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 
 		code := buf.String()
 		if engine.IsIncomplete(code) {
+			if useColor {
+				cachedHighlight.Store(scanHighlightState(code))
+			}
 			continue
 		}
 		buf.Reset()
+		cachedHighlight.Store(highlightState{})
 
 		shouldExit, evalErr := eng.Eval(code)
 		if evalErr != nil {

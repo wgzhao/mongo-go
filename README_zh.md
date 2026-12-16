@@ -44,7 +44,7 @@
   - Shell 快捷命令：`show dbs/databases/collections/tables/users/roles/profile/log`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help`、`exit`/`quit`。
   - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
-- **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
+- **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
 
 ## 安装
@@ -258,7 +258,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--quiet` | 静默模式，不打印启动横幅 | `false` |
 | `--nodb` | 不连接数据库直接启动 Shell | `false` |
 | `--json[=mode]` | 以 Extended JSON 输出（`relaxed` 或 `canonical`） | |
-| `--no-color` | 禁用 ANSI 彩色输出 | `false` |
+| `--no-color` | 禁用输出与 REPL 语法高亮的 ANSI 彩色（也支持 `NO_COLOR` 环境变量） | `false` |
 | `--profile` | 从已保存的连接配置（profile）加载连接参数 | |
 | `--save-profile` | 将当前连接参数保存为指定名称的 profile 后退出 | |
 | `--list-profiles` | 列出所有已保存的 profile（密码自动脱敏）后退出 | |

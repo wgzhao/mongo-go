@@ -44,7 +44,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
   - Shell commands: `show dbs`, `show collections`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help`, `exit`/`quit`.
   - BSON helpers: `ObjectId()`, `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
   - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
-- **Interactive REPL**: Powered by `github.com/ergochat/readline` with persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
+- **Interactive REPL**: Powered by `github.com/ergochat/readline` with real-time JS/SQL/shell syntax highlighting, persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
 - **Scripting, Profiles & Observability**: Supports `--eval`, `-f` / `--file`, positional `.js`/`.sql` scripts, stdin piping, `load("script.js")`, `--nodb` mode, saved connection profiles (`--profile`), `--connect-timeout`, `--slow-query` warnings, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
 
 ## Installation
@@ -258,7 +258,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--quiet` | Suppress startup banner | `false` |
 | `--nodb` | Start shell without connecting to a server | `false` |
 | `--json[=mode]` | Output Extended JSON (`relaxed` or `canonical`) | |
-| `--no-color` | Disable ANSI colors | `false` |
+| `--no-color` | Disable ANSI colors for output and REPL syntax highlighting (also honors `NO_COLOR`) | `false` |
 | `--profile` | Load connection settings from a saved profile | |
 | `--save-profile` | Save current connection settings under a profile name and exit | |
 | `--list-profiles` | List all saved connection profiles (redacted) and exit | |

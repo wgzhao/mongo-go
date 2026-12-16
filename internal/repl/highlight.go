@@ -2,44 +2,27 @@ package repl
 
 import (
 	"strings"
+	"sync/atomic"
 	"unicode"
+
+	"github.com/wgzhao/mongo-go/internal/engine"
+	"github.com/wgzhao/mongo-go/internal/output"
+	"github.com/wgzhao/mongo-go/internal/sql"
 )
 
 const (
-	ansiReset   = "\033[0m"
-	ansiDim     = "\033[2m"
-	ansiGreen   = "\033[32m"
-	ansiYellow  = "\033[33m"
-	ansiMagenta = "\033[35m"
-	ansiCyan    = "\033[36m"
-
-	// maxHighlightRunes caps per-keystroke syntax highlighting so pasting large
-	// JSON documents or scripts does not introduce terminal lag.
+	// maxHighlightRunes caps per-keystroke syntax highlighting and full-line
+	// repaint triggers so pasting large JSON documents does not lag the terminal.
 	maxHighlightRunes = 4096
 )
 
 var (
-	ansiResetRunes   = []rune(ansiReset)
-	ansiDimRunes     = []rune(ansiDim)
-	ansiGreenRunes   = []rune(ansiGreen)
-	ansiYellowRunes  = []rune(ansiYellow)
-	ansiMagentaRunes = []rune(ansiMagenta)
-	ansiCyanRunes    = []rune(ansiCyan)
-
-	shellCommands = map[string]bool{
-		"show": true, "use": true, "help": true, "it": true,
-		"cls": true, "exit": true, "quit": true,
-	}
-
-	shellBackslashCommands = map[string]bool{
-		"\\format": true, "\\limit": true, "\\timing": true,
-		"\\out": true, "\\o": true, "\\sql": true,
-	}
-
-	sqlTopKeywords = map[string]bool{
-		"SELECT": true, "WITH": true, "INSERT": true,
-		"UPDATE": true, "DELETE": true, "EXPLAIN": true,
-	}
+	ansiResetRunes   = []rune(output.ANSIReset)
+	ansiDimRunes     = []rune(output.ANSIDim)
+	ansiGreenRunes   = []rune(output.ANSIGreen)
+	ansiYellowRunes  = []rune(output.ANSIYellow)
+	ansiMagentaRunes = []rune(output.ANSIMagenta)
+	ansiCyanRunes    = []rune(output.ANSICyan)
 
 	sqlKeywords = map[string]bool{
 		"SELECT": true, "FROM": true, "WHERE": true, "AS": true,
@@ -76,12 +59,6 @@ var (
 		"while": true, "with": true, "yield": true,
 	}
 
-	jsRegexPrecedingKeywords = map[string]bool{
-		"return": true, "case": true, "throw": true, "in": true, "of": true,
-		"typeof": true, "instanceof": true, "delete": true, "void": true,
-		"new": true, "yield": true, "await": true, "else": true, "do": true,
-	}
-
 	mongoBuiltins = map[string]bool{
 		"db": true, "rs": true, "sh": true,
 		"ObjectId": true, "ISODate": true, "Date": true,
@@ -104,121 +81,79 @@ type highlightState struct {
 	inSQL          bool
 }
 
-// scanHighlightState derives the cross-line highlightState at the end of prev.
+const (
+	flagBlockComment uint32 = 1 << iota
+	flagTemplate
+	flagSQL
+)
+
+// atomicHighlightState stores highlightState lock-free so the REPL main loop
+// can update it once per committed line while readline's Painter reads it safely.
+type atomicHighlightState struct {
+	bits atomic.Uint32
+}
+
+func (a *atomicHighlightState) Store(s highlightState) {
+	var b uint32
+	if s.inBlockComment {
+		b |= flagBlockComment
+	}
+	if s.inTemplate {
+		b |= flagTemplate
+	}
+	if s.inSQL {
+		b |= flagSQL
+	}
+	a.bits.Store(b)
+}
+
+func (a *atomicHighlightState) Load() highlightState {
+	b := a.bits.Load()
+	return highlightState{
+		inBlockComment: b&flagBlockComment != 0,
+		inTemplate:     b&flagTemplate != 0,
+		inSQL:          b&flagSQL != 0,
+	}
+}
+
+// scanHighlightState derives the cross-line highlightState at the end of prev
+// using the unified JS/SQL scanner.
 func scanHighlightState(prev string) highlightState {
 	if prev == "" {
 		return highlightState{}
 	}
-	rs := []rune(prev)
-	n := len(rs)
-	var st highlightState
-	inSingle := false
-	inDouble := false
-	inLineComment := false
-	atStmtStart := true
-
-	for i := 0; i < n; i++ {
-		r := rs[i]
-		if inLineComment {
-			if r == '\n' {
-				inLineComment = false
-			}
-			continue
-		}
-		if st.inBlockComment {
-			if r == '*' && i+1 < n && rs[i+1] == '/' {
-				st.inBlockComment = false
-				i++
-			}
-			continue
-		}
-		if inSingle {
-			if r == '\\' && i+1 < n {
-				i++
-			} else if r == '\'' || r == '\n' {
-				inSingle = false
-			}
-			continue
-		}
-		if inDouble {
-			if r == '\\' && i+1 < n {
-				i++
-			} else if r == '"' || r == '\n' {
-				inDouble = false
-			}
-			continue
-		}
-		if st.inTemplate {
-			if r == '\\' && i+1 < n {
-				i++
-			} else if r == '`' {
-				st.inTemplate = false
-			}
-			continue
-		}
-
-		if unicode.IsSpace(r) {
-			continue
-		}
-		if r == '/' && i+1 < n && rs[i+1] == '*' {
-			st.inBlockComment = true
-			i++
-			continue
-		}
-		if r == '/' && i+1 < n && rs[i+1] == '/' {
-			inLineComment = true
-			i++
-			continue
-		}
-		if (st.inSQL || atStmtStart) && r == '-' && i+1 < n && rs[i+1] == '-' {
-			inLineComment = true
-			i++
-			continue
-		}
-		if r == ';' {
-			atStmtStart = true
-			st.inSQL = false
-			continue
-		}
-		if r == '\'' {
-			inSingle = true
-			atStmtStart = false
-			continue
-		}
-		if r == '"' {
-			inDouble = true
-			atStmtStart = false
-			continue
-		}
-		if r == '`' {
-			if !st.inSQL {
-				st.inTemplate = true
-			} else {
-				// SQL backtick-quoted identifier on the same line.
-				i++
-				for i < n && rs[i] != '`' && rs[i] != '\n' {
-					i++
-				}
-			}
-			atStmtStart = false
-			continue
-		}
-
-		if atStmtStart {
-			if isIdentStartRune(r) {
-				start := i
-				for i+1 < n && isIdentPartRune(rs[i+1]) {
-					i++
-				}
-				word := strings.ToUpper(string(rs[start : i+1]))
-				if sqlTopKeywords[word] {
-					st.inSQL = true
-				}
-			}
-			atStmtStart = false
-		}
+	res := sql.ScanMixed(prev)
+	return highlightState{
+		inBlockComment: res.InBlockComment,
+		inTemplate:     res.InTemplate,
+		inSQL:          res.InSQL,
 	}
-	return st
+}
+
+// repaintOnInsertListener forces ergochat/readline to repaint the full buffer
+// via SetWithIdx when printable runes are appended at end-of-line. Without this,
+// readline's WriteRunes fast path passes only the newly typed rune to Painter.
+func repaintOnInsertListener(line []rune, pos int, key rune) ([]rune, int, bool) {
+	if key == 0 || unicode.IsControl(key) || len(line) == 0 || len(line) > maxHighlightRunes {
+		return nil, 0, false
+	}
+	if pos != len(line) {
+		return nil, 0, false
+	}
+	return line, pos, true
+}
+
+type lineLexerState struct {
+	inSQL           bool
+	atStmtStart     bool
+	afterDot        bool
+	prevAllowsRegex bool
+}
+
+func (s *lineLexerState) afterToken(allowsRegex bool) {
+	s.atStmtStart = false
+	s.afterDot = false
+	s.prevAllowsRegex = allowsRegex
 }
 
 // highlightLine returns line decorated with standard ANSI color sequences.
@@ -232,38 +167,22 @@ func highlightLine(line []rune, state highlightState) []rune {
 
 	out := make([]rune, 0, n+64)
 	i := 0
-	inSQL := state.inSQL
-	atStmtStart := !state.inSQL && !state.inBlockComment && !state.inTemplate
-	afterDot := false
-	prevAllowsRegex := true
+	st := lineLexerState{
+		inSQL:           state.inSQL,
+		atStmtStart:     !state.inSQL && !state.inBlockComment && !state.inTemplate,
+		prevAllowsRegex: true,
+	}
 
-	// Continue an unclosed block comment from a previous line.
+	// Continue an unclosed block comment or JS template literal from a prior line.
 	if state.inBlockComment {
-		start := i
-		for i < n {
-			if line[i] == '*' && i+1 < n && line[i+1] == '/' {
-				i += 2
-				break
-			}
-			i++
-		}
-		out = appendColored(out, ansiDimRunes, line[start:i])
+		end := scanBlockComment(line, 0)
+		out = appendColored(out, ansiDimRunes, line[:end])
+		i = end
 	} else if state.inTemplate {
-		// Continue an unclosed template literal from a previous line.
-		start := i
-		for i < n {
-			if line[i] == '\\' && i+1 < n {
-				i += 2
-				continue
-			}
-			if line[i] == '`' {
-				i++
-				break
-			}
-			i++
-		}
-		out = appendColored(out, ansiGreenRunes, line[start:i])
-		prevAllowsRegex = false
+		end := scanStringLiteral(line, 0, '`', false)
+		out = appendColored(out, ansiGreenRunes, line[:end])
+		i = end
+		st.prevAllowsRegex = false
 	}
 
 	for i < n {
@@ -278,102 +197,79 @@ func highlightLine(line []rune, state highlightState) []rune {
 
 		// Block comment: /* ... */ (or unterminated to EOL).
 		if r == '/' && i+1 < n && line[i+1] == '*' {
-			start := i
-			i += 2
-			for i < n {
-				if line[i] == '*' && i+1 < n && line[i+1] == '/' {
-					i += 2
-					break
-				}
-				i++
-			}
-			out = appendColored(out, ansiDimRunes, line[start:i])
+			end := scanBlockComment(line, i+2)
+			out = appendColored(out, ansiDimRunes, line[i:end])
+			i = end
 			continue
 		}
 
 		// JS line comment: // ...
-		if !inSQL && r == '/' && i+1 < n && line[i+1] == '/' {
+		if !st.inSQL && r == '/' && i+1 < n && line[i+1] == '/' {
 			out = appendColored(out, ansiDimRunes, line[i:])
 			break
 		}
 
 		// SQL line comment: -- ...
-		if (inSQL || atStmtStart) && r == '-' && i+1 < n && line[i+1] == '-' {
+		if (st.inSQL || st.atStmtStart) && r == '-' && i+1 < n && line[i+1] == '-' {
 			out = appendColored(out, ansiDimRunes, line[i:])
 			break
 		}
 
+		// JS ++ and -- operators preserve whether regex may follow (postfix vs prefix).
+		if !st.inSQL && i+1 < n && ((r == '+' && line[i+1] == '+') || (r == '-' && line[i+1] == '-')) {
+			out = append(out, r, line[i+1])
+			st.atStmtStart = false
+			st.afterDot = false
+			i += 2
+			continue
+		}
+
 		// Shell backslash commands at start of statement (\format, \limit, \timing, \out, \o, \sql).
-		if atStmtStart && r == '\\' {
+		if st.atStmtStart && r == '\\' {
 			start := i
 			i++
 			for i < n && (unicode.IsLetter(line[i]) || unicode.IsDigit(line[i]) || line[i] == '_') {
 				i++
 			}
-			cmd := strings.ToLower(string(line[start:i]))
-			if shellBackslashCommands[cmd] {
+			if engine.IsShellBackslashCommand(string(line[start:i])) {
 				out = appendColored(out, ansiCyanRunes, line[start:i])
 			} else {
 				out = append(out, line[start:i]...)
 			}
-			atStmtStart = false
-			afterDot = false
-			prevAllowsRegex = false
+			st.afterToken(false)
 			continue
 		}
 
 		// String literals: '...', "...", and JS template literals `...`.
 		if r == '\'' || r == '"' || r == '`' {
-			start := i
-			quote := r
-			i++
-			for i < n {
-				if line[i] == '\\' && quote != '`' && i+1 < n {
-					i += 2
-					continue
-				}
-				if line[i] == '\\' && quote == '`' && !inSQL && i+1 < n {
-					i += 2
-					continue
-				}
-				if line[i] == quote {
-					i++
-					break
-				}
-				i++
-			}
+			end := scanStringLiteral(line, i+1, r, st.inSQL)
 			// In SQL mode, double quotes and backticks denote quoted identifiers, not strings.
-			if inSQL && (quote == '"' || quote == '`') {
-				out = append(out, line[start:i]...)
+			if st.inSQL && (r == '"' || r == '`') {
+				out = append(out, line[i:end]...)
 			} else {
-				out = appendColored(out, ansiGreenRunes, line[start:i])
+				out = appendColored(out, ansiGreenRunes, line[i:end])
 			}
-			atStmtStart = false
-			afterDot = false
-			prevAllowsRegex = false
+			i = end
+			st.afterToken(false)
 			continue
 		}
 
 		// JS regex literal: /pattern/flags (only when syntactically plausible and closed on this line).
-		if !inSQL && r == '/' && prevAllowsRegex {
+		if !st.inSQL && r == '/' && st.prevAllowsRegex {
 			if end, ok := scanRegexLiteral(line, i); ok {
 				out = appendColored(out, ansiGreenRunes, line[i:end])
 				i = end
-				atStmtStart = false
-				afterDot = false
-				prevAllowsRegex = false
+				st.afterToken(false)
 				continue
 			}
 		}
 
 		// Numeric literals (integers, floats, hex/octal/binary, scientific notation).
-		if isASCIIDigit(r) || (r == '.' && !afterDot && i+1 < n && isASCIIDigit(line[i+1])) {
-			start := i
-			i = scanNumberLiteral(line, i)
-			out = appendColored(out, ansiYellowRunes, line[start:i])
-			atStmtStart = false
-			afterDot = false
-			prevAllowsRegex = false
+		if isASCIIDigit(r) || (r == '.' && !st.afterDot && i+1 < n && isASCIIDigit(line[i+1])) {
+			end := scanNumberLiteral(line, i)
+			out = appendColored(out, ansiYellowRunes, line[i:end])
+			i = end
+			st.afterToken(false)
 			continue
 		}
 
@@ -390,20 +286,18 @@ func highlightLine(line []rune, state highlightState) []rune {
 			var color []rune
 			nextAllowsRegex := false
 
-			if atStmtStart {
-				upper := strings.ToUpper(word)
-				lower := strings.ToLower(word)
+			if st.atStmtStart {
 				switch {
-				case sqlTopKeywords[upper]:
-					inSQL = true
+				case sql.IsSQLQuery(string(line[start:])):
+					st.inSQL = true
 					color = ansiCyanRunes
-				case shellCommands[lower] && (i >= n || line[i] != '.'):
+				case engine.IsShellWordCommand(word) && (i >= n || line[i] != '.'):
 					color = ansiCyanRunes
 				default:
 					color, nextAllowsRegex = classifyJSIdent(word, false)
 				}
-			} else if inSQL {
-				if !afterDot {
+			} else if st.inSQL {
+				if !st.afterDot {
 					upper := strings.ToUpper(word)
 					switch {
 					case upper == "NULL":
@@ -415,7 +309,7 @@ func highlightLine(line []rune, state highlightState) []rune {
 					}
 				}
 			} else {
-				color, nextAllowsRegex = classifyJSIdent(word, afterDot)
+				color, nextAllowsRegex = classifyJSIdent(word, st.afterDot)
 			}
 
 			if color != nil {
@@ -423,23 +317,18 @@ func highlightLine(line []rune, state highlightState) []rune {
 			} else {
 				out = append(out, tok...)
 			}
-			atStmtStart = false
-			afterDot = false
-			prevAllowsRegex = nextAllowsRegex
+			st.afterToken(nextAllowsRegex)
 			continue
 		}
 
 		// Punctuation and operators.
 		out = append(out, r)
 		if r == ';' {
-			atStmtStart = true
-			inSQL = false
-			afterDot = false
-			prevAllowsRegex = true
+			st = lineLexerState{atStmtStart: true, prevAllowsRegex: true}
 		} else {
-			atStmtStart = false
-			afterDot = (r == '.')
-			prevAllowsRegex = runeAllowsRegexAfter(r)
+			st.atStmtStart = false
+			st.afterDot = (r == '.')
+			st.prevAllowsRegex = runeAllowsRegexAfter(r)
 		}
 		i++
 	}
@@ -461,12 +350,53 @@ func classifyJSIdent(word string, afterDot bool) (color []rune, allowsRegexAfter
 		return ansiYellowRunes, false
 	}
 	if jsKeywords[word] {
-		return ansiCyanRunes, jsRegexPrecedingKeywords[word]
+		return ansiCyanRunes, sql.IsJSRegexPrefixKeyword(word)
 	}
 	if mongoBuiltins[word] {
 		return ansiMagentaRunes, false
 	}
 	return nil, false
+}
+
+func scanBlockComment(line []rune, start int) int {
+	n := len(line)
+	for i := start; i < n; i++ {
+		if line[i] == '*' && i+1 < n && line[i+1] == '/' {
+			return i + 2
+		}
+	}
+	return n
+}
+
+func scanStringLiteral(line []rune, start int, quote rune, inSQL bool) int {
+	n := len(line)
+	i := start
+	if inSQL && quote == '\'' {
+		for i < n {
+			if line[i] == '\'' {
+				if i+1 < n && line[i+1] == '\'' {
+					i += 2
+					continue
+				}
+				return i + 1
+			}
+			i++
+		}
+		return n
+	}
+
+	allowBackslash := !inSQL
+	for i < n {
+		if allowBackslash && line[i] == '\\' && i+1 < n {
+			i += 2
+			continue
+		}
+		if line[i] == quote {
+			return i + 1
+		}
+		i++
+	}
+	return n
 }
 
 func scanRegexLiteral(line []rune, start int) (int, bool) {
@@ -509,29 +439,25 @@ func isRegexFlag(r rune) bool {
 	return false
 }
 
+func scanPrefixedDigits(line []rune, start int, pred func(rune) bool) int {
+	i := start
+	for i < len(line) && (pred(line[i]) || line[i] == '_') {
+		i++
+	}
+	return i
+}
+
 func scanNumberLiteral(line []rune, start int) int {
 	n := len(line)
 	i := start
 	if line[i] == '0' && i+1 < n {
 		switch line[i+1] {
 		case 'x', 'X':
-			i += 2
-			for i < n && (isHexDigit(line[i]) || line[i] == '_') {
-				i++
-			}
-			return i
+			return scanPrefixedDigits(line, i+2, isHexDigit)
 		case 'b', 'B':
-			i += 2
-			for i < n && (line[i] == '0' || line[i] == '1' || line[i] == '_') {
-				i++
-			}
-			return i
+			return scanPrefixedDigits(line, i+2, func(r rune) bool { return r == '0' || r == '1' })
 		case 'o', 'O':
-			i += 2
-			for i < n && ((line[i] >= '0' && line[i] <= '7') || line[i] == '_') {
-				i++
-			}
-			return i
+			return scanPrefixedDigits(line, i+2, func(r rune) bool { return r >= '0' && r <= '7' })
 		}
 	}
 
@@ -557,11 +483,7 @@ func scanNumberLiteral(line []rune, start int) int {
 				next++
 			}
 			if next < n && isASCIIDigit(line[next]) {
-				i = next + 1
-				for i < n && (isASCIIDigit(line[i]) || line[i] == '_') {
-					i++
-				}
-				return i
+				return scanPrefixedDigits(line, next+1, isASCIIDigit)
 			}
 		}
 		break

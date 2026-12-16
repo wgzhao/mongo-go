@@ -34,6 +34,24 @@ func IsSQLCommentOrBlank(line string) bool {
 	return sql.IsSQLCommentOrBlank(line)
 }
 
+// IsShellWordCommand reports whether word (case-insensitive) is a built-in shell word command.
+func IsShellWordCommand(word string) bool {
+	switch strings.ToLower(word) {
+	case "show", "use", "it", "cls", "help", "exit", "quit":
+		return true
+	}
+	return false
+}
+
+// IsShellBackslashCommand reports whether cmd (case-insensitive) is a built-in backslash meta-command.
+func IsShellBackslashCommand(cmd string) bool {
+	switch strings.ToLower(cmd) {
+	case "\\format", "\\sql", "\\timing", "\\limit", "\\out", "\\o":
+		return true
+	}
+	return false
+}
+
 func isShellCommand(stmt string) bool {
 	if sql.IsSQLQuery(stmt) {
 		return true
@@ -43,11 +61,7 @@ func isShellCommand(stmt string) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	switch strings.ToLower(fields[0]) {
-	case "show", "use", "it", "cls", "help", "exit", "quit", "\\format", "\\sql", "\\timing", "\\limit", "\\out", "\\o":
-		return true
-	}
-	return false
+	return IsShellWordCommand(fields[0]) || IsShellBackslashCommand(fields[0])
 }
 
 func isTimingSkippedCommand(stmt string) bool {

@@ -4,6 +4,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/wgzhao/mongo-go/internal/output"
 )
 
 var ansiCSIRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
@@ -13,7 +15,7 @@ func stripANSI(s string) string {
 }
 
 func colorWrap(code, tok string) string {
-	return code + tok + ansiReset
+	return code + tok + output.ANSIReset
 }
 
 func TestHighlightLinePreservesContent(t *testing.T) {
@@ -27,12 +29,14 @@ func TestHighlightLinePreservesContent(t *testing.T) {
 		{"js_aggregate", `db.orders.aggregate([{ $match: { status: "paid", total: 99.5 } }, { $group: { _id: "$uid", n: { $sum: 1 } } }])`, highlightState{}},
 		{"js_bson_and_regex", `db.users.find({ _id: ObjectId('507f1f77bcf86cd799439011'), email: /^alice@/i })`, highlightState{}},
 		{"js_division_not_regex", `const avg = total / count + 1`, highlightState{}},
+		{"js_postfix_inc_division", `a++ / 2 / 3`, highlightState{}},
 		{"js_unterminated_string", `db.users.find({ name: 'unterminated`, highlightState{}},
 		{"js_unterminated_block_comment", `db.users.find() /* still typing`, highlightState{}},
 		{"js_line_comment", `let x = 0xff // hex value`, highlightState{}},
 		{"js_cjk", `db.users.find({ name: '张三', 备注: "测试中文" })`, highlightState{}},
 		{"sql_select", `SELECT name, COUNT(*) AS cnt FROM users WHERE age >= 18 AND active = TRUE GROUP BY name ORDER BY cnt DESC LIMIT 10;`, highlightState{}},
 		{"sql_lowercase_and_comment", `select * from users where name = 'O''Brien' -- filter`, highlightState{}},
+		{"sql_backslash_in_string", `SELECT * FROM paths WHERE p = 'C:\' AND x = 1`, highlightState{}},
 		{"sql_quoted_ident", "SELECT \"select\", `from` FROM users WHERE status IS NOT NULL", highlightState{}},
 		{"shell_commands", `show collections`, highlightState{}},
 		{"shell_backslash", `\format table`, highlightState{}},
@@ -57,20 +61,19 @@ func TestHighlightLineJSTokens(t *testing.T) {
 	got := string(highlightLine([]rune(line), highlightState{}))
 
 	wants := []string{
-		colorWrap(ansiMagenta, "db"),
-		colorWrap(ansiMagenta, "$gt"),
-		colorWrap(ansiYellow, "25"),
-		colorWrap(ansiGreen, "'Alice'"),
-		colorWrap(ansiYellow, "true"),
-		colorWrap(ansiDim, "null"),
+		colorWrap(output.ANSIMagenta, "db"),
+		colorWrap(output.ANSIMagenta, "$gt"),
+		colorWrap(output.ANSIYellow, "25"),
+		colorWrap(output.ANSIGreen, "'Alice'"),
+		colorWrap(output.ANSIYellow, "true"),
+		colorWrap(output.ANSIDim, "null"),
 	}
 	for _, w := range wants {
 		if !strings.Contains(got, w) {
 			t.Errorf("expected highlighted output to contain %q, got %q", w, got)
 		}
 	}
-	// Property access after dot must not be highlighted as keyword/builtin.
-	if strings.Contains(got, colorWrap(ansiCyan, "find")) {
+	if strings.Contains(got, colorWrap(output.ANSICyan, "find")) {
 		t.Errorf("property name 'find' should not be highlighted as keyword: %q", got)
 	}
 }
@@ -79,10 +82,10 @@ func TestHighlightLinePropertyAfterDotNotKeyword(t *testing.T) {
 	line := `db.from.delete({ in: 1 })`
 	got := string(highlightLine([]rune(line), highlightState{}))
 
-	if strings.Contains(got, colorWrap(ansiCyan, "delete")) {
+	if strings.Contains(got, colorWrap(output.ANSICyan, "delete")) {
 		t.Errorf("method name after dot should not be highlighted as JS keyword: %q", got)
 	}
-	if !strings.Contains(got, colorWrap(ansiMagenta, "db")) {
+	if !strings.Contains(got, colorWrap(output.ANSIMagenta, "db")) {
 		t.Errorf("expected 'db' to be highlighted: %q", got)
 	}
 }
@@ -90,17 +93,52 @@ func TestHighlightLinePropertyAfterDotNotKeyword(t *testing.T) {
 func TestHighlightLineRegexVsDivision(t *testing.T) {
 	regexLine := `db.users.find({ name: /^alice/i })`
 	gotRegex := string(highlightLine([]rune(regexLine), highlightState{}))
-	if !strings.Contains(gotRegex, colorWrap(ansiGreen, "/^alice/i")) {
+	if !strings.Contains(gotRegex, colorWrap(output.ANSIGreen, "/^alice/i")) {
 		t.Errorf("expected regex literal to be highlighted green, got %q", gotRegex)
 	}
 
 	divLine := `const ratio = a / b / 2`
 	gotDiv := string(highlightLine([]rune(divLine), highlightState{}))
-	if strings.Contains(gotDiv, colorWrap(ansiGreen, "/ b /")) {
+	if strings.Contains(gotDiv, colorWrap(output.ANSIGreen, "/ b /")) {
 		t.Errorf("division expression must not be highlighted as regex: %q", gotDiv)
 	}
-	if !strings.Contains(gotDiv, colorWrap(ansiCyan, "const")) {
+	if !strings.Contains(gotDiv, colorWrap(output.ANSICyan, "const")) {
 		t.Errorf("expected 'const' keyword highlighted, got %q", gotDiv)
+	}
+
+	// Postfix ++ / -- followed by / is division, not a regex literal.
+	incDiv := `a++ / 2 / 3`
+	gotIncDiv := string(highlightLine([]rune(incDiv), highlightState{}))
+	if strings.Contains(gotIncDiv, colorWrap(output.ANSIGreen, "/ 2 /")) {
+		t.Errorf("postfix ++ followed by / must not be highlighted as regex: %q", gotIncDiv)
+	}
+	if !strings.Contains(gotIncDiv, colorWrap(output.ANSIYellow, "2")) {
+		t.Errorf("expected number 2 highlighted in %q", gotIncDiv)
+	}
+}
+
+func TestHighlightLineJSNotMisclassifiedAsSQL(t *testing.T) {
+	// JS `with (obj)` must remain JS: double-quoted string is green and `//` is a comment.
+	withLine := `with (obj) { x = "s" // c`
+	gotWith := string(highlightLine([]rune(withLine), highlightState{}))
+	if !strings.Contains(gotWith, colorWrap(output.ANSIGreen, `"s"`)) {
+		t.Errorf("expected JS string in with(obj) to be green, got %q", gotWith)
+	}
+	if !strings.Contains(gotWith, colorWrap(output.ANSIDim, "// c")) {
+		t.Errorf("expected JS line comment in with(obj) to be dim, got %q", gotWith)
+	}
+
+	// JS `delete obj.x` and `update = { a: 1 }` must remain JS.
+	delLine := `delete obj.x // drop`
+	gotDel := string(highlightLine([]rune(delLine), highlightState{}))
+	if !strings.Contains(gotDel, colorWrap(output.ANSIDim, "// drop")) {
+		t.Errorf("expected JS line comment in delete statement, got %q", gotDel)
+	}
+
+	updLine := `update = { name: "x" }`
+	gotUpd := string(highlightLine([]rune(updLine), highlightState{}))
+	if !strings.Contains(gotUpd, colorWrap(output.ANSIGreen, `"x"`)) {
+		t.Errorf("expected JS string in update assignment, got %q", gotUpd)
 	}
 }
 
@@ -109,38 +147,56 @@ func TestHighlightLineSQLAndComments(t *testing.T) {
 	got := string(highlightLine([]rune(line), highlightState{}))
 
 	wants := []string{
-		colorWrap(ansiCyan, "select"),
-		colorWrap(ansiCyan, "count"),
-		colorWrap(ansiCyan, "from"),
-		colorWrap(ansiCyan, "where"),
-		colorWrap(ansiYellow, "20"),
-		colorWrap(ansiCyan, "and"),
-		colorWrap(ansiCyan, "is"),
-		colorWrap(ansiDim, "null"),
-		colorWrap(ansiDim, "-- active only"),
+		colorWrap(output.ANSICyan, "select"),
+		colorWrap(output.ANSICyan, "count"),
+		colorWrap(output.ANSICyan, "from"),
+		colorWrap(output.ANSICyan, "where"),
+		colorWrap(output.ANSIYellow, "20"),
+		colorWrap(output.ANSICyan, "and"),
+		colorWrap(output.ANSICyan, "is"),
+		colorWrap(output.ANSIDim, "null"),
+		colorWrap(output.ANSIDim, "-- active only"),
 	}
 	for _, w := range wants {
 		if !strings.Contains(got, w) {
 			t.Errorf("expected SQL output to contain %q, got %q", w, got)
 		}
 	}
-	// Collection name 'users' should remain plain.
-	if strings.Contains(got, colorWrap(ansiCyan, "users")) {
+	if strings.Contains(got, colorWrap(output.ANSICyan, "users")) {
 		t.Errorf("table/collection identifier 'users' should not be highlighted: %q", got)
+	}
+}
+
+func TestHighlightLineSQLStringEscapes(t *testing.T) {
+	// Backslash does not escape single quotes in SQL.
+	line := `SELECT * FROM t WHERE p = 'C:\' AND x = 1`
+	got := string(highlightLine([]rune(line), highlightState{}))
+	if !strings.Contains(got, colorWrap(output.ANSIGreen, `'C:\'`)) {
+		t.Errorf("expected SQL string to end at closing quote after backslash, got %q", got)
+	}
+	if !strings.Contains(got, colorWrap(output.ANSICyan, "AND")) {
+		t.Errorf("expected AND after SQL string to be highlighted as keyword, got %q", got)
+	}
+
+	// Doubled single quotes escape inside SQL strings.
+	escaped := `SELECT 'O''Brien' FROM t`
+	gotEsc := string(highlightLine([]rune(escaped), highlightState{}))
+	if !strings.Contains(gotEsc, colorWrap(output.ANSIGreen, `'O''Brien'`)) {
+		t.Errorf("expected doubled quote SQL string to be one green token, got %q", gotEsc)
 	}
 }
 
 func TestHighlightLineShellAndMultiStatement(t *testing.T) {
 	gotShell := string(highlightLine([]rune(`\format json`), highlightState{}))
-	if !strings.Contains(gotShell, colorWrap(ansiCyan, `\format`)) {
+	if !strings.Contains(gotShell, colorWrap(output.ANSICyan, `\format`)) {
 		t.Errorf("expected backslash command highlighted, got %q", gotShell)
 	}
 
 	gotMulti := string(highlightLine([]rune(`use app; select * from orders`), highlightState{}))
-	if !strings.Contains(gotMulti, colorWrap(ansiCyan, "use")) {
+	if !strings.Contains(gotMulti, colorWrap(output.ANSICyan, "use")) {
 		t.Errorf("expected 'use' highlighted, got %q", gotMulti)
 	}
-	if !strings.Contains(gotMulti, colorWrap(ansiCyan, "select")) || !strings.Contains(gotMulti, colorWrap(ansiCyan, "from")) {
+	if !strings.Contains(gotMulti, colorWrap(output.ANSICyan, "select")) || !strings.Contains(gotMulti, colorWrap(output.ANSICyan, "from")) {
 		t.Errorf("expected SQL keywords after semicolon highlighted, got %q", gotMulti)
 	}
 }
@@ -152,7 +208,7 @@ func TestScanHighlightStateMultiLine(t *testing.T) {
 			t.Fatalf("unexpected state: %+v", st)
 		}
 		got := string(highlightLine([]rune("  WHERE age > 10"), st))
-		if !strings.Contains(got, colorWrap(ansiCyan, "WHERE")) {
+		if !strings.Contains(got, colorWrap(output.ANSICyan, "WHERE")) {
 			t.Errorf("expected WHERE highlighted in SQL continuation, got %q", got)
 		}
 	})
@@ -163,7 +219,7 @@ func TestScanHighlightStateMultiLine(t *testing.T) {
 			t.Fatalf("expected inBlockComment=true, got %+v", st)
 		}
 		got := string(highlightLine([]rune("end */ show dbs"), st))
-		if !strings.Contains(got, colorWrap(ansiDim, "end */")) {
+		if !strings.Contains(got, colorWrap(output.ANSIDim, "end */")) {
 			t.Errorf("expected closing block comment dimmed, got %q", got)
 		}
 	})
@@ -174,10 +230,10 @@ func TestScanHighlightStateMultiLine(t *testing.T) {
 			t.Fatalf("expected inTemplate=true, got %+v", st)
 		}
 		got := string(highlightLine([]rune("world`; const x = 1"), st))
-		if !strings.Contains(got, colorWrap(ansiGreen, "world`")) {
+		if !strings.Contains(got, colorWrap(output.ANSIGreen, "world`")) {
 			t.Errorf("expected template tail highlighted green, got %q", got)
 		}
-		if !strings.Contains(got, colorWrap(ansiCyan, "const")) {
+		if !strings.Contains(got, colorWrap(output.ANSICyan, "const")) {
 			t.Errorf("expected const after template highlighted, got %q", got)
 		}
 	})
@@ -186,6 +242,74 @@ func TestScanHighlightStateMultiLine(t *testing.T) {
 		st := scanHighlightState("SELECT 1; db.users.find({\n")
 		if st.inSQL {
 			t.Fatalf("expected inSQL=false after semicolon + JS statement, got %+v", st)
+		}
+	})
+
+	t.Run("regex_with_slash_star_not_block_comment", func(t *testing.T) {
+		st := scanHighlightState(`db.c.find({p: /^\/*/,`)
+		if st.inBlockComment || st.inTemplate || st.inSQL {
+			t.Fatalf("regex literal must not trigger block comment/template/SQL state, got %+v", st)
+		}
+	})
+
+	t.Run("regex_with_quote_not_string", func(t *testing.T) {
+		st := scanHighlightState(`db.c.find({p: /it's/,`)
+		if st.inBlockComment || st.inTemplate || st.inSQL {
+			t.Fatalf("regex literal with quote must not corrupt state, got %+v", st)
+		}
+	})
+
+	t.Run("js_with_statement_not_sql", func(t *testing.T) {
+		st := scanHighlightState("with (obj) {")
+		if st.inSQL {
+			t.Fatalf("JS with(obj) must not set inSQL=true, got %+v", st)
+		}
+	})
+}
+
+func TestAtomicHighlightState(t *testing.T) {
+	var a atomicHighlightState
+	want := highlightState{inBlockComment: true, inTemplate: false, inSQL: true}
+	a.Store(want)
+	if got := a.Load(); got != want {
+		t.Fatalf("Load() = %+v, want %+v", got, want)
+	}
+	a.Store(highlightState{})
+	if got := a.Load(); got != (highlightState{}) {
+		t.Fatalf("Load() after reset = %+v, want zero", got)
+	}
+}
+
+func TestRepaintOnInsertListener(t *testing.T) {
+	t.Run("printable_at_eol_triggers_repaint", func(t *testing.T) {
+		line := []rune("db.users")
+		gotLine, gotPos, ok := repaintOnInsertListener(line, len(line), 's')
+		if !ok || gotPos != len(line) || string(gotLine) != "db.users" {
+			t.Fatalf("got (%q, %d, %v), want (%q, %d, true)", string(gotLine), gotPos, ok, "db.users", len(line))
+		}
+	})
+
+	t.Run("mid_line_insert_skips_extra_repaint", func(t *testing.T) {
+		line := []rune("db.users")
+		if _, _, ok := repaintOnInsertListener(line, 3, 'x'); ok {
+			t.Fatal("expected ok=false for mid-line edit (readline already repaints)")
+		}
+	})
+
+	t.Run("control_and_init_keys_skip_repaint", func(t *testing.T) {
+		line := []rune("db")
+		if _, _, ok := repaintOnInsertListener(nil, 0, 0); ok {
+			t.Fatal("expected ok=false for initial listener invocation")
+		}
+		if _, _, ok := repaintOnInsertListener(line, len(line), '\t'); ok {
+			t.Fatal("expected ok=false for control key")
+		}
+	})
+
+	t.Run("oversized_line_skips_repaint", func(t *testing.T) {
+		big := []rune(strings.Repeat("a", maxHighlightRunes+1))
+		if _, _, ok := repaintOnInsertListener(big, len(big), 'a'); ok {
+			t.Fatal("expected ok=false for oversized line")
 		}
 	})
 }
