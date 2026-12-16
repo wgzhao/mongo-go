@@ -5,9 +5,10 @@
   function getInstallCmd(os) {
     const repo = APP.repoUrl ? APP.repoUrl("") : "";
     const modPath = repo.replace(/^https?:\/\//, "");
-    if (os === "release") return "gh release download v0.6.0 -R wgzhao/mongo-go";
+    const ver = APP.VERSION || "latest";
+    if (os === "release") return ver === "latest" ? "gh release download -R wgzhao/mongo-go" : "gh release download " + ver + " -R wgzhao/mongo-go";
     if (os === "source") return "git clone " + repo + " && cd mongo-go && make build";
-    return "go install " + modPath + "/cmd/mongo-go@v0.6.0";
+    return "go install " + modPath + "/cmd/mongo-go@" + ver;
   }
 
   let activeOs = "go";
@@ -112,6 +113,9 @@
     if (APP.buildBottomSections) {
       for (const sec of APP.buildBottomSections()) main.append(sec);
     }
+
+    const pillEl = document.getElementById("version-pill");
+    if (pillEl && APP.VERSION) pillEl.textContent = APP.VERSION;
 
     const cmdEl = document.getElementById("install-cmd");
     if (cmdEl) cmdEl.textContent = getInstallCmd(activeOs);

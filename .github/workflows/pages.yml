@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -41,6 +43,14 @@ jobs:
           rm -rf _site
           cp -r docs _site
           mkdir -p _site/wasm
+
+          TAG="${{ github.event.release.tag_name }}"
+          if [ -z "${TAG}" ]; then
+            TAG="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+          fi
+          if [ -n "${TAG}" ]; then
+            printf 'window.MONGO_GO_VERSION = "%s";\n' "${TAG}" > _site/version.js
+          fi
 
       - name: Build SQL EXPLAIN WebAssembly module
         env:

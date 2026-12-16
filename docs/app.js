@@ -1,4 +1,5 @@
 (() => {
+  const VERSION = window.MONGO_GO_VERSION || "latest";
   const PRESETS = window.MONGO_GO_PRESETS || [];
   const I18N = window.MONGO_GO_I18N || { en: {}, zh: {} };
 
@@ -9,7 +10,8 @@
   let debounceTimer = null;
 
   function t(key) {
-    return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
+    const raw = (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
+    return typeof raw === "string" ? raw.replace(/\{version\}/g, VERSION) : raw;
   }
 
   function el(tag, attrs, ...children) {
@@ -27,5 +29,5 @@
     return node;
   }
 
-  window.MONGO_GO_APP = { t, el, PRESETS, getLang: () => currentLang, setLang: (l) => { currentLang = l; }, isWasmReady: () => wasmReady, setWasmReady: (v) => { wasmReady = v; }, getActivePreset: () => activePresetId, setActivePreset: (id) => { activePresetId = id; }, getLastOutput: () => lastRawOutput, setLastOutput: (s) => { lastRawOutput = s; }, getTimer: () => debounceTimer, setTimer: (tm) => { debounceTimer = tm; } };
+  window.MONGO_GO_APP = { t, el, VERSION, PRESETS, getLang: () => currentLang, setLang: (l) => { currentLang = l; }, isWasmReady: () => wasmReady, setWasmReady: (v) => { wasmReady = v; }, getActivePreset: () => activePresetId, setActivePreset: (id) => { activePresetId = id; }, getLastOutput: () => lastRawOutput, setLastOutput: (s) => { lastRawOutput = s; }, getTimer: () => debounceTimer, setTimer: (tm) => { debounceTimer = tm; } };
 })();
