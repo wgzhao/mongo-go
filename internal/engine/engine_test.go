@@ -337,7 +337,7 @@ func TestTimingFormatsAndOutRedirect(t *testing.T) {
 	eng := New(session, output.New(&buf, "", false))
 	defer eng.Close()
 
-	// Format switching (csv, tsv, markdown, md alias, invalid)
+	// Format switching (csv, tsv, markdown, md alias, vertical, v alias, invalid)
 	for _, tc := range []struct {
 		cmd  string
 		want string
@@ -345,6 +345,8 @@ func TestTimingFormatsAndOutRedirect(t *testing.T) {
 		{`\format csv`, "SQL output format set to csv"},
 		{`\format tsv`, "SQL output format set to tsv"},
 		{`\format md`, "SQL output format set to markdown"},
+		{`\format vertical`, "SQL output format set to vertical"},
+		{`\format v`, "SQL output format set to vertical"},
 		{`\format table`, "SQL output format set to table"},
 	} {
 		buf.Reset()
@@ -556,8 +558,8 @@ func TestSQLCursorPaginationTruncationAndStreaming(t *testing.T) {
 		t.Fatalf("client.Connect: %v", err)
 	}
 
-	// 1. Interactive table and markdown multi-page pagination via "it"
-	for _, format := range []string{"table", "markdown"} {
+	// 1. Interactive table, markdown, and vertical multi-page pagination via "it"
+	for _, format := range []string{"table", "markdown", "vertical"} {
 		t.Run("interactive_"+format, func(t *testing.T) {
 			var buf bytes.Buffer
 			eng := New(sess, output.New(&buf, "", false))
@@ -589,6 +591,9 @@ func TestSQLCursorPaginationTruncationAndStreaming(t *testing.T) {
 			out = buf.String()
 			if !strings.Contains(out, "item-6") || !strings.Contains(out, "item-10") || !strings.Contains(out, "(rows 6-10)") || !strings.Contains(out, `Type "it" for more`) {
 				t.Fatalf("%s page 2 mismatch:\n%s", format, out)
+			}
+			if format == "vertical" && !strings.Contains(out, "6. row") {
+				t.Fatalf("vertical page 2 expected 6. row header:\n%s", out)
 			}
 
 			buf.Reset()
@@ -673,6 +678,9 @@ func TestSQLCursorPaginationTruncationAndStreaming(t *testing.T) {
 		}},
 		{"markdown", func(s string) bool {
 			return strings.Contains(s, "| _id | label |") && strings.Contains(s, "| 3 | item-3 |")
+		}},
+		{"vertical", func(s string) bool {
+			return strings.Contains(s, "1. row") && strings.Contains(s, "3. row") && strings.Contains(s, "label: item-3") && strings.Contains(s, "(3 rows)")
 		}},
 	} {
 		t.Run("stream_"+tc.format, func(t *testing.T) {

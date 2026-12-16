@@ -155,6 +155,12 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 			wantLength: 1,
 		},
 		{
+			name:       "format vertical completion",
+			line:       "\\format ve",
+			want:       []string{"rtical"},
+			wantLength: 2,
+		},
+		{
 			name:       "timing on/off completion",
 			line:       "\\timing o",
 			want:       []string{"ff", "n"},

@@ -39,7 +39,7 @@
 
 - **纯 Go 单二进制，零 CGO**：基于 `go.mongodb.org/mongo-driver/v2` 构建（`CGO_ENABLED=0`），无需 Node.js 运行时，启动快，易于跨平台分发。
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
-- **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE` 及 `EXPLAIN`，支持 `table`/`json`/`csv`/`tsv`/`markdown` 多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
+- **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE` 及 `EXPLAIN`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
   - Shell 快捷命令：`show dbs/databases/collections/tables/users/roles/profile/log`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help`、`exit`/`quit`。
   - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
@@ -209,7 +209,7 @@ UPDATE users SET role = 'admin' WHERE _id = ObjectId('656565656565656565656565')
 DELETE FROM users WHERE age < 18;
 EXPLAIN DELETE FROM users WHERE 1 = 1;
 
--- 切换 SQL 输出格式（table / json / csv / tsv / markdown / md）与文件导出
+-- 切换 SQL 输出格式（table / json / csv / tsv / markdown / vertical，支持 md / v 别名）与文件导出
 \format csv
 \out users.csv
 SELECT name, dept FROM users ORDER BY _id;

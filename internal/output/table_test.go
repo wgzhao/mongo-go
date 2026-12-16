@@ -306,3 +306,94 @@ func TestIndexedFieldLookupAndWideDocuments(t *testing.T) {
 		t.Fatalf("streaming wide CSV did not match batch FormatCSV")
 	}
 }
+
+func TestFormatVerticalAndStreamWriter(t *testing.T) {
+	docs := []bson.D{
+		{
+			{Key: "history_id", Value: int64(1496090036309987328)},
+			{Key: "sentiment", Value: "负面"},
+			{Key: "score", Value: float64(3.0)},
+			{Key: "analyzed_at", Value: "2026-12-14 16:06:44"},
+			{Key: "model", Value: "qwen3.5-9b"},
+		},
+	}
+	cols := []string{"history_id", "sentiment", "score", "analyzed_at", "model"}
+
+	want := strings.Join([]string{
+		"*************************** 1. row ***************************",
+		" history_id: 1496090036309987328",
+		"  sentiment: 负面",
+		"      score: 3",
+		"analyzed_at: 2026-12-14 16:06:44",
+		"      model: qwen3.5-9b",
+		"(1 row)",
+	}, "\n")
+
+	if got := FormatVertical(docs, cols); got != want {
+		t.Fatalf("FormatVertical mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+
+	// Empty docs
+	if got := FormatVertical(nil, cols); got != "(0 rows)" {
+		t.Fatalf("FormatVertical(nil) = %q, want (0 rows)", got)
+	}
+
+	// Custom startRow + footer (multi-page continuation) + nested dotted column + CJK key alignment
+	multiDocs := []bson.D{
+		{
+			{Key: "名称", Value: "苹果"},
+			{Key: "meta", Value: bson.D{{Key: "city", Value: "北京"}}},
+		},
+		{
+			{Key: "名称", Value: "香蕉"},
+		},
+	}
+	gotPaged := FormatVerticalWithFooter(multiDocs, []string{"名称", "meta.city"}, 51, "(rows 51-52, 52 total)")
+	wantPaged := strings.Join([]string{
+		"*************************** 51. row ***************************",
+		"     名称: 苹果",
+		"meta.city: 北京",
+		"*************************** 52. row ***************************",
+		"     名称: 香蕉",
+		"meta.city: ",
+		"(rows 51-52, 52 total)",
+	}, "\n")
+	if gotPaged != wantPaged {
+		t.Fatalf("FormatVerticalWithFooter mismatch:\ngot:\n%s\nwant:\n%s", gotPaged, wantPaged)
+	}
+
+	// VerticalStreamWriter parity with FormatVertical (both explicit columns and nil columns)
+	for _, tc := range []struct {
+		name string
+		cols []string
+	}{
+		{"explicit_cols", cols},
+		{"auto_doc_cols", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sb strings.Builder
+			vw := NewVerticalStreamWriter(&sb, tc.cols)
+			for _, d := range docs {
+				if err := vw.Write(d); err != nil {
+					t.Fatalf("Write: %v", err)
+				}
+			}
+			if err := vw.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			if got := strings.TrimSuffix(sb.String(), "\n"); got != FormatVertical(docs, tc.cols) {
+				t.Fatalf("VerticalStreamWriter mismatch:\ngot:\n%s\nwant:\n%s", got, FormatVertical(docs, tc.cols))
+			}
+		})
+	}
+
+	// Empty VerticalStreamWriter
+	var emptyBuf strings.Builder
+	evw := NewVerticalStreamWriter(&emptyBuf, nil)
+	if err := evw.Close(); err != nil {
+		t.Fatalf("empty Close: %v", err)
+	}
+	if emptyBuf.String() != "(0 rows)\n" {
+		t.Fatalf("empty VerticalStreamWriter = %q, want (0 rows)\\n", emptyBuf.String())
+	}
+}
