@@ -269,6 +269,9 @@ func TestScanHighlightStateMultiLine(t *testing.T) {
 
 func TestAtomicHighlightState(t *testing.T) {
 	var a atomicHighlightState
+	if got := a.Load(); got != (highlightState{}) {
+		t.Fatalf("initial Load() = %+v, want zero", got)
+	}
 	want := highlightState{inBlockComment: true, inTemplate: false, inSQL: true}
 	a.Store(want)
 	if got := a.Load(); got != want {
@@ -296,7 +299,7 @@ func TestRepaintOnInsertListener(t *testing.T) {
 		}
 	})
 
-	t.Run("control_and_init_keys_skip_repaint", func(t *testing.T) {
+	t.Run("control_meta_and_init_keys_skip_repaint", func(t *testing.T) {
 		line := []rune("db")
 		if _, _, ok := repaintOnInsertListener(nil, 0, 0); ok {
 			t.Fatal("expected ok=false for initial listener invocation")
@@ -304,10 +307,21 @@ func TestRepaintOnInsertListener(t *testing.T) {
 		if _, _, ok := repaintOnInsertListener(line, len(line), '\t'); ok {
 			t.Fatal("expected ok=false for control key")
 		}
+		if _, _, ok := repaintOnInsertListener(line, len(line), -1); ok {
+			t.Fatal("expected ok=false for negative readline Meta/Alt key")
+		}
+	})
+
+	t.Run("mismatched_key_at_eol_skips_repaint", func(t *testing.T) {
+		// e.g. Ctrl-R search or completion mode where key was not inserted at pos-1.
+		line := []rune("db.users")
+		if _, _, ok := repaintOnInsertListener(line, len(line), 'x'); ok {
+			t.Fatal("expected ok=false when line[pos-1] != key")
+		}
 	})
 
 	t.Run("oversized_line_skips_repaint", func(t *testing.T) {
-		big := []rune(strings.Repeat("a", maxHighlightRunes+1))
+		big := []rune(strings.Repeat("a", maxRepaintRunes+1))
 		if _, _, ok := repaintOnInsertListener(big, len(big), 'a'); ok {
 			t.Fatal("expected ok=false for oversized line")
 		}

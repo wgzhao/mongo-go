@@ -11,9 +11,13 @@ import (
 )
 
 const (
-	// maxHighlightRunes caps per-keystroke syntax highlighting and full-line
-	// repaint triggers so pasting large JSON documents does not lag the terminal.
+	// maxHighlightRunes caps per-keystroke syntax highlighting so pasting large
+	// JSON documents does not lag the terminal.
 	maxHighlightRunes = 4096
+
+	// maxRepaintRunes caps full-line Listener repaints on end-of-line appends so
+	// large pastes over SSH do not emit O(N^2) terminal output.
+	maxRepaintRunes = 1024
 )
 
 var (
@@ -81,39 +85,21 @@ type highlightState struct {
 	inSQL          bool
 }
 
-const (
-	flagBlockComment uint32 = 1 << iota
-	flagTemplate
-	flagSQL
-)
-
 // atomicHighlightState stores highlightState lock-free so the REPL main loop
 // can update it once per committed line while readline's Painter reads it safely.
 type atomicHighlightState struct {
-	bits atomic.Uint32
+	p atomic.Pointer[highlightState]
 }
 
 func (a *atomicHighlightState) Store(s highlightState) {
-	var b uint32
-	if s.inBlockComment {
-		b |= flagBlockComment
-	}
-	if s.inTemplate {
-		b |= flagTemplate
-	}
-	if s.inSQL {
-		b |= flagSQL
-	}
-	a.bits.Store(b)
+	a.p.Store(&s)
 }
 
 func (a *atomicHighlightState) Load() highlightState {
-	b := a.bits.Load()
-	return highlightState{
-		inBlockComment: b&flagBlockComment != 0,
-		inTemplate:     b&flagTemplate != 0,
-		inSQL:          b&flagSQL != 0,
+	if s := a.p.Load(); s != nil {
+		return *s
 	}
+	return highlightState{}
 }
 
 // scanHighlightState derives the cross-line highlightState at the end of prev
@@ -131,13 +117,13 @@ func scanHighlightState(prev string) highlightState {
 }
 
 // repaintOnInsertListener forces ergochat/readline to repaint the full buffer
-// via SetWithIdx when printable runes are appended at end-of-line. Without this,
+// via SetWithIdx when a printable rune is appended at end-of-line. Without this,
 // readline's WriteRunes fast path passes only the newly typed rune to Painter.
 func repaintOnInsertListener(line []rune, pos int, key rune) ([]rune, int, bool) {
-	if key == 0 || unicode.IsControl(key) || len(line) == 0 || len(line) > maxHighlightRunes {
+	if key <= 0 || unicode.IsControl(key) || pos == 0 || pos != len(line) || len(line) > maxRepaintRunes {
 		return nil, 0, false
 	}
-	if pos != len(line) {
+	if line[pos-1] != key {
 		return nil, 0, false
 	}
 	return line, pos, true
