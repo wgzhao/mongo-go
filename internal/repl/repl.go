@@ -394,10 +394,20 @@ func handleEditCommandLine(
 		_ = recordHistoryIfNew(cfg.store, le.SaveToHistory, line)
 	}
 
-	return evalEditedInput(cfg.eng, result.Content, cfg.stderr)
+	shouldExit, pending := evalEditedInput(cfg.eng, result.Content, cfg.stderr)
+	if pending != "" {
+		// Match ordinary REPL input behavior: an edited block that still ends
+		// in an incomplete statement (unclosed JS block, open quote, multi-line
+		// SQL without its terminating semicolon) stays in the continuation
+		// buffer for the "... " prompt (or another \e edit) instead of
+		// reporting a syntax error and discarding it.
+		buf.WriteString(pending)
+		cachedHighlight.Store(scanHighlightState(pending))
+	}
+	return shouldExit
 }
 
-func evalEditedInput(eng *engine.Engine, content string, stderr io.Writer) bool {
+func evalEditedInput(eng *engine.Engine, content string, stderr io.Writer) (bool, string) {
 	var buf strings.Builder
 	for _, line := range strings.Split(content, "\n") {
 		if buf.Len() > 0 {
@@ -417,20 +427,23 @@ func evalEditedInput(eng *engine.Engine, content string, stderr io.Writer) bool 
 			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
 		}
 		if shouldExit {
-			return true
+			return true, ""
 		}
 	}
 	if buf.Len() > 0 {
 		code := buf.String()
 		if strings.TrimSpace(code) != "" {
+			if engine.IsIncomplete(code) {
+				return false, code
+			}
 			shouldExit, evalErr := eng.Eval(code)
 			if evalErr != nil {
 				fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
 			}
 			if shouldExit {
-				return true
+				return true, ""
 			}
 		}
 	}
-	return false
+	return false, ""
 }

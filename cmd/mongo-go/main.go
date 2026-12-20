@@ -173,7 +173,10 @@ External Editor (\e, interactive REPL only):
                Arguments or extra content report a usage error without launching an
                editor. \e itself is never recorded in history; edited content enters
                history redacted and updates the previous read-only query for \watch.
-               Successful submission clears the buffer/continuation state.
+               Successful complete submissions clear the buffer/continuation state; if
+               edited content still ends in an incomplete statement it stays in the
+               REPL continuation buffer ("... " prompt or another \e edit) instead of
+               reporting a syntax error and discarding it.
   Selection    Priority: $VISUAL -> $EDITOR -> platform default (vi on Unix-like
                systems, notepad on Windows). Empty or whitespace-only values count as
                unset and fall through. If the selected editor is unavailable, \e reports

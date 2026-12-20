@@ -418,6 +418,60 @@ func TestREPLEditEditsMultilineBufferAndSubmitsEditedContent(t *testing.T) {
 	}
 }
 
+func TestREPLEditIncompleteJSKeepsContinuationAndCompletesLater(t *testing.T) {
+	cfg, out, errOut, le := newREPLEditorTestFixture(t)
+	le.lines = []string{`\e`, `  return 9;`, `}`, `print("DONE=" + f());`}
+	calls := 0
+	cfg.editor = fakeEditorOptions(t, "function f() {", &calls, nil)
+	if err := runREPLLoop(le, *cfg); err != nil {
+		t.Fatalf("runREPLLoop: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("editor calls = %d, want 1", calls)
+	}
+	if strings.Contains(errOut.String(), "Error:") {
+		t.Fatalf("incomplete edited JS should continue, not error: %q", errOut.String())
+	}
+	if !strings.Contains(out.String(), "DONE=9") {
+		t.Fatalf("completion of edited JS did not execute: %q", out.String())
+	}
+	continuationPrompts := 0
+	for _, p := range le.prompts {
+		if p == "... " {
+			continuationPrompts++
+		}
+	}
+	if continuationPrompts < 2 {
+		t.Fatalf("prompts = %#v, want continuation prompt while edited JS is incomplete", le.prompts)
+	}
+	raw := readHistoryFileRaw(t, cfg.store.path)
+	if strings.Contains(raw, `\e`) || !strings.Contains(raw, "function f() {") {
+		t.Fatalf("history after incomplete edited JS = %q", raw)
+	}
+}
+
+func TestREPLEditIncompleteSQLKeepsContinuationAndCompletesLater(t *testing.T) {
+	cfg, out, errOut, le := newREPLEditorTestFixture(t)
+	le.lines = []string{`\e`, `WHERE age > 25;`}
+	calls := 0
+	cfg.editor = fakeEditorOptions(t, "EXPLAIN SELECT name\nFROM users", &calls, nil)
+	if err := runREPLLoop(le, *cfg); err != nil {
+		t.Fatalf("runREPLLoop: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("editor calls = %d, want 1", calls)
+	}
+	if strings.Contains(errOut.String(), "Error:") {
+		t.Fatalf("incomplete edited SQL should continue, not error: %q", errOut.String())
+	}
+	if !strings.Contains(out.String(), `db.users.find({"age":{"$gt":25}}`) {
+		t.Fatalf("completion of edited SQL did not execute: %q", out.String())
+	}
+	if len(le.prompts) < 2 || le.prompts[1] != "... " {
+		t.Fatalf("prompts = %#v, want continuation prompt after incomplete edited SQL", le.prompts)
+	}
+}
+
 func TestREPLEditNonzeroExitPreservesBufferAndCleansUp(t *testing.T) {
 	cfg, out, errOut, le := newREPLEditorTestFixture(t)
 	le.lines = []string{"function g() {", `\e`, `\e`}
