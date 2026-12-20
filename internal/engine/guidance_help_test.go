@@ -188,7 +188,7 @@ func TestHelpUnknownTopic(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for unknown help topic")
 	}
-	wantList := "Available topics: cluster, crud, describe, find, format, index, shell, sql"
+	wantList := "Available topics: cluster, crud, describe, find, format, index, pset, shell, sql"
 	msg := err.Error()
 	if !strings.Contains(msg, `unknown help topic "nope"`) || !strings.Contains(msg, wantList) {
 		t.Fatalf("unexpected error: %q", msg)

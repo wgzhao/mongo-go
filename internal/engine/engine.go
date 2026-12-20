@@ -36,27 +36,31 @@ type collCacheKey struct {
 }
 
 type Engine struct {
-	session       *client.Session
-	inspect       InspectBackend
-	vm            *goja.Runtime
-	formatter     *output.Formatter // immutable caller-provided console formatter
-	outFormatter  *output.Formatter // active output formatter (swapped during \out redirection)
-	baseOut       io.Writer
-	out           io.Writer
-	errOut        io.Writer
-	outFile       *os.File
-	collCache     map[collCacheKey]*goja.Object
-	openCursors   map[*ShellCursor]struct{}
-	lastCursor    *ShellCursor
-	lastSQLCursor *SQLCursor
-	sqlFormat     string
-	interactive   bool
-	maxRows       int64
-	sqlPageSize   int
-	timing        bool
-	slowThreshold time.Duration
-	exitReq       bool
-	exitCode      int
+	session         *client.Session
+	inspect         InspectBackend
+	vm              *goja.Runtime
+	formatter       *output.Formatter // immutable caller-provided console formatter
+	outFormatter    *output.Formatter // active output formatter (swapped during \out redirection)
+	baseOut         io.Writer
+	out             io.Writer
+	errOut          io.Writer
+	outFile         *os.File
+	collCache       map[collCacheKey]*goja.Object
+	openCursors     map[*ShellCursor]struct{}
+	lastCursor      *ShellCursor
+	lastSQLCursor   *SQLCursor
+	sqlFormat       string
+	interactive     bool
+	maxRows         int64
+	maxRowsExplicit bool
+	sqlPageSize     int
+	timing          bool
+	slowThreshold   time.Duration
+	exitReq         bool
+	exitCode        int
+
+	pager     *output.Pager
+	evalDepth int
 
 	// Session-level write safety (WriteGuard). Policy is attached to the
 	// Engine, not to a single connection, so it persists across db switches
@@ -95,6 +99,7 @@ func New(session *client.Session, formatter *output.Formatter) *Engine {
 		sqlFormat:    "table",
 		sqlPageSize:  defaultSQLPageSize,
 		guard:        NewWriteGuard(),
+		pager:        output.NewPager(nil, false),
 	}
 	e.registerGlobals()
 	return e
@@ -138,6 +143,13 @@ func (e *Engine) SetMaxRows(n int64) {
 // MaxRows returns the current default SQL SELECT row cap (0 = unlimited).
 func (e *Engine) MaxRows() int64 {
 	return e.maxRows
+}
+
+// MaxRowsExplicit reports whether \limit explicitly changed the row cap in
+// this session (for example from an init script). Programmatic defaults from
+// --max-rows or the REPL default do not count as explicit.
+func (e *Engine) MaxRowsExplicit() bool {
+	return e.maxRowsExplicit
 }
 
 // SetSQLPageSize configures the page size used for interactive SQL "it" pagination.
@@ -338,6 +350,18 @@ func (e *Engine) Eval(input string) (bool, error) {
 // combining that base with the offset inside input (for multi-statement files,
 // stdin, and scripts).
 func (e *Engine) EvalAt(input string, baseLine, baseCol int) (bool, error) {
+	if e.evalDepth > 0 {
+		return e.evalAtInner(input, baseLine, baseCol)
+	}
+	e.evalDepth++
+	scope := e.beginPagerCapture()
+	exit, err := e.evalAtInner(input, baseLine, baseCol)
+	e.evalDepth--
+	scope.finish(e)
+	return exit, err
+}
+
+func (e *Engine) evalAtInner(input string, baseLine, baseCol int) (bool, error) {
 	start := 0
 	for start < len(input) {
 		r, size := utf8.DecodeRuneInString(input[start:])

@@ -34,7 +34,7 @@ var (
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
 		"\\format table", "\\format json", "\\format csv", "\\format tsv", "\\format markdown", "\\format vertical",
-		"\\limit ", "\\timing", "\\out ", "\\sql", "\\d ",
+		"\\limit ", "\\timing", "\\out ", "\\pset ", "\\pset pager ", "\\sql", "\\d ",
 		"db.", "rs.", "sh.",
 	}
 	sqlTopCommands = []string{
@@ -49,6 +49,7 @@ var (
 	formatTargets     = []string{"table", "json", "csv", "tsv", "markdown", "md", "vertical", "v"}
 	timingTargets     = []string{"on", "off"}
 	limitTargets      = []string{"off", "0", "100", "1000"}
+	psetPagerTargets  = []string{"on", "off", "always", "default"}
 	sqlClauseKeywords = []string{
 		"FROM ", "WHERE ", "GROUP BY ", "ORDER BY ", "HAVING ", "LIMIT ", "OFFSET ",
 		"INNER JOIN ", "LEFT JOIN ", "LEFT OUTER JOIN ", "CROSS JOIN ", "JOIN ", "ON ",
@@ -124,6 +125,14 @@ func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
 	// Case-insensitive "\limit <N|off>"
 	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\limit"); ok {
 		return matchCandidates(limitTargets, rest, true)
+	}
+
+	// Case-insensitive "\pset pager [on|off|always|default|<command>]"
+	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\pset"); ok {
+		if after, ok := trimKeywordPrefix(rest, "pager"); ok {
+			return matchCandidates(psetPagerTargets, after, true)
+		}
+		return matchCandidates([]string{"pager "}, rest, true)
 	}
 
 	switch {
