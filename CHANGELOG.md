@@ -7,7 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-20
+
 ### Added
+
+**v0.9.0 feature highlights (value + minimal usage):**
+
+- **Persistent redacted REPL history (#34)**: Keep command history across sessions in `~/.mongo-go_history` with credential masking, automatic legacy migration, and `\history` management — `\history 10` / `\history clear` (or `MONGO_GO_HISTORY=/path mongo-go mydb`).
+- **Smarter REPL Tab completion (#35)**: Complete meta commands, SQL keywords/collections/fields, and JS `db.` collections/methods/properties from live read-only metadata — type `\format `, `SELECT * FROM us<Tab>`, or `db.users.fi<Tab>`.
+- **External editor `\e` (#36)**: Edit the current input buffer (including multi-line continuation text) in `$VISUAL`/`$EDITOR` before submitting — type `\e`, edit, save and exit.
+- **Watch change highlighting / diff-only (#37)**: Spot added, changed, and removed rows between `\watch` rounds, with diff auto-enabled only for interactive colored `table`/`vertical` output — `\watch --diff 2 5` or `\watch --diff-only 0.5 5`.
+- **`--shell` + `\connect` init switching (#38)**: Run init connection switches before entering the REPL on the last successful target, with the previous query cleared and leftover `\out` closed — `mongo-go --shell init.js` or `mongo-go --nodb --shell --eval '\connect mongodb://localhost:27017/shop'`.
+- **Expanded SQL syntax & three-valued NULLs (#39)**: Run SQL with `LIKE ... ESCAPE`, NULL-safe `NOT IN`, same-database equality `JOIN`, multi-column `HAVING`, and `EXPLAIN ANALYZE` — `SELECT name FROM users WHERE name LIKE 'A!%' ESCAPE '!' AND role NOT IN ('guest', NULL)`.
 
 - **SQL Syntax Coverage Matrix, Three-Valued NULL Semantics & Positioned Unsupported-Syntax Errors (`internal/sql/`, `internal/engine/`, `docs/sql-support.md`)**:
   - Audited and documented the full SQL subset in the new bilingual `docs/sql-support.md` (linked from both `README.md` and `README_zh.md` and summarized in `help("sql")`): projection expressions/aliases, `DISTINCT`, `COUNT(*)`/`COUNT(col)`/`SUM`/`AVG`/`MIN`/`MAX`, multi-column `GROUP BY`/`HAVING` with `WHERE` before aggregation, multi-column `ORDER BY ASC/DESC`, `LIMIT/OFFSET`, dotted fields, `CASE WHEN`, scalar string/date/null/math functions, same-database `INNER`/`LEFT JOIN` with equality `ON` and `AS` aliases, `UNNEST`, non-recursive `WITH` CTEs, `FROM`/`JOIN` derived tables, and `WHERE [NOT] IN (SELECT ...)` subqueries.
@@ -46,6 +57,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added `\history [n]` (default 20, follows `\pset pager` and stays redacted) and `\history clear` (clears memory, readline history, and the file). `\watch` loops do not append duplicate entries; `\out` and other meta-commands are recorded normally; `\history` is listed in `\?` and `help("shell")`.
   - Credential redaction (`***`) now also covers URI `?password=` query parameters, `--password`/`-p` values, and `MONGO_GO_PASSWORD`, alongside URI userinfo and single-line `db.auth(...)`; existing history is atomically scrubbed on startup. Added `--no-history` to disable both reading and writing the history file (in-memory session history remains) and included it in `--help` and outer completion flag candidates.
   - Added unit/CLI tests covering `0600` file and `0700` directory permissions, cross-session persistence, consecutive dedupe, over-limit eviction, corrupt/large-line degradation with one warning, write failure resilience with one warning, credential redaction (including URI `?password=` and `-p`/`--password`), `--no-history`, non-TTY/script/eval non-recording, concurrent append integrity, `\history` output/pager/clear, and documentation/control-character checks. Updated `--help`, `help("shell")`, `\?`, English/Chinese READMEs, and CHANGELOG with path, legacy migration behavior, permissions, limit, disable method, and redaction policy.
+
+
+### Upgrade Notes
+
+- **SQL three-valued `NULL` semantics changed**: BSON `null` and missing fields now both evaluate as SQL `NULL`, and comparisons/`NOT`/`!=`/`NOT IN`/`NOT BETWEEN`/`NOT LIKE` follow SQL three-valued logic instead of the previous two-valued/missing-field behavior. For example, in `WHERE NOT (a = 1 AND b = 1)`, when `a = 1` is `TRUE` and `b` is `NULL` or missing, the `AND` result is `UNKNOWN` and `NOT UNKNOWN` is `UNKNOWN`, so that row is not returned; use `IS NULL`/`IS NOT NULL` when you need to include or exclude null/missing values explicitly. See `docs/sql-support.md` and `help("sql")` for the complete matrix.
+- **REPL history default path changed**: History now defaults to `~/.mongo-go_history` (override with `MONGO_GO_HISTORY`). On REPL startup, a legacy `~/.mongo_go_history` is read, redacted, and migrated with the same `0600`/1000-entry/dedupe rules when the new default file does not exist, and the legacy file is rewritten redacted (or removed) so no plaintext credentials remain; an existing `~/.mongo-go_history` is never overwritten.
+- **`\e` cancel and history rules**: A non-zero editor exit or empty/whitespace-only/deleted content cancels without executing and preserves the original buffer; `\e` itself is never recorded in history (successfully edited content is recorded redacted).
+- **`\watch` diff defaults to `auto`**: Diff highlighting is enabled only on an interactive TTY with color enabled and `\format table` or `vertical`; non-TTY output, `--no-color`, `NO_COLOR`, and `json`/`csv`/`tsv`/`markdown` keep plain output with no added ANSI/text, and explicit `--diff`/`--diff-only` there reports an error before looping. Use `--no-diff` to force plain output on a TTY.
+- **`JOIN` scope**: Only same-database `INNER JOIN`/`LEFT JOIN` with a single equality `ON left = right` is supported; cross-database/qualified joins, non-equality or complex `ON` conditions, `RIGHT`/`FULL OUTER JOIN`, `UNION`, window functions, and similar unsupported syntax fail with a positioned error pointing to `docs/sql-support.md` instead of being partially executed.
+- **Tab completion field sampling exception**: Field candidates prefer `listIndexes` index keys; when indexes are insufficient, a collection may be sampled at most once per 30s cache period with a bounded read-only sample of at most 20 documents using `maxTimeMS` within the 200ms completion budget. Only field names are extracted and document bodies are immediately discarded; `system.*` collections are skipped, sampling never writes and works under `--readonly`, and timeout/failure silently drops field candidates.
+- **`--shell` init scripts with `\connect`**: Multiple init `\connect` calls leave the REPL on the last successful connection/database (a failed init `\connect` exits non-zero without entering the REPL); entering the REPL clears the previous-query record so `\watch` cannot replay an init query, and a leftover `\out` export is flushed and closed with a stderr notice while REPL output returns to stdout. Non-TTY stdin keeps `--shell` non-interactive and never hangs.
+
+### Behavior Changes
+
+- **SQL condition and NULL semantics**: `WHERE` filtering now uses SQL three-valued logic (`UNKNOWN` is filtered out), `NOT (a = 1 AND b = 1)` needs `IS NULL`/`IS NOT NULL` for explicit null handling, `NOT IN` with a `NULL` list item or subquery result returns zero rows, and `LIKE`/`ILIKE` support `ESCAPE 'c'`; unsupported syntax returns positioned errors and scripts/`--eval` exit non-zero.
+- **REPL history persistence and secrets**: Interactive inputs persist to `~/.mongo-go_history` with `0700`/`0600` permissions, 1000-entry limit, consecutive dedupe, credential redaction, and `\history`/`--no-history` controls; non-interactive entries are never recorded.
+- **REPL completion and external editing**: Tab completion now queries read-only catalog metadata with a 30s TTL and 200ms budget (and a bounded ≤20-document field sample only when index keys are insufficient), while `\e` adds external-editor input editing for interactive sessions only.
+- **`\watch` diff mode and `--shell` init switching**: `\watch` now performs change highlighting/diff-only when `auto` conditions match (or when explicitly requested), and `--shell` init scripts can switch connections with `\connect` before the REPL starts on the final target.
+
+### Known Boundaries
+
+- **SQL subset and JOIN limits**: Only same-database `INNER JOIN`/`LEFT JOIN` equality joins, non-recursive `WITH` CTEs, `FROM`/`JOIN` derived tables, and single-column `IN (SELECT ...)` / `NOT IN (SELECT ...)` are supported; correlated subqueries, cross-database joins, `RIGHT`/`FULL OUTER JOIN`, `UNION`/`INTERSECT`/`EXCEPT`, window functions, DDL/transactions, and `RETURNING` are rejected with positioned errors (`docs/sql-support.md`).
+- **`\e` scope**: Interactive TTY REPL only; scripts, `--eval`, non-TTY stdin, and `--shell` init reject it. Read-back is capped at 1 MiB, temporary files are `0600` and always removed, and an incomplete edited statement stays in the continuation buffer instead of executing or reporting a syntax error.
+- **REPL history boundaries**: Only interactive REPL inputs are recorded (non-TTY stdin, pipes, scripts, `--eval`, and `--shell` init are excluded); the most recent 1000 entries are kept, consecutive duplicates collapse, corrupt/oversized lines are skipped with one warning, and write failures degrade to in-memory history.
+- **`\watch` boundaries**: Replays only the previous successfully executed read-only query (`SELECT`, `find`/`findOne`/`aggregate`/`count`, `EXPLAIN`); writes/DDL/`$out`/`$merge` are rejected. One baseline copy is capped at 10,000 rows or 8 MiB (exceeding it disables diff once for that loop), non-TTY runs require an explicit `count`, and `\out` active rejects `\watch`.
+- **Completion boundaries**: Interactive TTY prompt only (not non-TTY, pipes, scripts, `--eval`, `--shell` init, pager, or `\watch` loops); sampling is read-only, at most 20 documents per collection per 30s cache period within the 200ms budget, skips `system.*`, and candidates/errors never include secrets. REPL Tab completion is separate from outer `mongo-go completion bash|zsh|fish`.
+- **`--shell` init `\connect` boundaries**: Non-TTY stdin stays non-interactive; a failed init `\connect` exits non-zero without entering the REPL; init scripts are never written to history, and safety flags (`--readonly`/`--dry-run`/`--yes`) persist across switches.
+- **Pager default unchanged**: `PAGER` unset still defaults to `less -SR`; paging remains interactive-TTY-only and never applies to `\out` exports or non-TTY runs.
 
 ## [0.8.0] - 2026-12-20
 

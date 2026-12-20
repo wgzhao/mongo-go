@@ -41,11 +41,11 @@
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
 - **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE`、`EXPLAIN` 及 `EXPLAIN ANALYZE`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
-  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`，以及运行时切换连接 `\connect [<mongodb-uri>]`、`\history [n]`、`\history clear`、`\e`（交互式 REPL 外部编辑器）。
+  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`，以及运行时切换连接 `\connect [<mongodb-uri>]`、`\history [n]`、`\history clear`、`\e`（交互式 REPL 外部编辑器）、`\watch [--diff|--no-diff|--diff-only] [interval] [count]`。
   - BSON 构造函数：`ObjectId()`（同时支持 `new ObjectId()` 与静态 `ObjectId.isValid()`）、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - `mongosh` 兼容辅助 API：`ObjectId.isValid(value)` 严格按 bson 语义判断且永不抛异常；`db.getMongo()` 提供 `getDB(name)` 与 `getDBNames()`；`EJSON.stringify` / `EJSON.parse` 支持 `ObjectId`、`Date`、`Decimal128`、`Long` 等驱动常用类型的 relaxed/canonical 往返。完整支持清单、不支持入口与替代写法见 [mongosh 兼容性差异说明](docs/mongosh-compat.md)。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
-- **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo-go_history`，脱敏、权限 `0600`、保留 1000 条）、多行括号/引号配对续行（`... `）、元命令、SQL/JS 上下文、库名/集合名/字段名/方法名及会话变量的 Tab 自动补全（见 [REPL 内 Tab 补全](#repl-内-tab-补全交互提示符)）、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
+- **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo-go_history`，脱敏、权限 `0600`、保留 1000 条）、外部编辑器（`\e`）、多行括号/引号配对续行（`... `）、元命令、SQL/JS 上下文、库名/集合名/字段名/方法名及会话变量的 Tab 自动补全（见 [REPL 内 Tab 补全](#repl-内-tab-补全交互提示符)）、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **交互式分页器（`PAGER` / `\pset pager`）**：REPL 中的长输出或宽表通过 `PAGER`（默认 `less -SR`，支持带参数如 `less -S`）或 `\pset pager on|off|always|default|<命令>` 分页展示。仅在 TTY 交互模式下默认启用；管道/重定向/脚本/`--eval`/`-f`/非交互 stdin 自动禁用；不影响 `\out` 文件导出（纯数据）；pager 启动失败或异常退出会回退直出不丢数据；用 `q` 退出 pager 后会话状态保持。
 - **实时查询监控（`\watch [interval] [count]`）**：按固定间隔重放上一条只读查询，`interval` 为秒（默认 2，支持 0.5 等小数，必须大于 0），`count` 为正整数；还支持 `--diff`（默认 auto：交互 TTY、启用颜色且输出格式为 `table`/`vertical` 时自动开启）、`--no-diff`、`--diff-only` 变化高亮。新增行绿色、变更行黄色，每轮末尾输出 `Added X, Changed Y, Removed Z` 与删除行标识；基线最多保留 10,000 行或 8 MiB。交互 TTY 每轮清屏并打印头部；非 TTY 不清屏、每轮输出一行头部加结果且必须显式给出 `count`。仅重放 SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`、`EXPLAIN`；写操作、DDL、`$out`/`$merge` 一律拒绝。Ctrl-C 中断返回提示符，`\format`/`\limit`/`\timing` 每轮生效，`\out` 激活期间拒绝使用。
 - **运行时切换连接（`\connect [<mongodb-uri>]`）**：使用 `\connect mongodb://...` 或 `mongodb+srv://...` 运行时切换连接/数据库（复用启动 URI 解析，URI 内认证/TLS 选项照常生效；不接受 profile/别名）。无参数打印脱敏连接摘要。新连接先 ping 校验再原子替换；失败或 Ctrl-C 保持旧连接、当前库、变量与设置不变。`\out` 激活时拒绝；成功后清空 `\watch` 上一条查询记录，旧游标/句柄调用给出明确“连接已切换/已关闭”错误；`--readonly`/`--dry-run` 等安全开关跨切换持续生效，`--nodb` 后可直接 `\connect` 接入真实连接。
@@ -62,29 +62,29 @@
 
 ```bash
 # 示例：Linux amd64（按需替换版本号、系统与架构）
-tar -xzf mongo-go_v0.8.0_linux_amd64.tar.gz
+tar -xzf mongo-go_v0.9.0_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
 
-Windows amd64：下载 `mongo-go_v0.8.0_windows_amd64.zip`，解压得到 `mongo-go.exe`，并将所在目录加入 `PATH`：
+Windows amd64：下载 `mongo-go_v0.9.0_windows_amd64.zip`，解压得到 `mongo-go.exe`，并将所在目录加入 `PATH`：
 
 ```powershell
 # 示例（PowerShell）：解压并临时加入当前会话的 PATH
-Expand-Archive -Path .\mongo-go_v0.8.0_windows_amd64.zip -DestinationPath .\mongo-go
+Expand-Archive -Path .\mongo-go_v0.9.0_windows_amd64.zip -DestinationPath .\mongo-go
 $env:Path += ";$PWD\mongo-go"
 mongo-go.exe --version
 ```
 
 需要永久生效时，请将解压目录加入用户或系统环境变量 `PATH`。
 
-可选 SHA-256 校验：先从 GitHub Releases 页面下载同版本的 `checksums.txt`，与下载的平台压缩包放在同一目录（例如 `mongo-go_v0.8.0_linux_amd64.tar.gz` 所在目录），再执行：
+可选 SHA-256 校验：先从 GitHub Releases 页面下载同版本的 `checksums.txt`，与下载的平台压缩包放在同一目录（例如 `mongo-go_v0.9.0_linux_amd64.tar.gz` 所在目录），再执行：
 
 ```bash
 sha256sum -c --ignore-missing checksums.txt
 ```
 
-macOS 改用 `shasum -a 256 -c --ignore-missing checksums.txt`。Windows 可在 Git Bash 或 WSL 中执行同一 `sha256sum` 命令，或在 PowerShell 中用 `(Get-FileHash .\mongo-go_v0.8.0_windows_amd64.zip -Algorithm SHA256).Hash` 与 `checksums.txt` 中对应行比对。
+macOS 改用 `shasum -a 256 -c --ignore-missing checksums.txt`。Windows 可在 Git Bash 或 WSL 中执行同一 `sha256sum` 命令，或在 PowerShell 中用 `(Get-FileHash .\mongo-go_v0.9.0_windows_amd64.zip -Algorithm SHA256).Hash` 与 `checksums.txt` 中对应行比对。
 
 ### 从源码编译
 
@@ -163,7 +163,9 @@ rs0 [primary] shop> db.users.find({ name: "Alice" }).explain()
 
 在 Shell 中（或通过 `--eval` / 管道）可直接执行 `SELECT` 与 `EXPLAIN SELECT`。
 完整语法矩阵、`NULL`/缺失字段与 `_id` 语义、JOIN/子查询限制以及不支持语法的替代写法请见
-[SQL 支持矩阵](docs/sql-support.md)。
+[SQL 支持矩阵](docs/sql-support.md)。条件表达式覆盖 `LIKE`/`ILIKE`/`NOT LIKE`（支持可选 `ESCAPE`）、`[NOT] IN`/`BETWEEN`
+的 SQL 三值 `NULL` 语义、多列 `GROUP BY`/`HAVING`，以及同库等值 `INNER`/`LEFT JOIN`
+（超出范围语法会给出带行列号的明确错误并指向支持矩阵）。
 
 ```sql
 -- 基础条件过滤、排序与分页（编译为 Find，默认以对齐表格展示）
@@ -549,7 +551,7 @@ Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 
 ## 帮助与错误引导
 
 - `help()` 输出总览；`help("<topic>")`（不区分大小写，也支持 `help <topic>`）输出对应主题的简明说明与示例，支持 `sql`、`find`、`format`、`crud`、`index`、`describe`、`cluster`、`connect`、`watch`、`shell`、`pset`。未知主题在 stderr 输出 `Error: unknown help topic "<topic>"` 及稳定排序的可用主题列表（非交互退出码 `1`，REPL 回到提示符继续）。
-- SQL 词法/语法错误统一输出 `Error: SQL syntax error at line L, column C: ...`，附带 `near:` 片段与 `hint:` 修复建议（包含关键字拼写纠错，如 `FORM → FROM`）。`-f` 文件与 stdin 使用整个文件/流的绝对行列号（多语句切分后叠加每条语句起始偏移），`--eval` 与 REPL 从当前字符串/语句块的 `1:1` 起算。
+- SQL 词法/语法错误统一输出 `Error: SQL syntax error at line L, column C: ...`，附带 `near:` 片段与 `hint:` 修复建议（包含关键字拼写纠错，如 `FORM → FROM`）。`-f` 文件与 stdin 使用整个文件/流的绝对行列号（多语句切分后叠加每条语句起始偏移），`--eval` 与 REPL 从当前字符串/语句块的 `1:1` 起算。完整支持范围、NULL/`_id` 语义、JOIN 限制与替代写法详见 [SQL 支持矩阵](docs/sql-support.md)（也可在 Shell 中执行 `help("sql")`）。
 - 未知 JS 方法会给出拼写纠错候选（如 `Did you mean findOne?`）、对暂不支持的高频 `mongosh` API（change stream/watch、session/事务、GridFS、Node.js 运行时全局对象、`rs.*`/`sh.*` 管理操作）明确提示“暂不支持”及替代方案，或给出候选方法与 `db.runCommand(...)` 提示。调用已知不支持的 mongosh 专属入口时，统一在 stderr 输出一句可操作提示并指向 [docs/mongosh-compat.md](docs/mongosh-compat.md)，非交互脚本仍按非零退出码失败，stdout 保持纯数据。`db.users.x = 1`、`typeof db.users.nonExistent` 等自定义属性保持正常 JS 语义。
 
 ## 已知边界
