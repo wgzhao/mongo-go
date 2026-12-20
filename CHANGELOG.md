@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **`--shell` Init Scripts then REPL (`cmd/mongo-go/`, `internal/config/`, `internal/engine/`)**:
+  - Added `--shell`: runs `--eval` / `-f` / positional init script(s) through the existing file/eval entry points, then enters the interactive REPL on the same connection, database context, JS variables, and session settings (`use db`, `\format`, `\timing`, `\limit`).
+  - Script/eval failures print `Error: ...` and exit non-zero (`1`, or `3` for WriteGuard safety refusals) without entering the REPL; `quit(n)`/`exit(n)` also exits without entering the REPL. Init scripts keep existing non-REPL `--readonly` / `--dry-run` / `--yes` semantics and exit-code contract (`0/1/2/3/4`).
+  - `--shell --eval "..."` works with the same rules; `--shell` without scripts is identical to ordinary interactive mode. On non-TTY stdin (pipe/redirection), `--shell` stays non-interactive and exits after scripts or stdin without hanging.
+  - Mixed shell commands in `.js` scripts (such as `use shop;` alongside JS variables) now execute statement-by-statement via `EvalAt`, so `use` and session settings persist across the script and REPL while pure JS files keep whole-file execution.
+  - Updated `--help`, `help("sql")` (including the `LIMIT 0 uses queryPlanner with zero execution stats` wording), `help("shell")`, shell help, English/Chinese READMEs, and CHANGELOG.
 - **SQL `EXPLAIN ANALYZE SELECT ...` (`internal/sql/`, `internal/engine/explain_analyze.go`, `internal/engine/sql_exec.go`)**:
   - Added `EXPLAIN ANALYZE SELECT ...` for Find and Aggregation queries. It executes the read-only query with MongoDB `executionStats` and reports stable fields `executionTimeMillis`, `nReturned`, `totalDocsExamined`, `totalKeysExamined`, `indexUsed` (`COLLSCAN` when no index is used), `planStages`, and `advice`.
   - Extracts plan stages and index names from real MongoDB 7/8 `queryPlanner.winningPlan` / `executionStats` structures (including SBE `queryPlan`, aggregate `stages`, `$lookup`, and `$group`). When top-level totals are absent and per-shard `shards` docs are present, per-shard `nReturned` / `totalDocsExamined` / `totalKeysExamined` / `executionTimeMillis` are summed and `indexUsed` / `planStages` are merged/deduplicated; replica-set results use the normal explain response.

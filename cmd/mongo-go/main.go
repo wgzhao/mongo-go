@@ -84,7 +84,23 @@ SQL EXPLAIN ANALYZE:
                stderr; \out exports pure data. EXPLAIN only previews the compiled command
                (works in --nodb); EXPLAIN ANALYZE executes the read-only query.
                UPDATE/DELETE/INSERT and pipelines containing $out/$merge are rejected.
+               LIMIT 0 uses queryPlanner with zero execution stats (executionTimeMillis,
+               nReturned, totalDocsExamined, totalKeysExamined are 0; find never sends
+               limit: 0, which MongoDB treats as unlimited).
                --readonly allows it; --dry-run runs it without a write preview (exit 0).
+
+Init scripts & --shell:
+  mongo-go --shell init.js    Execute --eval / -f / positional script file(s) first,
+               then enter the interactive REPL on the same connection, database
+               context, JS variables, and session settings (use db, \format, \timing,
+               \limit). Scripts execute through the normal file/eval entry points with
+               non-REPL write safety rules. A script/eval error prints Error: ... and
+               exits non-zero (1, or 3 for safety refusals) without entering the REPL;
+               quit(n) also exits without entering the REPL. --shell --eval "..." works
+               the same way. --shell without scripts is identical to ordinary
+               interactive mode. On non-TTY stdin (pipe/redirect) --shell never waits
+               for interactive input: it stays non-interactive and exits after scripts
+               or stdin, so scripted calls never hang.
 
 Write safety (--readonly / --dry-run / --yes):
   --readonly   Block every write operation client-side (exit 3). This is a client-side
@@ -166,8 +182,7 @@ Interactive help:
 		return 1
 	}
 
-	nonInteractive := len(opts.Eval) > 0 || len(opts.Files) > 0 || !isTerminal(os.Stdin)
-
+	stdinTTY := isTerminal(os.Stdin)
 	ctx := context.Background()
 	session, err := client.Connect(ctx, opts)
 	if err != nil {
@@ -176,7 +191,16 @@ Interactive help:
 	}
 	defer session.Close(context.Background())
 
-	if !opts.Quiet && !nonInteractive {
+	useColor := shouldUseColor(opts.NoColor, isTerminal(os.Stdout), os.Getenv("NO_COLOR"))
+	formatter := output.New(os.Stdout, opts.JSON, useColor)
+	eng := engine.New(session, formatter)
+	defer eng.Close()
+	eng.SetErrOut(os.Stderr)
+
+	printBanner := func() {
+		if opts.Quiet {
+			return
+		}
 		fmt.Printf("mongo-go %s (pure Go MongoDB Shell)\n", version)
 		if session.Connected() {
 			fmt.Printf("Connecting to:  %s\n", opts.RedactedURI())
@@ -188,47 +212,87 @@ Interactive help:
 		}
 		fmt.Println(`Type "help" for help, "exit" to quit.`)
 	}
+	return runSessionIO(session, eng, opts, os.Stdin, os.Stderr, stdinTTY, useColor, printBanner, repl.Run)
+}
 
-	useColor := shouldUseColor(opts.NoColor, isTerminal(os.Stdout), os.Getenv("NO_COLOR"))
-	formatter := output.New(os.Stdout, opts.JSON, useColor)
-	eng := engine.New(session, formatter)
-	defer eng.Close()
+// resolveRunMode determines whether the initial script/eval phase is
+// non-interactive and whether the session should enter the interactive REPL.
+// stdinIsTTY is injected so unit tests do not depend on a real terminal.
+func resolveRunMode(opts *config.Options, stdinIsTTY bool) (nonInteractive, enterREPL bool) {
+	hasInit := len(opts.Eval) > 0 || len(opts.Files) > 0
+	nonInteractive = hasInit || !stdinIsTTY
+	enterREPL = stdinIsTTY && (opts.Shell || !hasInit)
+	return nonInteractive, enterREPL
+}
+
+// runSessionIO executes optional --eval / file init inputs, optional stdin, and
+// the interactive REPL with injectable input, terminal state, banner, and REPL
+// runner. It returns the process exit code.
+func runSessionIO(
+	session *client.Session,
+	eng *engine.Engine,
+	opts *config.Options,
+	stdin io.Reader,
+	stderr io.Writer,
+	stdinIsTTY bool,
+	useColor bool,
+	printBanner func(),
+	runREPL func(*client.Session, *engine.Engine, bool) error,
+) int {
+	nonInteractive, enterREPL := resolveRunMode(opts, stdinIsTTY)
+	hasInit := len(opts.Eval) > 0 || len(opts.Files) > 0
+
+	eng.SetErrOut(stderr)
 	eng.SetSafetyPolicy(engine.SafetyPolicy{
 		ReadOnly: opts.ReadOnly,
 		DryRun:   opts.DryRun,
 		Yes:      opts.Yes,
 	})
 	eng.SetInteractive(!nonInteractive)
+	eng.SetREPL(false)
 	if opts.MaxRowsSet {
 		eng.SetMaxRows(opts.MaxRows)
-	} else if !nonInteractive {
+	} else if enterREPL {
+		// Interactive default applies to the REPL and to init scripts that will
+		// continue into it, so a script's \limit setting is never overwritten.
 		eng.SetMaxRows(engine.DefaultInteractiveMaxRows)
 	}
 	if opts.SlowQuery > 0 {
 		eng.SetSlowThreshold(opts.SlowQuery)
 	}
 
-	if code, done := evalExprsTo(eng, opts.Eval, os.Stderr); done {
+	if code, done := evalExprsTo(eng, opts.Eval, stderr); done {
 		return code
 	}
 
 	if len(opts.Files) > 0 {
-		if code, ok := evalFilesTo(eng, opts.Files, os.Stderr); ok {
+		if code, done := evalFilesTo(eng, opts.Files, stderr); done {
 			return code
 		}
 	}
-	if len(opts.Eval) > 0 || len(opts.Files) > 0 {
+	if hasInit {
+		if !enterREPL || eng.SecurityBlocked() {
+			return eng.FinalExitCode()
+		}
+	}
+
+	if !enterREPL {
+		if !hasInit && !stdinIsTTY {
+			return evalStdinTo(stdin, eng, stderr)
+		}
 		return eng.FinalExitCode()
 	}
 
-	if !isTerminal(os.Stdin) {
-		return evalStdin(os.Stdin, eng)
+	if hasInit {
+		eng.SetInteractive(true)
 	}
-
+	if printBanner != nil {
+		printBanner()
+	}
 	// Only the interactive REPL session may prompt for destructive confirmation.
 	eng.SetREPL(true)
-	if err := repl.Run(session, eng, useColor); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %s\n", config.RedactText(err.Error()))
+	if err := runREPL(session, eng, useColor); err != nil {
+		fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 		return 1
 	}
 	return eng.FinalExitCode()

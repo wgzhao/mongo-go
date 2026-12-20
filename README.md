@@ -45,7 +45,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
   - BSON helpers: `ObjectId()`, `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
   - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
 - **Interactive REPL**: Powered by `github.com/ergochat/readline` with real-time JS/SQL/shell syntax highlighting, persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
-- **Scripting, Profiles & Observability**: Supports `--eval`, `-f` / `--file`, positional `.js`/`.sql` scripts, stdin piping, `load("script.js")`, `--nodb` mode, saved connection profiles (`--profile`), `--connect-timeout`, `--slow-query` warnings, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
+- **Scripting, Profiles & Observability**: Supports `--eval`, `-f` / `--file`, positional `.js`/`.sql` scripts, `--shell` (run init script/eval, then enter the REPL on the same connection and context), stdin piping, `load("script.js")`, `--nodb` mode, saved connection profiles (`--profile`), `--connect-timeout`, `--slow-query` warnings, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
 - **Write Safety Guard (`WriteGuard`)**: A single session-level decision point classifies every JS/SQL/raw-command operation as read, write, destructive, or unknown. Use `--readonly` (block all writes), `--dry-run` (preview writes on stderr without executing, with SQL `(matched: N)` estimates), and `--yes` / `-y` for non-interactive destructive operations; the interactive REPL prompts before destructive operations. Full exit-code contract (`0/1/2/3/4`).
 - **Schema & Index Inspection**: `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` profiles field types, presence, and examples from a bounded sample (default 100, range 1-10000; estimated totals shown as `~M`, with `(full scan)`, `(partial scan)`, or `(random sample)` labels), and `SHOW INDEXES [FROM|ON] <coll>` renders a typed, consistent index table. Nonexistent collections return `Collection "<db>.<coll>" not found.` with exit code 1.
 
@@ -202,10 +202,10 @@ EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 -- predicates produce no combined compound-index hint (advice is left empty).
 -- \format json emits one object with those fixed fields plus advice; \out exports
 -- pure data. UPDATE/DELETE/INSERT and pipelines containing $out/$merge are rejected.
--- LIMIT 0 short-circuits SQL execution: EXPLAIN ANALYZE uses verbosity "queryPlanner"
--- on both Find and Aggregate paths (no document scan/full aggregation), reports real
--- plan/index info with all execution stats set to 0, and never sends find limit:0
--- (which MongoDB interprets as unlimited).
+-- LIMIT 0 uses queryPlanner with zero execution stats on both Find and Aggregate
+-- paths (no document scan/full aggregation): real plan/index info is reported while
+-- executionTimeMillis/nReturned/totalDocsExamined/totalKeysExamined are 0, and find
+-- never sends limit:0 (which MongoDB interprets as unlimited).
 -- --readonly allows it, and --dry-run executes it normally (exit 0, no write preview).
 EXPLAIN ANALYZE SELECT name, age FROM users WHERE age >= 25;
 
@@ -285,7 +285,23 @@ mongo-go mydb migrate.js
 
 # Pipe commands from stdin
 echo 'db.users.findOne()' | mongo-go mydb --quiet
+
+# Run an init script (or --eval) and then enter the interactive REPL on the same
+# connection, database context, JS variables, and session settings (use db,
+# \format, \timing, \limit):
+mongo-go mydb --shell init.js
+mongo-go mydb --shell --eval 'use shop; var threshold = 10'
+
+# If the init script/eval fails, the error is printed and the process exits
+# non-zero without entering the REPL. With non-TTY stdin (pipe/redirect),
+# --shell stays non-interactive and exits after scripts/stdin instead of hanging.
 ```
+
+### Init Scripts then REPL (`--shell`)
+
+- `--shell <script.js>` / `--shell -f script.js` / `--shell --eval '...'` executes the init inputs through the normal file/eval entry points, then enters the REPL on the **same** session, engine, database context, JS variables, and session settings (`use`, `\format`, `\timing`, `\limit`).
+- Init scripts use the normal non-REPL write-safety rules (`--readonly` / `--dry-run` / `--yes`, exit codes `0/1/2/3/4`). A script error prints `Error: ...` and exits non-zero (`1`, or `3` for safety refusals) **without** entering the REPL; `quit(n)`/`exit(n)` also exits without entering the REPL.
+- `--shell` without a script/`--eval` is identical to ordinary interactive mode. On non-TTY stdin (pipe/redirection), `--shell` does not enter the REPL or wait for input: it runs scripts/eval (or reads stdin when no scripts were given) and exits like non-interactive mode.
 
 ## CLI Options
 
@@ -305,6 +321,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--tlsAllowInvalidHostnames` | Bypass server hostname validation | `false` |
 | `--eval` | Evaluate JavaScript expression(s) and exit (repeatable) | |
 | `-f, --file` | JavaScript file(s) to execute (repeatable) | |
+| `--shell` | Execute `--eval` / file script(s) first, then enter the interactive REPL on the same connection and context; script errors exit non-zero without entering the REPL; non-TTY stdin stays non-interactive and never hangs | `false` |
 | `--quiet` | Suppress startup banner | `false` |
 | `--nodb` | Start shell without connecting to a server | `false` |
 | `--json[=mode]` | Output Extended JSON (`relaxed` or `canonical`) | |
