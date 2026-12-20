@@ -21,19 +21,30 @@
       titleEl.textContent = "";
       if (lang === "zh") {
         titleEl.append(
-          "用 ",
-          APP.el("span", { className: "text-gradient", textContent: "原生 SQL" }),
-          " 驾驭 MongoDB。",
-          document.createElement("br"),
-          "零 Node.js，单二进制即开即用。"
+          APP.el("span", { className: "hero-title-main" },
+            "用 ",
+            APP.el("span", { className: "text-gradient hero-nowrap", textContent: "原生 SQL" }),
+            " 驾驭 MongoDB"
+          ),
+          APP.el("span", { className: "hero-tagline" },
+            "零 Node.js",
+            APP.el("span", { className: "hero-dot", "aria-hidden": "true", textContent: "·" }),
+            "单二进制",
+            APP.el("span", { className: "hero-dot", "aria-hidden": "true", textContent: "·" }),
+            "即开即用"
+          )
         );
       } else {
         titleEl.append(
-          "Query MongoDB with ",
-          APP.el("span", { className: "text-gradient", textContent: "Native SQL" }),
-          ".",
-          document.createElement("br"),
-          "Zero Node.js. Single Binary."
+          APP.el("span", { className: "hero-title-main" },
+            "Query MongoDB with ",
+            APP.el("span", { className: "text-gradient hero-nowrap", textContent: "Native SQL" })
+          ),
+          APP.el("span", { className: "hero-tagline" },
+            "Zero Node.js",
+            APP.el("span", { className: "hero-dot", "aria-hidden": "true", textContent: "·" }),
+            "Single Binary"
+          )
         );
       }
     }
