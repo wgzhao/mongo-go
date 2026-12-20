@@ -319,16 +319,20 @@ func TestCompleterSQLKeywordsCollectionsAndFields(t *testing.T) {
 	f.fields["app\x00users"] = []string{"name", "age", "address.city"}
 	c := newTestCompleter(f, nil)
 
-	// SQL keywords match case-insensitively and complete to uppercase.
+	// SQL keywords match case-insensitively and follow the typed prefix case.
 	got, length := completeSuffixes(t, c, "sel")
-	if length != 3 || !reflect.DeepEqual(got, []string{"ECT "}) {
+	if length != 3 || !reflect.DeepEqual(got, []string{"ect "}) {
 		t.Fatalf("sel completion = %v len=%d", got, length)
+	}
+	got, length = completeSuffixes(t, c, "SEL")
+	if length != 3 || !reflect.DeepEqual(got, []string{"ECT "}) {
+		t.Fatalf("SEL completion = %v len=%d", got, length)
 	}
 	got, length = completeSuffixes(t, c, "select * from users wh")
 	if length != 2 {
 		t.Fatalf("clause length = %d", length)
 	}
-	assertContainsAll(t, got, "ERE ")
+	assertContainsAll(t, got, "ere ")
 
 	got, length = completeSuffixes(t, c, "select * from us")
 	if length != 2 || !reflect.DeepEqual(got, []string{"ers"}) {
@@ -393,9 +397,10 @@ func TestCompleterSQLShowsUppercaseKeywordsAndQuoting(t *testing.T) {
 		want []string
 	}{
 		{"SELECT * FROM users ORD", []string{"ER BY "}},
-		{"SELECT * FROM orders, un", []string{"NEST("}},
-		{"SELECT cas", []string{"E WHEN "}},
-		{"INSERT INTO users (_id) VALUES (1) ON con", []string{"FLICT ("}},
+		{"SELECT * FROM orders, un", []string{"nest("}},
+		{"SELECT cas", []string{"e when "}},
+		{"INSERT INTO users (_id) VALUES (1) ON con", []string{"flict ("}},
+		{"Se", []string{"lect "}},
 	} {
 		got, _ := completeSuffixes(t, c, tc.line)
 		assertContainsAll(t, got, tc.want...)

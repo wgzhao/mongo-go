@@ -492,6 +492,23 @@ func matchCandidates(candidates []string, matchPrefix string, caseInsensitive bo
 	return finishItems(items, len(prefixRunes))
 }
 
+// sqlKeywordCase formats cand to match the case of matchPrefix: lowercase when
+// matchPrefix contains letters and its last letter is lowercase (e.g. "se" ->
+// "select "), uppercase otherwise (e.g. "SE" -> "SELECT ", "" -> "SELECT ").
+func sqlKeywordCase(cand, matchPrefix string) string {
+	var hasLetter, lastLower bool
+	for _, r := range matchPrefix {
+		if unicode.IsLetter(r) {
+			hasLetter = true
+			lastLower = unicode.IsLower(r)
+		}
+	}
+	if hasLetter && lastLower {
+		return strings.ToLower(cand)
+	}
+	return strings.ToUpper(cand)
+}
+
 func matchSQLKeywords(candidates []string, matchPrefix string) ([][]rune, int) {
 	items := make([]completionItem, 0, len(candidates))
 	prefixRunes := []rune(matchPrefix)
@@ -501,7 +518,8 @@ func matchSQLKeywords(candidates []string, matchPrefix string) ([][]rune, int) {
 		if !strings.HasPrefix(strings.ToLower(cand), lowerPrefix) {
 			continue
 		}
-		candRunes := []rune(upper)
+		cased := sqlKeywordCase(cand, matchPrefix)
+		candRunes := []rune(cased)
 		if len(prefixRunes) > len(candRunes) {
 			continue
 		}
@@ -511,7 +529,7 @@ func matchSQLKeywords(candidates []string, matchPrefix string) ([][]rune, int) {
 			rank = 0
 		}
 		items = append(items, completionItem{
-			display: upper,
+			display: cased,
 			suffix:  suffix,
 			sortKey: upper,
 			rank:    rank,
