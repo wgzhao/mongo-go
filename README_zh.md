@@ -41,7 +41,7 @@
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
 - **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE` 及 `EXPLAIN`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
-  - Shell 快捷命令：`show dbs/databases/collections/tables/users/roles/profile/log`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help`、`exit`/`quit`。
+  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help`、`exit`/`quit`。
   - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
@@ -208,6 +208,16 @@ UPDATE users SET role = 'admin' WHERE _id = ObjectId('656565656565656565656565')
 -- 安全保护：不带 WHERE 的 UPDATE / DELETE 默认拦截，全表操作需显式指定 WHERE 1 = 1
 DELETE FROM users WHERE age < 18;
 EXPLAIN DELETE FROM users WHERE 1 = 1;
+
+-- 集合字段画像（DESCRIBE / DESC / \d）与索引查看（SHOW INDEXES）
+-- 默认采样 100 条（显式 LIMIT 合法范围 1-10000）：当集合文档数 M <= N 时全量扫描，
+-- 当 M > N 时使用 $sample 随机抽样。最多展开两层嵌套（a -> a.b -> a.b.c），示例值截断至 80 字符，
+-- 最多展示 200 个字段。json/csv/tsv 或任意 \out 文件重定向时，采样元信息统一输出到 stderr，保持纯数据导出。
+DESCRIBE users;
+DESC orders LIMIT 500;
+\d users 200;
+SHOW INDEXES FROM users;
+SHOW INDEXES ON orders;
 
 -- 切换 SQL 输出格式（table / json / csv / tsv / markdown / vertical，支持 md / v 别名）与文件导出
 \format csv

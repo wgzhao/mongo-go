@@ -34,6 +34,7 @@ type collCacheKey struct {
 
 type Engine struct {
 	session       *client.Session
+	inspect       InspectBackend
 	vm            *goja.Runtime
 	formatter     *output.Formatter // immutable caller-provided console formatter
 	outFormatter  *output.Formatter // active output formatter (swapped during \out redirection)
@@ -314,7 +315,7 @@ func (e *Engine) Eval(input string) (bool, error) {
 			if sawSQL && sql.IsSQLCommentOrBlank(stmt) {
 				continue
 			}
-			if sql.IsSQLQuery(stmt) {
+			if sql.IsSQLQuery(stmt) || IsDescribeCommand(stmt) || IsShowIndexesCommand(stmt) {
 				sawSQL = true
 			}
 			exit, err := e.evalSingle(stmt)
@@ -411,9 +412,13 @@ func (e *Engine) EvalFile(path string) error {
 	content := string(data)
 	lowerPath := strings.ToLower(path)
 	isSQLFile := strings.HasSuffix(lowerPath, ".sql")
-	if !isSQLFile && !strings.HasSuffix(lowerPath, ".js") && sql.IsSQLQuery(content) {
+	if !isSQLFile && !strings.HasSuffix(lowerPath, ".js") {
 		if stmts := sql.SplitStatements(content); len(stmts) > 0 {
-			if _, perr := sql.ParseStmt(stmts[0]); perr == nil {
+			if sql.IsSQLQuery(stmts[0]) {
+				if _, perr := sql.ParseStmt(stmts[0]); perr == nil {
+					isSQLFile = true
+				}
+			} else if IsDescribeCommand(stmts[0]) || IsShowIndexesCommand(stmts[0]) {
 				isSQLFile = true
 			}
 		}

@@ -46,7 +46,7 @@ func IsShellWordCommand(word string) bool {
 // IsShellBackslashCommand reports whether cmd (case-insensitive) is a built-in backslash meta-command.
 func IsShellBackslashCommand(cmd string) bool {
 	switch strings.ToLower(cmd) {
-	case "\\format", "\\sql", "\\timing", "\\limit", "\\out", "\\o":
+	case "\\format", "\\sql", "\\timing", "\\limit", "\\out", "\\o", "\\d":
 		return true
 	}
 	return false
@@ -54,6 +54,9 @@ func IsShellBackslashCommand(cmd string) bool {
 
 func isShellCommand(stmt string) bool {
 	if sql.IsSQLQuery(stmt) {
+		return true
+	}
+	if IsDescribeCommand(stmt) || IsShowIndexesCommand(stmt) {
 		return true
 	}
 	clean := strings.TrimRight(strings.TrimSpace(stmt), "; ")

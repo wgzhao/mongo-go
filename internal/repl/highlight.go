@@ -131,6 +131,10 @@ func repaintOnInsertListener(line []rune, pos int, key rune) ([]rune, int, bool)
 
 type lineLexerState struct {
 	inSQL           bool
+	inDescribe      bool
+	describeSawColl bool
+	inShowIndexes   bool
+	showIdxStage    int // 0: expecting INDEX(ES), 1: expecting FROM/ON or coll, 2: expecting coll/done
 	atStmtStart     bool
 	afterDot        bool
 	prevAllowsRegex bool
@@ -210,15 +214,19 @@ func highlightLine(line []rune, state highlightState) []rune {
 			continue
 		}
 
-		// Shell backslash commands at start of statement (\format, \limit, \timing, \out, \o, \sql).
+		// Shell backslash commands at start of statement (\format, \limit, \timing, \out, \o, \sql, \d).
 		if st.atStmtStart && r == '\\' {
 			start := i
 			i++
 			for i < n && (unicode.IsLetter(line[i]) || unicode.IsDigit(line[i]) || line[i] == '_') {
 				i++
 			}
-			if engine.IsShellBackslashCommand(string(line[start:i])) {
+			cmdTok := string(line[start:i])
+			if engine.IsShellBackslashCommand(cmdTok) {
 				out = appendColored(out, ansiCyanRunes, line[start:i])
+				if strings.EqualFold(cmdTok, "\\d") {
+					st.inDescribe = true
+				}
 			} else {
 				out = append(out, line[start:i]...)
 			}
@@ -228,10 +236,16 @@ func highlightLine(line []rune, state highlightState) []rune {
 
 		// String literals: '...', "...", and JS template literals `...`.
 		if r == '\'' || r == '"' || r == '`' {
-			end := scanStringLiteral(line, i+1, r, st.inSQL)
-			// In SQL mode, double quotes and backticks denote quoted identifiers, not strings.
-			if st.inSQL && (r == '"' || r == '`') {
+			end := scanStringLiteral(line, i+1, r, st.inSQL || st.inDescribe || st.inShowIndexes)
+			// In SQL / DESCRIBE / SHOW INDEXES mode, double quotes and backticks denote quoted identifiers, not strings.
+			if (st.inSQL || st.inDescribe || st.inShowIndexes) && (r == '"' || r == '`') {
 				out = append(out, line[i:end]...)
+				if st.inDescribe {
+					st.describeSawColl = true
+				}
+				if st.inShowIndexes {
+					st.showIdxStage = 2
+				}
 			} else {
 				out = appendColored(out, ansiGreenRunes, line[i:end])
 			}
@@ -277,10 +291,42 @@ func highlightLine(line []rune, state highlightState) []rune {
 				case sql.IsSQLQuery(string(line[start:])):
 					st.inSQL = true
 					color = ansiCyanRunes
+				case engine.IsDescribeCommandStart(string(line[start:])):
+					st.inDescribe = true
+					color = ansiCyanRunes
 				case engine.IsShellWordCommand(word) && (i >= n || line[i] != '.'):
 					color = ansiCyanRunes
+					if strings.EqualFold(word, "show") {
+						st.inShowIndexes = true
+						st.showIdxStage = 0
+					}
 				default:
 					color, nextAllowsRegex = classifyJSIdent(word, false)
+				}
+			} else if st.inDescribe {
+				if !st.describeSawColl {
+					st.describeSawColl = true
+				} else if !st.afterDot {
+					upper := strings.ToUpper(word)
+					if upper == "LIMIT" || upper == "SAMPLE" {
+						color = ansiCyanRunes
+					}
+				}
+			} else if st.inShowIndexes {
+				upper := strings.ToUpper(word)
+				switch st.showIdxStage {
+				case 0:
+					if upper == "INDEXES" || upper == "INDEX" {
+						color = ansiCyanRunes
+						st.showIdxStage = 1
+					} else {
+						st.inShowIndexes = false
+					}
+				case 1:
+					if upper == "FROM" || upper == "ON" {
+						color = ansiCyanRunes
+					}
+					st.showIdxStage = 2
 				}
 			} else if st.inSQL {
 				if !st.afterDot {

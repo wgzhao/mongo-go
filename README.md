@@ -41,7 +41,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
 - **Embedded JavaScript Engine**: Powered by `github.com/dop251/goja` with `db.<collection>` dynamic proxies, supporting native JS expressions, variables, regex literals (`/pattern/i`), and chained cursors.
 - **Built-in SQL-Like Query Engine**: Run `SELECT`, `WITH` CTEs, subqueries, `UNNEST`, `CASE WHEN` & scalar functions, `INSERT` / `ON CONFLICT` UPSERT, `UPDATE`, `DELETE`, and `EXPLAIN` directly in the shell—with `table`, `json`, `csv`, `tsv`, `markdown`, and `vertical` (MySQL `\G` style) output formats (`\format`), file export (`\out`), and execution timing (`\timing`).
 - **Familiar `mongosh` Experience**:
-  - Shell commands: `show dbs`, `show collections`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help`, `exit`/`quit`.
+  - Shell commands: `show dbs`, `show collections`, `show indexes [from|on] <coll>`, `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help`, `exit`/`quit`.
   - BSON helpers: `ObjectId()`, `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
   - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
 - **Interactive REPL**: Powered by `github.com/ergochat/readline` with real-time JS/SQL/shell syntax highlighting, persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
@@ -209,7 +209,18 @@ UPDATE users SET role = 'admin' WHERE _id = ObjectId('656565656565656565656565')
 DELETE FROM users WHERE age < 18;
 EXPLAIN DELETE FROM users WHERE 1 = 1;
 
--- Switch SQL result output format (table, json, csv, tsv, markdown/md)
+-- Inspect collection schema (DESCRIBE / DESC / \d) & indexes (SHOW INDEXES)
+-- Default sample limit is 100 (allowed range: 1-10000). Performs a full scan when
+-- total docs M <= N, or uses MongoDB $sample when M > N. Expands up to 2 nested
+-- levels (a -> a.b -> a.b.c), truncates example values to 80 chars, and caps display
+-- at 200 fields. Sampling metadata goes to stderr for json/csv/tsv and any \out export.
+DESCRIBE users;
+DESC orders LIMIT 500;
+\d users 200;
+SHOW INDEXES FROM users;
+SHOW INDEXES ON orders;
+
+-- Switch SQL result output format (table, json, csv, tsv, markdown/md, vertical/v)
 \format csv
 \out users.csv
 SELECT name, dept FROM users ORDER BY _id;
