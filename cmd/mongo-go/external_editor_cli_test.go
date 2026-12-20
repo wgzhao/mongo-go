@@ -96,12 +96,18 @@ func TestExternalEditorHelpAndDocs(t *testing.T) {
 	root := filepath.Join("..", "..")
 	docs := map[string][]string{
 		"README.md": {
-			`\e`, "External Editor", "VISUAL", "EDITOR", "vi", "notepad",
+			`\e`, "VISUAL", "EDITOR", "docs/guides/en/repl-efficiency.md",
+		},
+		"README_zh.md": {
+			`\e`, "VISUAL", "EDITOR", "docs/guides/zh/repl-efficiency.md",
+		},
+		"docs/guides/en/repl-efficiency.md": {
+			`\e`, "External editor", "VISUAL", "EDITOR", "vi", "notepad",
 			"0600", "1 MiB", "1048576", "mongo-go-edit-", "--readonly", "--dry-run", `\out`,
 			"non-TTY", "--eval", "--shell", "Ctrl-C", "os.CreateTemp", "quotes",
 			"status N; nothing executed", "history", `\watch`, "deleted", "whitespace", "--wait",
 		},
-		"README_zh.md": {
+		"docs/guides/zh/repl-efficiency.md": {
 			`\e`, "外部编辑器", "VISUAL", "EDITOR", "vi", "notepad",
 			"0600", "1 MiB", "1048576", "mongo-go-edit-", "--readonly", "--dry-run", `\out`,
 			"非 TTY", "--eval", "--shell", "Ctrl-C", "os.CreateTemp", "引号",

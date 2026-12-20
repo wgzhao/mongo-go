@@ -188,6 +188,12 @@ hint: see the SQL support matrix (docs/sql-support.md / help("sql")) (暂不支�
 | 无 `FROM` 的 `SELECT` | 查询集合，或在 Shell 执行 JS 表达式/常量 |
 | `RETURNING`、`MERGE`、表值函数、两表 `CROSS JOIN` | DML 返回对象、`ON CONFLICT`/`EXISTS`、`LEFT JOIN` 或 JS 聚合 |
 
+### 字段画像与索引查看（`DESCRIBE` / `SHOW INDEXES`）
+
+- **`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`**：默认采样 `100` 条（显式 `LIMIT` 合法范围 `1-10000`）。集合总数来自 MongoDB `EstimatedDocumentCount`（估算值）：当估算 `M <= N` 时最多读取 `N+1` 条以确认是否耗尽（仅确认耗尽时标注 `(full scan)` 与精确总数；若实际存在 `N+1` 条，则只分析前 `N` 条并标注 `(partial scan)`，且 `~M` 不低于 `N`）；当 `M > N` 时使用 `$sample(size=N)` 并标注 `(random sample)`，估算总数统一显示为 `~M`。最多展开两层嵌套（`a -> a.b -> a.b.c`），示例值截断至 80 字符，最多展示 200 个字段；`json`/`csv`/`tsv` 或任意 `\out` 导出时采样元信息统一输出到 stderr。
+- **独立 `desc` 标识符**：裸 `desc`/`DESCRIBE` 语句（仅含尾随分号/空白/注释）会识别为缺少集合名的语法错误并给出行列号与修复提示；`desc = 1`、`desc()`、`desc.x`、`var desc = 1`、`print(desc)`、`db.desc.find()` 等表达式仍按 JS 执行。
+- **`SHOW INDEXES [FROM|ON] <coll>`**：不存在的集合报错 `Collection "<db>.<coll>" not found.`（退出码 `1`，与 `DESCRIBE` 一致），存在但无索引时输出友好空结果（退出码 `0`）。JSON 输出保持列类型一致（`unique`/`sparse`/`hidden` 为布尔值，`v`/`expireAfterSeconds` 为数字或 `null`，`partialFilterExpression` 为 JSON 对象或 `null`）。
+
 写保护提示：无 `WHERE` 或 `WHERE` 为恒真（`TRUE`、`1`、`1=1` 及其 AND 组合）的 `UPDATE`/`DELETE` 会被判为破坏性操作；非 REPL 运行请加 `--yes` 或用 `--dry-run` 预览（输出 `matched: N` 估算），REPL 中默认弹出确认（`--yes` 可跳过）。`--readonly` 拦截全部写入。
 
 ## 常见错误与排查

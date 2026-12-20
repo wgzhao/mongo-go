@@ -147,13 +147,19 @@ func TestHistoryHelpAndDocumentation(t *testing.T) {
 	root := filepath.Join("..", "..")
 	docs := map[string][]string{
 		"README.md": {
+			"~/.mongo-go_history", "MONGO_GO_HISTORY", "--no-history", `\history`, "docs/guides/en/repl-efficiency.md",
+		},
+		"README_zh.md": {
+			"~/.mongo-go_history", "MONGO_GO_HISTORY", "--no-history", `\history`, "docs/guides/zh/repl-efficiency.md",
+		},
+		"docs/guides/en/repl-efficiency.md": {
 			"~/.mongo-go_history", "~/.mongo_go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
 			"Legacy migration", "migrated", "never overwritten",
 			"--no-history", `\history [n]`, `\history clear`, "***", "?password=", "--password", "-p",
 			"O_APPEND", "fsync", "lock", "consecutive duplicate", "corrupt", "64 KiB", "one-time warning",
 			"non-TTY", "--eval", "--shell", "watch", "pager",
 		},
-		"README_zh.md": {
+		"docs/guides/zh/repl-efficiency.md": {
 			"~/.mongo-go_history", "~/.mongo_go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
 			"旧路径迁移", "绝不覆盖", "MONGO_GO_HISTORY",
 			"--no-history", `\history [n]`, `\history clear`, "***", "?password=", "--password", "-p",
