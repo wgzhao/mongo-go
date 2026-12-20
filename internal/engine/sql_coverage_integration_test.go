@@ -236,21 +236,34 @@ func TestIntegrationSQLCoverageConditionsNullsLikAndThreeValuedLogic(t *testing.
 		t.Fatalf("NOT BETWEEN NULL bound rows = %v", vals)
 	}
 
-	// NOT / NOT (a AND b) / NOT (a OR b) three-valued behavior compared with manual $expr pipeline.
+	// NOT / NOT (a AND b) / NOT (a OR b) three-valued behavior compared with
+	// hand-written Mongo $expr filters that spell out SQL NULL handling.
+	// Under three-valued logic:
+	//   NOT (A AND B) is TRUE iff A is FALSE or B is FALSE, i.e. (a exists,
+	//   non-null, != 1) OR (b exists, non-null, != 1).
+	//   NOT (A OR B)  is TRUE iff both A and B are FALSE.
+	nonNullNotEq := func(field string, v any) bson.D {
+		src := "$" + field
+		return bson.D{{Key: "$and", Value: bson.A{
+			bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: src}}, "missing"}}},
+			bson.D{{Key: "$ne", Value: bson.A{src, nil}}},
+			bson.D{{Key: "$ne", Value: bson.A{src, v}}},
+		}}}
+	}
 	for _, tc := range []struct {
 		sql        string
 		manualExpr bson.D
 	}{
 		{`SELECT _id FROM cov_logic WHERE NOT (a = 1 AND b = 1) ORDER BY _id`,
-			bson.D{{Key: "$expr", Value: bson.D{{Key: "$not", Value: bson.A{bson.D{{Key: "$and", Value: bson.A{
-				bson.D{{Key: "$eq", Value: bson.A{"$a", 1}}},
-				bson.D{{Key: "$eq", Value: bson.A{"$b", 1}}},
-			}}}}}}}}},
+			bson.D{{Key: "$expr", Value: bson.D{{Key: "$or", Value: bson.A{
+				nonNullNotEq("a", 1),
+				nonNullNotEq("b", 1),
+			}}}}}},
 		{`SELECT _id FROM cov_logic WHERE NOT (a = 1 OR b = 1) ORDER BY _id`,
-			bson.D{{Key: "$expr", Value: bson.D{{Key: "$not", Value: bson.A{bson.D{{Key: "$or", Value: bson.A{
-				bson.D{{Key: "$eq", Value: bson.A{"$a", 1}}},
-				bson.D{{Key: "$eq", Value: bson.A{"$b", 1}}},
-			}}}}}}}}},
+			bson.D{{Key: "$expr", Value: bson.D{{Key: "$and", Value: bson.A{
+				nonNullNotEq("a", 1),
+				nonNullNotEq("b", 1),
+			}}}}}},
 	} {
 		got := evalSQLJSONRows(t, eng, buf, tc.sql)
 		if vals := rowValues(got, "_id"); strings.Join(vals, ",") != "5" {
@@ -546,8 +559,17 @@ func TestIntegrationSQLCoverageEntryPoints(t *testing.T) {
 		t.Fatalf("EXPLAIN ANALYZE expected rows, got %#v", obj)
 	}
 	stages := stageList(t, obj)
-	if !containsStage(stages, "$group") {
-		t.Fatalf("EXPLAIN ANALYZE plan stages missing $group: %v", stages)
+	// MongoDB 7 reports the classic pipeline stage "$group"; MongoDB 8 SBE can
+	// report the equivalent uppercase "GROUP" stage name.
+	hasGroup := false
+	for _, st := range stages {
+		if strings.Contains(strings.ToLower(st), "group") {
+			hasGroup = true
+			break
+		}
+	}
+	if !hasGroup {
+		t.Fatalf("EXPLAIN ANALYZE plan stages missing group stage: %v", stages)
 	}
 	buf.Reset()
 	if _, err := eng.Eval(`\format table`); err != nil {
