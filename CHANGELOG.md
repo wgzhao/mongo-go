@@ -64,6 +64,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Single-line `db.auth("u","p",{ mechanism: ... })` (options-object third argument) and `.auth(` calls split across lines are not redacted; string-mechanism `db.auth("u","p","SCRAM-SHA-256")` is redacted.
 - A standalone JS variable/line named `desc` is parsed as the `DESC` command and reports a missing-collection error (confirmed trade-off; use another variable name or `DESCRIBE <coll>`).
 - Empty-filter `findOneAndDelete`/`findOneAndUpdate`/`findOneAndReplace` prompt for confirmation; `$merge` does not prompt; `$out` does prompt.
+- No rollback on refusal: only `--dry-run` guarantees zero changes for the entire run. A refused operation makes no change itself, but statements already executed earlier in the same run are not rolled back.
+- Confirmation only happens in the interactive REPL. `-f`, `--eval`, positional scripts, stdin, and pipes always use non-REPL rules (destructive operations require `--yes`) even when stdin is a terminal; in non-interactive JS runs, catching `SecurityError` in `try/catch` still leaves the process exit code at `3`.
 - `--readonly` is client-side allowlist interception (including recursive `explain`/`aggregate`/`mapReduce` classification) and cannot replace server-side read-only credentials; `mapReduce` is read-only only for `out: {inline: <truthy>}` with no other keys, while string `out` (including `"inline"`) is treated as a write.
 
 ### Testing

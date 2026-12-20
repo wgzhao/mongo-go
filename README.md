@@ -276,7 +276,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--host` | Server hostname to connect to | `localhost` |
 | `--port` | Server port to connect to | `27017` |
 | `-u, --username` | Username for authentication | |
-| `-p, --password` | Password (`-p <value>` / `--password=<value>` explicit; bare `-p` prompts; falls back to `MONGO_GO_PASSWORD`) | |
+| `-p, --password` | Password (`-p <value>` / `--password=<value>` explicit; bare `-p` prompts interactively, and on non-TTY exits 1 without falling back to `MONGO_GO_PASSWORD`; when no password source is specified, falls back to `MONGO_GO_PASSWORD`) | |
 | `--authenticationDatabase` | Authentication database (`authSource`) | `admin` (when `-u` is set) |
 | `--authenticationMechanism` | Auth mechanism (`SCRAM-SHA-256`, `SCRAM-SHA-1`, `X509`, etc.) | |
 | `--directConnection` | Force direct connection to a single host | `true` for single-host seeds |

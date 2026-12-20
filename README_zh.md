@@ -270,7 +270,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--host` | MongoDB 服务器地址 | `localhost` |
 | `--port` | MongoDB 端口 | `27017` |
 | `-u, --username` | 认证用户名 | |
-| `-p, --password` | 认证密码（`-p <值>` / `--password=<值>` 显式指定；裸 `-p` 交互提示；未指定时回退 `MONGO_GO_PASSWORD`） | |
+| `-p, --password` | 认证密码（`-p <值>` / `--password=<值>` 显式指定；裸 `-p` 交互提示，非 TTY 下直接退出码 1 且不回退 `MONGO_GO_PASSWORD`；未指定密码来源时回退 `MONGO_GO_PASSWORD`） | |
 | `--authenticationDatabase` | 认证库（`authSource`） | 指定 `-u` 时默认 `admin` |
 | `--authenticationMechanism` | 认证机制（`SCRAM-SHA-256`、`SCRAM-SHA-1`、`X509` 等） | |
 | `--directConnection` | 强制直连单节点 | 单节点 seed 时默认 `true` |

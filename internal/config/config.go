@@ -113,7 +113,7 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	fs.StringVar(&opts.Host, "host", opts.Host, "Server to connect to")
 	fs.IntVar(&opts.Port, "port", opts.Port, "Port to connect to")
 	fs.StringVarP(&opts.Username, "username", "u", "", "Username for authentication")
-	fs.StringVarP(&opts.Password, "password", "p", "", "Password for authentication (omit value to prompt; falls back to MONGO_GO_PASSWORD)")
+	fs.StringVarP(&opts.Password, "password", "p", "", "Password for authentication (omit value to prompt; bare -p on non-TTY exits 1 and does NOT fall back to MONGO_GO_PASSWORD)")
 	fs.Lookup("password").NoOptDefVal = "__PROMPT__"
 	fs.StringVar(&opts.AuthDB, "authenticationDatabase", "", "User source database for authentication")
 	fs.StringVar(&opts.AuthMech, "authenticationMechanism", "", "Authentication mechanism (SCRAM-SHA-256, SCRAM-SHA-1, X509, etc.)")
