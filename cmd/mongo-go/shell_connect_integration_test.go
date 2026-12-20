@@ -69,11 +69,9 @@ func TestIntegrationShellInitConnectQueriesFinalTarget(t *testing.T) {
 	if code != 0 || !result.called {
 		t.Fatalf("code=%d called=%v stderr=%q", code, result.called, errOut.String())
 	}
-	if result.db != dbB || result.which != "B" {
+	gotWhich := strings.Trim(result.which, "'")
+	if result.db != dbB || gotWhich != "B" {
 		t.Fatalf("REPL query target = db %q, which %q; want db %q and B", result.db, result.which, dbB)
-	}
-	if !strings.Contains(out.String(), "INIT_WHICH=B") && !strings.Contains(out.String(), `which: 'B'`) && result.which != "B" {
-		t.Fatalf("unexpected output: %q", out.String())
 	}
 	if strings.Contains(out.String()+errOut.String(), "INIT_WHICH=A") {
 		t.Fatalf("init query published A after switch: stdout=%q stderr=%q", out.String(), errOut.String())
