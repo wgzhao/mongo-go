@@ -24,7 +24,9 @@ func newNoDBCompletionEngine(t *testing.T) *Engine {
 	}
 	t.Cleanup(func() { _ = sess.Close(context.Background()) })
 	var buf bytes.Buffer
-	return New(sess, output.New(&buf, "", false))
+	eng := New(sess, output.New(&buf, "", false))
+	eng.SetInteractive(true)
+	return eng
 }
 
 func TestCompletionJSVariablesTracksDeclarations(t *testing.T) {

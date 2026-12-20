@@ -101,7 +101,7 @@ func (e *Engine) handleSQLAt(query string, baseLine, baseCol int) error {
 				if effectiveMaxRows > 0 {
 					pipeline = append(append([]bson.D(nil), plan.Pipeline...), bson.D{{Key: "$limit", Value: effectiveMaxRows + 1}})
 				}
-				mc, err = coll.Aggregate(ctx, pipeline)
+				mc, err = coll.Aggregate(ctx, pipeline, options.Aggregate().SetAllowDiskUse(true))
 				if err != nil {
 					return err
 				}

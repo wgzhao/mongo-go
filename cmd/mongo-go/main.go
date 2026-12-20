@@ -535,6 +535,7 @@ func runSessionIOWithHints(
 		Yes:      opts.Yes,
 	})
 	eng.SetInteractive(!nonInteractive)
+	eng.SetTrackJSVars(enterREPL)
 	eng.SetREPL(false)
 	if opts.MaxRowsSet {
 		eng.SetMaxRows(opts.MaxRows)

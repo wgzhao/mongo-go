@@ -730,6 +730,7 @@ func TestCompleterEvalFileAndLoadVariables(t *testing.T) {
 	var out bytes.Buffer
 	sess, eng := newHistoryRunFixture(t, &out)
 	defer sess.Close(context.Background())
+	eng.SetTrackJSVars(true)
 	dir := t.TempDir()
 	file1 := dir + "/init.js"
 	if err := os.WriteFile(file1, []byte("let alpha = 1; const beta = 2; var gamma = 3; function delta() {}"), 0600); err != nil {

@@ -212,6 +212,18 @@ func nonNilArg(call goja.FunctionCall, idx int) bool {
 func (w *collectionWrapper) getName() string     { return w.collName }
 func (w *collectionWrapper) getFullName() string { return w.dbName + "." + w.collName }
 
+func (w *collectionWrapper) checkReadFilter(method string, call goja.FunctionCall, filter bson.D) {
+	if !w.eng.policy.ReadOnly || len(filter) == 0 {
+		return
+	}
+	if _, err := w.guardOp(method, call, func(op *WriteOp) {
+		op.Filter = filter
+		op.FilterProvided = true
+	}); err != nil {
+		panic(w.eng.vm.NewGoError(err))
+	}
+}
+
 func (w *collectionWrapper) find(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
 	w.ensureCurrent()
@@ -228,6 +240,7 @@ func (w *collectionWrapper) find(call goja.FunctionCall) goja.Value {
 	} else {
 		filter = bson.D{}
 	}
+	w.checkReadFilter("find", call, filter)
 	if len(call.Arguments) >= 2 {
 		proj, err = bsonconv.JSToDoc(vm, call.Arguments[1])
 		if err != nil {
@@ -239,7 +252,6 @@ func (w *collectionWrapper) find(call goja.FunctionCall) goja.Value {
 
 func (w *collectionWrapper) findOne(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
-	coll := w.getColl()
 	filter := bson.D{}
 	findOpts := options.FindOne()
 	if len(call.Arguments) >= 1 {
@@ -249,6 +261,8 @@ func (w *collectionWrapper) findOne(call goja.FunctionCall) goja.Value {
 			panic(vm.NewTypeError("findOne filter: %v", err))
 		}
 	}
+	w.checkReadFilter("findOne", call, filter)
+	coll := w.getColl()
 	if len(call.Arguments) >= 2 {
 		proj, err := bsonconv.JSToDoc(vm, call.Arguments[1])
 		if err != nil {
@@ -874,7 +888,6 @@ func (w *collectionWrapper) bulkWrite(call goja.FunctionCall) goja.Value {
 
 func (w *collectionWrapper) countDocuments(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
-	coll := w.getColl()
 	filter := bson.D{}
 	if len(call.Arguments) >= 1 {
 		var err error
@@ -883,6 +896,8 @@ func (w *collectionWrapper) countDocuments(call goja.FunctionCall) goja.Value {
 			panic(vm.NewTypeError("countDocuments filter: %v", err))
 		}
 	}
+	w.checkReadFilter("countDocuments", call, filter)
+	coll := w.getColl()
 	ctx, cancel := w.eng.session.OpContext()
 	defer cancel()
 	n, err := coll.CountDocuments(ctx, filter)
@@ -909,7 +924,6 @@ func (w *collectionWrapper) distinct(call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError("distinct requires a field name"))
 	}
-	coll := w.getColl()
 	field := call.Arguments[0].String()
 	filter := bson.D{}
 	if len(call.Arguments) >= 2 {
@@ -919,6 +933,8 @@ func (w *collectionWrapper) distinct(call goja.FunctionCall) goja.Value {
 			panic(vm.NewTypeError("distinct filter: %v", err))
 		}
 	}
+	w.checkReadFilter("distinct", call, filter)
+	coll := w.getColl()
 	ctx, cancel := w.eng.session.OpContext()
 	defer cancel()
 	var vals []any

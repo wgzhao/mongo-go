@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -24,6 +25,10 @@ const (
 	// DefaultPagerWidth is the fallback terminal width used to decide
 	// whether a wide table needs the pager.
 	DefaultPagerWidth = 80
+	// DefaultPagerStreamThreshold is the maximum number of bytes buffered in
+	// memory before a streaming pager spawns the external pager process and
+	// forwards subsequent writes directly to its stdin.
+	DefaultPagerStreamThreshold = 64 * 1024
 )
 
 // PagerRunner runs command with data as its standard input. stdout/stderr are
@@ -54,9 +59,10 @@ type Pager struct {
 	height int
 	width  int
 
-	runner    PagerRunner
-	runnerSet bool
-	ctxRunner PagerContextRunner
+	runner       PagerRunner
+	runnerSet    bool
+	ctxRunner    PagerContextRunner
+	ctxRunnerSet bool
 }
 
 // NewPager constructs a Pager honoring PAGER, LINES, and COLUMNS.
@@ -129,6 +135,7 @@ func (p *Pager) SetRunner(r PagerRunner) {
 func (p *Pager) SetContextRunner(r PagerContextRunner) {
 	if r != nil {
 		p.ctxRunner = r
+		p.ctxRunnerSet = true
 	}
 }
 
@@ -212,6 +219,18 @@ func (p *Pager) Describe() string {
 	return fmt.Sprintf("%s (command: %s)", state, cmd)
 }
 
+func (p *Pager) effectiveDimensions() (height, width int) {
+	height = p.height
+	if height <= 0 {
+		height = DefaultPagerHeight
+	}
+	width = p.width
+	if width <= 0 {
+		width = DefaultPagerWidth
+	}
+	return height, width
+}
+
 // ShouldPage decides whether data is long or wide enough to need a pager.
 func (p *Pager) ShouldPage(data []byte) bool {
 	if len(data) == 0 {
@@ -220,36 +239,296 @@ func (p *Pager) ShouldPage(data []byte) bool {
 	if p.always {
 		return true
 	}
-	lines, maxWidth := outputMetrics(data)
-	height := p.height
-	if height <= 0 {
-		height = DefaultPagerHeight
+	height, width := p.effectiveDimensions()
+	return shouldPageBytes(data, height, width)
+}
+
+// shouldPageBytes scans data in-place without allocating a [][]byte split or
+// copying lines to strings, short-circuiting as soon as the line-count or
+// wide-line threshold is exceeded.
+func shouldPageBytes(data []byte, height, width int) bool {
+	if len(data) == 0 {
+		return false
 	}
-	width := p.width
-	if width <= 0 {
-		width = DefaultPagerWidth
+	lines := 0
+	hasWideLine := false
+	rest := data
+	for len(rest) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(rest, '\n'); idx >= 0 {
+			line = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			line = rest
+			rest = nil
+		}
+		lines++
+		if lines > height {
+			return true
+		}
+		if !hasWideLine && visibleWidthBytes(line) > width {
+			hasWideLine = true
+		}
+		if hasWideLine && lines > 1 {
+			return true
+		}
 	}
-	if lines > height {
-		return true
-	}
-	// Wide tables (at least a header and a row) benefit from horizontal paging.
-	return lines > 1 && maxWidth > width
+	return false
 }
 
 func outputMetrics(data []byte) (lines, maxWidth int) {
 	if len(data) == 0 {
 		return 0, 0
 	}
-	lines = bytes.Count(data, []byte("\n"))
-	if data[len(data)-1] != '\n' {
+	rest := data
+	for len(rest) > 0 {
+		var line []byte
+		if idx := bytes.IndexByte(rest, '\n'); idx >= 0 {
+			line = rest[:idx]
+			rest = rest[idx+1:]
+		} else {
+			line = rest
+			rest = nil
+		}
 		lines++
-	}
-	for _, line := range bytes.Split(data, []byte("\n")) {
-		if w := visibleWidth(string(line)); w > maxWidth {
+		if w := visibleWidthBytes(line); w > maxWidth {
 			maxWidth = w
 		}
 	}
 	return lines, maxWidth
+}
+
+// visibleWidthBytes computes terminal display width on a byte slice while
+// ignoring ANSI CSI escape sequences, avoiding string allocation.
+func visibleWidthBytes(b []byte) int {
+	w := 0
+	for i := 0; i < len(b); {
+		if b[i] == '\x1b' && i+1 < len(b) && b[i+1] == '[' {
+			i += 2
+			for i < len(b) && !(b[i] >= 0x40 && b[i] <= 0x7E) {
+				i++
+			}
+			if i < len(b) {
+				i++
+			}
+			continue
+		}
+		r, size := utf8.DecodeRune(b[i:])
+		i += size
+		if isWideRune(r) {
+			w += 2
+		} else {
+			w++
+		}
+	}
+	return w
+}
+
+// PagerStream is a threshold-based streaming io.Writer for Pager. It buffers
+// only up to the paging threshold (terminal height, wide-line threshold, or
+// DefaultPagerStreamThreshold bytes) before spawning the external pager
+// process and streaming all subsequent writes directly to its stdin. When a
+// custom test runner is installed, it buffers and delegates to PageContext so
+// test hooks see the full payload.
+type PagerStream struct {
+	pager  *Pager
+	ctx    context.Context
+	stdout io.Writer
+	stderr io.Writer
+
+	buf              bytes.Buffer
+	thresholdBytes   int
+	completedLines   int
+	curLineStart     int
+	hasWideLine      bool
+	height           int
+	width            int
+	canStreamDirect  bool
+	streaming        bool
+	directMode       bool
+	pagerStdinClosed bool
+
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+}
+
+// NewStream creates a PagerStream bound to ctx and the target stdout/stderr.
+func (p *Pager) NewStream(ctx context.Context, stdout, stderr io.Writer) *PagerStream {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	height, width := p.effectiveDimensions()
+	return &PagerStream{
+		pager:           p,
+		ctx:             ctx,
+		stdout:          stdout,
+		stderr:          stderr,
+		thresholdBytes:  DefaultPagerStreamThreshold,
+		height:          height,
+		width:           width,
+		canStreamDirect: !p.runnerSet && !p.ctxRunnerSet,
+	}
+}
+
+// Write appends data to the pre-buffer or streams it directly to the active
+// pager process (or stdout in direct fallback mode).
+func (s *PagerStream) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if s.streaming {
+		if s.pagerStdinClosed {
+			return len(p), nil
+		}
+		if err := writeAll(s.stdin, p); err != nil {
+			// A pager such as less exits early on "q", closing its stdin pipe.
+			s.pagerStdinClosed = true
+		}
+		return len(p), nil
+	}
+	if s.directMode {
+		if err := writeAll(s.stdout, p); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+
+	_, _ = s.buf.Write(p)
+	if !s.canStreamDirect {
+		return len(p), nil
+	}
+
+	if s.exceededThreshold() {
+		s.startStreaming()
+	}
+	return len(p), nil
+}
+
+func (s *PagerStream) exceededThreshold() bool {
+	if s.pager.always {
+		return true
+	}
+	if s.buf.Len() > s.thresholdBytes {
+		return true
+	}
+	data := s.buf.Bytes()
+	for s.curLineStart < len(data) {
+		idx := bytes.IndexByte(data[s.curLineStart:], '\n')
+		if idx < 0 {
+			break
+		}
+		line := data[s.curLineStart : s.curLineStart+idx]
+		s.curLineStart += idx + 1
+		s.completedLines++
+		if !s.hasWideLine && visibleWidthBytes(line) > s.width {
+			s.hasWideLine = true
+		}
+	}
+	totalLines := s.completedLines
+	if s.curLineStart < len(data) {
+		totalLines++
+	}
+	if totalLines > s.height {
+		return true
+	}
+	if totalLines > 1 {
+		if s.hasWideLine {
+			return true
+		}
+		if s.curLineStart < len(data) && visibleWidthBytes(data[s.curLineStart:]) > s.width {
+			s.hasWideLine = true
+			return true
+		}
+	}
+	return false
+}
+
+func (s *PagerStream) startStreaming() {
+	parts, err := SplitPagerCommand(s.pager.command)
+	if err != nil || len(parts) == 0 {
+		s.fallbackDirect()
+		return
+	}
+	cmd := exec.CommandContext(s.ctx, parts[0], parts[1:]...)
+	cmd.Stdout = s.stdout
+	if s.stderr != nil {
+		cmd.Stderr = s.stderr
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		s.fallbackDirect()
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		s.fallbackDirect()
+		return
+	}
+	s.cmd = cmd
+	s.stdin = stdin
+	s.streaming = true
+
+	if s.buf.Len() > 0 {
+		if err := writeAll(s.stdin, s.buf.Bytes()); err != nil {
+			s.pagerStdinClosed = true
+		}
+		s.buf = bytes.Buffer{}
+	}
+}
+
+func (s *PagerStream) fallbackDirect() {
+	s.directMode = true
+	if s.buf.Len() > 0 {
+		_ = writeAll(s.stdout, s.buf.Bytes())
+		s.buf = bytes.Buffer{}
+	}
+}
+
+// Close flushes any remaining buffered output through PageContext or waits for
+// the already-spawned streaming pager process to exit.
+func (s *PagerStream) Close(ctx context.Context) error {
+	if ctx == nil {
+		ctx = s.ctx
+	}
+	if s.streaming {
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
+		waitErr := s.cmd.Wait()
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		if waitErr != nil {
+			return waitErr
+		}
+		return nil
+	}
+	if s.directMode {
+		return nil
+	}
+	data := s.buf.Bytes()
+	if len(data) == 0 {
+		return nil
+	}
+	return s.pager.PageContext(ctx, data, s.stdout, s.stderr)
+}
+
+// FlushDirect writes any pre-buffered output directly to stdout without
+// invoking the pager (used when paging is disabled mid-command, e.g. \pset off
+// or \out). If streaming already started, it finishes the active pager cleanly.
+func (s *PagerStream) FlushDirect() error {
+	if s.streaming {
+		return s.Close(s.ctx)
+	}
+	if s.directMode {
+		return nil
+	}
+	data := s.buf.Bytes()
+	if len(data) == 0 {
+		return nil
+	}
+	err := writeAll(s.stdout, data)
+	s.buf = bytes.Buffer{}
+	return err
 }
 
 // Page writes data directly when it fits, otherwise through the configured
