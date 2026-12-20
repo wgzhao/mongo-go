@@ -101,15 +101,8 @@ func run() int {
 		eng.SetSlowThreshold(opts.SlowQuery)
 	}
 
-	for _, expr := range opts.Eval {
-		exit, err := eng.Eval(expr)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-			return 1
-		}
-		if exit {
-			return eng.ExitCode()
-		}
+	if code, done := evalExprsTo(eng, opts.Eval, os.Stderr); done {
+		return code
 	}
 
 	if len(opts.Files) > 0 {
@@ -145,6 +138,20 @@ func isTerminal(f *os.File) bool {
 		return false
 	}
 	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func evalExprsTo(eng *engine.Engine, exprs []string, stderr io.Writer) (int, bool) {
+	for _, expr := range exprs {
+		exit, err := eng.Eval(expr)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: %v\n", err)
+			return 1, true
+		}
+		if exit {
+			return eng.ExitCode(), true
+		}
+	}
+	return 0, false
 }
 
 func evalFilesTo(eng *engine.Engine, files []string, stderr io.Writer) (int, bool) {

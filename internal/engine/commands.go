@@ -19,6 +19,18 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 	if sql.IsSQLQuery(line) {
 		return true, e.handleSQL(line)
 	}
+	if cmd, matched, err := parseDescribeCommand(line); matched {
+		if err != nil {
+			return true, err
+		}
+		return true, e.handleDescribe(cmd)
+	}
+	if collName, matched, err := parseShowIndexesCommand(line); matched {
+		if err != nil {
+			return true, err
+		}
+		return true, e.handleShowIndexes(collName)
+	}
 	clean := strings.TrimRight(line, "; ")
 	fields := strings.Fields(clean)
 	if len(fields) == 0 {
@@ -71,7 +83,7 @@ func (e *Engine) handleShellCommand(line string) (bool, error) {
 		return true, nil
 	case "show":
 		if len(fields) < 2 {
-			return true, fmt.Errorf("usage: show <dbs|databases|collections|tables|users|roles|profile|log>")
+			return true, fmt.Errorf("usage: show <dbs|databases|collections|tables|indexes|users|roles|profile|log>")
 		}
 		arg := ""
 		if len(fields) >= 3 {
@@ -286,6 +298,8 @@ func (e *Engine) printHelp() {
   show dbs / show databases    Show database names and sizes
   use <db>                     Switch current database
   show collections / tables    Show collections in current database
+  show indexes [from|on] <c>   Show indexes on a collection (columns: name, key, unique, sparse, expireAfterSeconds, partialFilterExpression, v, hidden)
+  DESCRIBE / DESC / \d <c> [LIMIT n]  Profile collection schema (default n=100, range 1-10000; uses EstimatedDocumentCount estimate: full scan if M<=n else $sample; summary shows ~M for estimates; max 2 nested levels, 80-char examples, max 200 fields)
   show users / roles           Show users or roles in current database
   show profile                 Show 5 most recent system.profile entries
   show log [global|rs]         Show recent server log entries

@@ -46,7 +46,7 @@ func IsShellWordCommand(word string) bool {
 // IsShellBackslashCommand reports whether cmd (case-insensitive) is a built-in backslash meta-command.
 func IsShellBackslashCommand(cmd string) bool {
 	switch strings.ToLower(cmd) {
-	case "\\format", "\\sql", "\\timing", "\\limit", "\\out", "\\o":
+	case "\\format", "\\sql", "\\timing", "\\limit", "\\out", "\\o", "\\d":
 		return true
 	}
 	return false
@@ -54,6 +54,15 @@ func IsShellBackslashCommand(cmd string) bool {
 
 func isShellCommand(stmt string) bool {
 	if sql.IsSQLQuery(stmt) {
+		return true
+	}
+	if IsDescribeCommand(stmt) {
+		// Bare `desc`/`describe` statements are treated as DESCRIBE usage errors
+		// when executed as their own statement, but must not force splitting of
+		// mixed JS lines such as `var desc = 1; desc` (which should stay JS).
+		return !isBareDescribeMissingArg(stmt)
+	}
+	if IsShowIndexesCommand(stmt) {
 		return true
 	}
 	clean := strings.TrimRight(strings.TrimSpace(stmt), "; ")

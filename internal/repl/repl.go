@@ -29,18 +29,21 @@ type completer struct {
 
 var (
 	topCommands = []string{
-		"show dbs", "show databases", "show collections", "show tables",
+		"show dbs", "show databases", "show collections", "show tables", "show indexes from ",
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
 		"\\format table", "\\format json", "\\format csv", "\\format tsv", "\\format markdown", "\\format vertical",
-		"\\limit ", "\\timing", "\\out ", "\\sql",
+		"\\limit ", "\\timing", "\\out ", "\\sql", "\\d ",
 		"db.", "rs.", "sh.",
 	}
 	sqlTopCommands = []string{
 		"SELECT ", "WITH ", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "EXPLAIN ",
 	}
+	inspectTopCommands = []string{
+		"DESCRIBE ", "DESC ",
+	}
 	showTargets = []string{
-		"dbs", "databases", "collections", "tables", "users", "roles", "profile", "log",
+		"dbs", "databases", "collections", "tables", "indexes", "users", "roles", "profile", "log",
 	}
 	formatTargets     = []string{"table", "json", "csv", "tsv", "markdown", "md", "vertical", "v"}
 	timingTargets     = []string{"on", "off"}
@@ -93,9 +96,17 @@ func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
 		return matchCandidates(c.provider.DatabaseNames(), rest, false)
 	}
 
-	// Case-insensitive "show <target>"
+	// Case-insensitive "show <target>" (including "show indexes [from|on] <coll>")
 	if rest, ok := trimKeywordPrefix(trimmedLeft, "show"); ok {
+		if results, length, handled := c.completeShowIndexes(rest); handled {
+			return results, length
+		}
 		return matchCandidates(showTargets, rest, true)
+	}
+
+	// Case-insensitive "DESCRIBE <coll> [LIMIT n]", "DESC <coll> [LIMIT n]", "\d <coll> [n]"
+	if results, length, handled := c.completeDescribe(trimmedLeft); handled {
+		return results, length
 	}
 
 	// Case-insensitive "\format <mode>"
@@ -132,11 +143,87 @@ func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
 		return results, length
 	}
 
-	// Top-level commands: exact prefix match for shell/JS commands + case-insensitive SQL verbs
+	// Top-level commands: exact prefix match for shell/JS commands + case-insensitive SQL/inspect verbs
 	results, _ := matchCandidates(topCommands, trimmedLeft, false)
 	sqlResults, _ := matchCandidates(sqlTopCommands, trimmedLeft, true)
+	inspectResults, _ := matchCandidates(inspectTopCommands, trimmedLeft, true)
 	results = append(results, sqlResults...)
+	results = append(results, inspectResults...)
 	return results, len([]rune(trimmedLeft))
+}
+
+func (c *completer) completeShowIndexes(afterShow string) ([][]rune, int, bool) {
+	var rest string
+	if r, ok := trimKeywordPrefix(afterShow, "indexes"); ok {
+		rest = r
+	} else if r, ok := trimKeywordPrefix(afterShow, "index"); ok {
+		rest = r
+	} else {
+		return nil, 0, false
+	}
+
+	if collPart, ok := trimKeywordPrefix(rest, "from"); ok {
+		res, length := matchCandidates(c.provider.CollectionNames(), collPart, false)
+		return res, length, true
+	}
+	if collPart, ok := trimKeywordPrefix(rest, "on"); ok {
+		res, length := matchCandidates(c.provider.CollectionNames(), collPart, false)
+		return res, length, true
+	}
+
+	// Offer FROM / ON keywords alongside direct collection names.
+	kwRes, length := matchCandidates([]string{"FROM ", "ON "}, rest, true)
+	collRes, _ := matchCandidates(c.provider.CollectionNames(), rest, false)
+	return append(kwRes, collRes...), length, true
+}
+
+func (c *completer) completeDescribe(trimmedLeft string) ([][]rune, int, bool) {
+	var (
+		rest    string
+		matched bool
+	)
+	for _, kw := range []string{"describe", "desc", "\\d"} {
+		if r, ok := trimKeywordPrefix(trimmedLeft, kw); ok {
+			rest = r
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return nil, 0, false
+	}
+	if rest != "" {
+		r, _ := utf8.DecodeRuneInString(rest)
+		if !(r == '_' || r == '`' || r == '"' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
+			return nil, 0, false
+		}
+	}
+
+	lastRune, _ := utf8.DecodeLastRuneInString(trimmedLeft)
+	endsWithSpace := unicode.IsSpace(lastRune)
+	fields := strings.Fields(rest)
+
+	// Still completing collection name (e.g. "DESC ", "DESC us", "\d o").
+	if len(fields) == 0 || (len(fields) == 1 && !endsWithSpace) {
+		curWord := ""
+		if len(fields) == 1 {
+			curWord = fields[0]
+		}
+		res, length := matchCandidates(c.provider.CollectionNames(), curWord, false)
+		return res, length, true
+	}
+
+	// After collection name + space (e.g. "DESC users ", "DESCRIBE users li"): complete LIMIT.
+	if (len(fields) == 1 && endsWithSpace) || (len(fields) == 2 && !endsWithSpace) {
+		curWord := ""
+		if len(fields) == 2 {
+			curWord = fields[1]
+		}
+		res, length := matchCandidates([]string{"LIMIT "}, curWord, true)
+		return res, length, true
+	}
+
+	return nil, 0, true
 }
 
 // currentStatementPrefix returns the substring after the last unquoted semicolon
