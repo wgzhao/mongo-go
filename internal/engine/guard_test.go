@@ -773,3 +773,257 @@ func TestGuardDryRunRedactsPasswordsInSummary(t *testing.T) {
 		t.Fatalf("dry-run runCommand preview leaked password: %q", errOut.String())
 	}
 }
+
+func TestWriteGuardMapReduceOutClassificationStrict(t *testing.T) {
+	g := NewWriteGuard()
+	check := func(name string, out any, want OpCategory) {
+		t.Helper()
+		cmd := bson.D{
+			{Key: "mapReduce", Value: "c"},
+			{Key: "map", Value: ""},
+			{Key: "reduce", Value: ""},
+			{Key: "out", Value: out},
+		}
+		res := g.Check(WriteOp{Kind: OpKindCommand, Command: cmd, DB: "test"}, SafetyPolicy{})
+		if res.Category != want {
+			t.Errorf("%s: category = %s, want %s", name, res.Category, want)
+		}
+	}
+
+	// String out is always a target collection name, including "inline".
+	check("string inline", "inline", OpWrite)
+	check("string collection", "results", OpWrite)
+
+	// Only document out: {inline: <truthy>} with no other keys is read.
+	check("doc inline 1", bson.D{{Key: "inline", Value: 1}}, OpRead)
+	check("doc inline int32", bson.D{{Key: "inline", Value: int32(1)}}, OpRead)
+	check("doc inline float", bson.D{{Key: "inline", Value: float64(1)}}, OpRead)
+	check("doc inline true", bson.D{{Key: "inline", Value: true}}, OpRead)
+	check("bson.M inline", bson.M{"inline": int32(1)}, OpRead)
+	check("map inline", map[string]any{"inline": float64(1)}, OpRead)
+
+	// Falsy/empty/unknown forms fail closed as writes.
+	check("doc inline 0", bson.D{{Key: "inline", Value: 0}}, OpWrite)
+	check("doc inline false", bson.D{{Key: "inline", Value: false}}, OpWrite)
+	check("doc inline 0.0", bson.D{{Key: "inline", Value: float64(0)}}, OpWrite)
+	check("doc inline string", bson.D{{Key: "inline", Value: "1"}}, OpWrite)
+	check("bson.M inline 0", bson.M{"inline": 0}, OpWrite)
+	check("map inline false", map[string]any{"inline": false}, OpWrite)
+	check("empty doc", bson.D{}, OpWrite)
+	check("nil", nil, OpWrite)
+	check("array", bson.A{"inline"}, OpWrite)
+
+	// Any write-target or unknown key alongside inline fails closed.
+	check("inline + replace", bson.D{{Key: "inline", Value: 1}, {Key: "replace", Value: "x"}}, OpWrite)
+	check("inline + merge", bson.D{{Key: "inline", Value: 1}, {Key: "merge", Value: "x"}}, OpWrite)
+	check("inline + reduce", bson.D{{Key: "inline", Value: 1}, {Key: "reduce", Value: "x"}}, OpWrite)
+	check("inline + sharded", bson.D{{Key: "inline", Value: 1}, {Key: "sharded", Value: true}}, OpWrite)
+	check("inline + db", bson.D{{Key: "inline", Value: 1}, {Key: "db", Value: "x"}}, OpWrite)
+	check("inline + unknown key", bson.D{{Key: "inline", Value: 1}, {Key: "other", Value: 1}}, OpWrite)
+}
+
+func TestGuardEngineMapReduceOutForms(t *testing.T) {
+	readExprs := []string{
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:{inline:1}})`,
+		`db.c.mapReduce("function(){emit(1,1)}", "function(k,v){return 1}", {out:{inline:1}})`,
+	}
+	for _, expr := range readExprs {
+		for _, policy := range []SafetyPolicy{{ReadOnly: true}, {DryRun: true}} {
+			eng, _, _ := newGuardNoDBEngine(t, policy)
+			_, err := eng.Eval(expr)
+			if IsSecurityError(err) {
+				t.Errorf("policy %+v expr %q should pass guard as Read, got %v", policy, expr, err)
+			}
+			if err == nil || !strings.Contains(err.Error(), "not connected") {
+				t.Errorf("policy %+v expr %q expected not-connected after Read allow, got %v", policy, expr, err)
+			}
+			if eng.SecurityBlocked() {
+				t.Errorf("policy %+v expr %q unexpectedly set securityBlocked", policy, expr)
+			}
+		}
+	}
+
+	writeExprs := []string{
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:"inline"})`,
+		`db.c.mapReduce("function(){emit(1,1)}", "function(k,v){return 1}", {out:"inline"})`,
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:"results"})`,
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:{inline:0}})`,
+		`db.c.mapReduce("function(){emit(1,1)}", "function(k,v){return 1}", {out:{inline:0}})`,
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:{inline:false}})`,
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:{inline:1, replace:"x"}})`,
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:{inline:1, db:"other"}})`,
+	}
+	for _, expr := range writeExprs {
+		t.Run("readonly:"+expr, func(t *testing.T) {
+			eng, out, errOut := newGuardNoDBEngine(t, SafetyPolicy{ReadOnly: true})
+			_, err := eng.Eval(expr)
+			if err == nil || !IsSecurityError(err) || !strings.Contains(err.Error(), "write blocked by --readonly") {
+				t.Fatalf("readonly %q: expected security refusal, got %v", expr, err)
+			}
+			if out.Len() != 0 || errOut.Len() != 0 {
+				t.Fatalf("readonly %q unexpected output out=%q err=%q", expr, out.String(), errOut.String())
+			}
+			if !eng.SecurityBlocked() || eng.FinalExitCode() != 3 {
+				t.Fatalf("readonly %q expected exit 3, blocked=%v code=%d", expr, eng.SecurityBlocked(), eng.FinalExitCode())
+			}
+		})
+		t.Run("dryrun:"+expr, func(t *testing.T) {
+			eng, out, errOut := newGuardNoDBEngine(t, SafetyPolicy{DryRun: true})
+			if _, err := eng.Eval(expr); err != nil {
+				t.Fatalf("dry-run %q should preview without error, got %v", expr, err)
+			}
+			if !strings.Contains(errOut.String(), "[dry-run] NOT EXECUTED: db.test.runCommand(") &&
+				!strings.Contains(errOut.String(), "[dry-run] NOT EXECUTED: db.test.c.mapReduce(") {
+				t.Fatalf("dry-run %q missing preview: %q", expr, errOut.String())
+			}
+			if out.Len() != 0 {
+				t.Fatalf("dry-run %q stdout must be empty, got %q", expr, out.String())
+			}
+			if eng.SecurityBlocked() || !eng.DryRunPreviewed() || eng.FinalExitCode() != 4 {
+				t.Fatalf("dry-run %q expected exit 4, blocked=%v previewed=%v code=%d", expr, eng.SecurityBlocked(), eng.DryRunPreviewed(), eng.FinalExitCode())
+			}
+		})
+	}
+}
+
+func TestGuardEngineSecurityBlockedSurvivesTryCatch(t *testing.T) {
+	t.Run("readonly caught", func(t *testing.T) {
+		eng, out, _ := newGuardNoDBEngine(t, SafetyPolicy{ReadOnly: true})
+		if _, err := eng.Eval(`try{db.users.drop()}catch(e){print("caught")}`); err != nil {
+			t.Fatalf("caught throw should not return error, got %v", err)
+		}
+		if !strings.Contains(out.String(), "caught") {
+			t.Fatalf("expected catch output, got %q", out.String())
+		}
+		if !eng.SecurityBlocked() {
+			t.Fatal("expected securityBlocked=true after caught readonly refusal")
+		}
+		if code := eng.FinalExitCode(); code != 3 {
+			t.Fatalf("FinalExitCode = %d, want 3", code)
+		}
+	})
+
+	t.Run("non-repl destructive caught", func(t *testing.T) {
+		eng, out, _ := newGuardNoDBEngine(t, SafetyPolicy{})
+		if _, err := eng.Eval(`try{db.users.deleteMany({})}catch(e){print("caught")}`); err != nil {
+			t.Fatalf("caught throw should not return error, got %v", err)
+		}
+		if !strings.Contains(out.String(), "caught") {
+			t.Fatalf("expected catch output, got %q", out.String())
+		}
+		if !eng.SecurityBlocked() || eng.FinalExitCode() != 3 {
+			t.Fatalf("expected exit 3, blocked=%v code=%d", eng.SecurityBlocked(), eng.FinalExitCode())
+		}
+	})
+
+	t.Run("dryrun preview caught remains 4", func(t *testing.T) {
+		eng, _, errOut := newGuardNoDBEngine(t, SafetyPolicy{DryRun: true})
+		if _, err := eng.Eval(`try{db.users.drop()}catch(e){}`); err != nil {
+			t.Fatalf("Eval: %v", err)
+		}
+		if eng.SecurityBlocked() {
+			t.Fatal("dry-run preview must not set securityBlocked")
+		}
+		if !eng.DryRunPreviewed() || eng.FinalExitCode() != 4 {
+			t.Fatalf("expected exit 4, previewed=%v blocked=%v code=%d", eng.DryRunPreviewed(), eng.SecurityBlocked(), eng.FinalExitCode())
+		}
+		if !strings.Contains(errOut.String(), "[dry-run] NOT EXECUTED:") {
+			t.Fatalf("missing preview: %q", errOut.String())
+		}
+	})
+
+	t.Run("dryrun unknown caught returns 3", func(t *testing.T) {
+		eng, _, _ := newGuardNoDBEngine(t, SafetyPolicy{DryRun: true})
+		if _, err := eng.Eval(`try{db.runCommand({customUnknown:1})}catch(e){}`); err != nil {
+			t.Fatalf("Eval: %v", err)
+		}
+		if !eng.SecurityBlocked() {
+			t.Fatal("expected securityBlocked=true for caught unknown command under dry-run")
+		}
+		if code := eng.FinalExitCode(); code != 3 {
+			t.Fatalf("FinalExitCode = %d, want 3", code)
+		}
+	})
+
+	t.Run("explicit quit wins and reset works", func(t *testing.T) {
+		eng, _, _ := newGuardNoDBEngine(t, SafetyPolicy{ReadOnly: true})
+		if _, err := eng.Eval(`try{db.users.drop()}catch(e){}`); err != nil {
+			t.Fatalf("Eval: %v", err)
+		}
+		if code := eng.FinalExitCode(); code != 3 {
+			t.Fatalf("FinalExitCode = %d, want 3", code)
+		}
+		eng.ResetSecurityBlocked()
+		if eng.SecurityBlocked() || eng.FinalExitCode() != 0 {
+			t.Fatalf("reset failed: blocked=%v code=%d", eng.SecurityBlocked(), eng.FinalExitCode())
+		}
+		if _, err := eng.Eval(`try{db.users.drop()}catch(e){}`); err != nil {
+			t.Fatalf("Eval: %v", err)
+		}
+		if _, err := eng.Eval(`quit(5)`); err != nil {
+			t.Fatalf("quit: %v", err)
+		}
+		if code := eng.FinalExitCode(); code != 5 {
+			t.Fatalf("explicit quit(5) must win, got %d", code)
+		}
+	})
+
+	t.Run("repl exit code unchanged", func(t *testing.T) {
+		eng, _, _ := newGuardNoDBEngine(t, SafetyPolicy{ReadOnly: true, IsREPL: true})
+		if _, err := eng.Eval(`try{db.users.drop()}catch(e){}`); err != nil {
+			t.Fatalf("Eval: %v", err)
+		}
+		if !eng.SecurityBlocked() {
+			t.Fatal("expected securityBlocked state to be recorded")
+		}
+		if code := eng.FinalExitCode(); code != 0 {
+			t.Fatalf("REPL refusal must not change process exit code, got %d", code)
+		}
+	})
+}
+
+func TestGuardEngineDryRunAggregateCursorCompat(t *testing.T) {
+	t.Run("top level toArray suppressed stdout", func(t *testing.T) {
+		eng, out, errOut := newGuardNoDBEngine(t, SafetyPolicy{DryRun: true})
+		if _, err := eng.Eval(`db.users.aggregate([{$out:"bak"}]).toArray()`); err != nil {
+			t.Fatalf("aggregate $out toArray under dry-run threw: %v", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("stdout must not print fake data, got %q", out.String())
+		}
+		if !strings.Contains(errOut.String(), "[dry-run] NOT EXECUTED:") {
+			t.Fatalf("stderr missing preview: %q", errOut.String())
+		}
+		if !eng.DryRunPreviewed() || eng.FinalExitCode() != 4 {
+			t.Fatalf("expected exit 4, previewed=%v code=%d", eng.DryRunPreviewed(), eng.FinalExitCode())
+		}
+	})
+
+	t.Run("attributes and cursor methods for out and merge", func(t *testing.T) {
+		for _, stage := range []string{`{$out:"bak"}`, `{$merge:"bak"}`} {
+			eng, out, errOut := newGuardNoDBEngine(t, SafetyPolicy{DryRun: true})
+			script := `var r = db.users.aggregate([` + stage + `]);
+print(r.acknowledged === false && r.dryRun === true);
+print(r.toArray().length);
+print(r.hasNext());
+print(r.next() === null);
+var called = false; r.forEach(function(){ called = true; }); print(called);
+print(r.count());
+print(r.isClosed());
+var arr = r.sort({a:1}).limit(5).toArray(); print(arr.length);`
+			if _, err := eng.Eval(script); err != nil {
+				t.Fatalf("%s script threw: %v", stage, err)
+			}
+			want := "true\n0\nfalse\ntrue\nfalse\n0\ntrue\n0\n"
+			if out.String() != want {
+				t.Fatalf("%s stdout = %q, want %q", stage, out.String(), want)
+			}
+			if !strings.Contains(errOut.String(), "[dry-run] NOT EXECUTED:") {
+				t.Fatalf("%s missing preview: %q", stage, errOut.String())
+			}
+			if !eng.DryRunPreviewed() || eng.FinalExitCode() != 4 {
+				t.Fatalf("%s expected exit 4, previewed=%v code=%d", stage, eng.DryRunPreviewed(), eng.FinalExitCode())
+			}
+		}
+	})
+}

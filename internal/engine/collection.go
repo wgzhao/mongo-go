@@ -930,10 +930,14 @@ func (w *collectionWrapper) aggregate(call goja.FunctionCall) goja.Value {
 	if !ok {
 		panic(vm.NewTypeError("aggregate pipeline must be an array"))
 	}
-	if ok, skip := w.beginWrite("aggregate", call, func(op *WriteOp) {
+	dec, gerr := w.guardOp("aggregate", call, func(op *WriteOp) {
 		op.Pipeline = pipeline
-	}); !ok {
-		return skip
+	})
+	if gerr != nil {
+		panic(vm.NewGoError(gerr))
+	}
+	if dec != GuardAllow {
+		return w.eng.guardAggregateSkipValue(dec)
 	}
 	return newAggCursor(w.eng, w.dbName, w.collName, pipeline).toJSObject(vm)
 }

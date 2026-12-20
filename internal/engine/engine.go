@@ -64,6 +64,7 @@ type Engine struct {
 	guard           *WriteGuard
 	policy          SafetyPolicy
 	dryRunPreviewed bool
+	securityBlocked bool
 	guardSkipped    bool
 	confirmInput    io.Reader
 	confirmBuf      *bufio.Reader

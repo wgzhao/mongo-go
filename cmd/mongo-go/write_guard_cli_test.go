@@ -323,3 +323,153 @@ func TestWriteGuardCLIStdinAndFiles(t *testing.T) {
 		}
 	})
 }
+
+func TestWriteGuardCLIMapReduceOutForms(t *testing.T) {
+	writeExprs := []string{
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:"inline"})`,
+		`db.c.mapReduce("function(){emit(1,1)}", "function(k,v){return 1}", {out:"inline"})`,
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:{inline:0}})`,
+		`db.c.mapReduce("function(){emit(1,1)}", "function(k,v){return 1}", {out:{inline:0}})`,
+	}
+	for _, expr := range writeExprs {
+		t.Run("readonly:"+expr, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			eng := newCLIEngine(t, []string{"--readonly"}, &out, &errOut)
+			code, done := evalExprsTo(eng, []string{expr}, &errOut)
+			if code != 3 || !done {
+				t.Fatalf("got (%d,%v), want (3,true); stderr=%q", code, done, errOut.String())
+			}
+			if !strings.Contains(errOut.String(), "write blocked by --readonly") {
+				t.Fatalf("stderr=%q", errOut.String())
+			}
+			if out.Len() != 0 {
+				t.Fatalf("stdout=%q, want empty", out.String())
+			}
+		})
+		t.Run("dryrun:"+expr, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			eng := newCLIEngine(t, []string{"--dry-run"}, &out, &errOut)
+			code, done := evalExprsTo(eng, []string{expr}, &errOut)
+			if code != 0 || done {
+				t.Fatalf("got (%d,%v), want (0,false); stderr=%q", code, done, errOut.String())
+			}
+			if got := eng.FinalExitCode(); got != 4 {
+				t.Fatalf("FinalExitCode = %d, want 4; stderr=%q", got, errOut.String())
+			}
+			if !strings.Contains(errOut.String(), "[dry-run] NOT EXECUTED:") {
+				t.Fatalf("stderr=%q", errOut.String())
+			}
+		})
+	}
+
+	// Document form {inline: 1} is read-only and passes the guard in both modes.
+	readExprs := []string{
+		`db.runCommand({mapReduce:"c", map:"", reduce:"", out:{inline:1}})`,
+		`db.c.mapReduce("function(){emit(1,1)}", "function(k,v){return 1}", {out:{inline:1}})`,
+	}
+	for _, expr := range readExprs {
+		for _, flag := range []string{"--readonly", "--dry-run"} {
+			var out, errOut bytes.Buffer
+			eng := newCLIEngine(t, []string{flag}, &out, &errOut)
+			code, done := evalExprsTo(eng, []string{expr}, &errOut)
+			// Passed the guard; in --nodb mode the read then fails at connection check.
+			if code != 1 || !done {
+				t.Fatalf("%s %q: got (%d,%v), want not-connected (1,true); stderr=%q", flag, expr, code, done, errOut.String())
+			}
+			if !strings.Contains(errOut.String(), "not connected") {
+				t.Fatalf("%s %q: stderr=%q", flag, expr, errOut.String())
+			}
+			if strings.Contains(errOut.String(), "write blocked by --readonly") || strings.Contains(errOut.String(), "[dry-run] NOT EXECUTED:") {
+				t.Fatalf("%s %q: inline read must not be blocked/previewed; stderr=%q", flag, expr, errOut.String())
+			}
+		}
+	}
+}
+
+func TestWriteGuardCLITryCatchExitCodes(t *testing.T) {
+	cases := []struct {
+		name     string
+		flags    []string
+		expr     string
+		wantCode int
+		wantOut  string
+	}{
+		{
+			name:     "readonly_caught_exit3",
+			flags:    []string{"--readonly"},
+			expr:     `try{db.users.drop()}catch(e){print("caught")}`,
+			wantCode: 3,
+			wantOut:  "caught",
+		},
+		{
+			name:     "non_repl_destructive_caught_exit3",
+			flags:    nil,
+			expr:     `try{db.users.deleteMany({})}catch(e){print("caught")}`,
+			wantCode: 3,
+			wantOut:  "caught",
+		},
+		{
+			name:     "dryrun_preview_caught_exit4",
+			flags:    []string{"--dry-run"},
+			expr:     `try{db.users.drop()}catch(e){}`,
+			wantCode: 4,
+		},
+		{
+			name:     "dryrun_unknown_caught_exit3",
+			flags:    []string{"--dry-run"},
+			expr:     `try{db.runCommand({customUnknown:1})}catch(e){}`,
+			wantCode: 3,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			eng := newCLIEngine(t, tc.flags, &out, &errOut)
+			code, done := evalExprsTo(eng, []string{tc.expr}, &errOut)
+			if done {
+				t.Fatalf("caught SecurityError should not end with an uncaught error: code=%d stderr=%q", code, errOut.String())
+			}
+			if final := eng.FinalExitCode(); final != tc.wantCode {
+				t.Fatalf("FinalExitCode = %d, want %d; stderr=%q", final, tc.wantCode, errOut.String())
+			}
+			if tc.wantOut != "" && !strings.Contains(out.String(), tc.wantOut) {
+				t.Fatalf("stdout = %q, want %q", out.String(), tc.wantOut)
+			}
+		})
+	}
+}
+
+func TestWriteGuardCLIDryRunAggregateCursorCompat(t *testing.T) {
+	var out, errOut bytes.Buffer
+	eng := newCLIEngine(t, []string{"--dry-run"}, &out, &errOut)
+	expr := `db.users.aggregate([{$out:"bak"}]).toArray()`
+	code, done := evalExprsTo(eng, []string{expr}, &errOut)
+	if done {
+		t.Fatalf("aggregate $out toArray under --dry-run returned uncaught error: code=%d stderr=%q", code, errOut.String())
+	}
+	if final := eng.FinalExitCode(); final != 4 {
+		t.Fatalf("FinalExitCode = %d, want 4; stderr=%q", final, errOut.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("stdout must stay empty, got %q", out.String())
+	}
+	if !strings.Contains(errOut.String(), "[dry-run] NOT EXECUTED:") {
+		t.Fatalf("stderr missing preview: %q", errOut.String())
+	}
+
+	var out2, errOut2 bytes.Buffer
+	eng2 := newCLIEngine(t, []string{"--dry-run"}, &out2, &errOut2)
+	script := `var res = db.users.aggregate([{$merge:"bak"}]);
+print(res.acknowledged === false && res.dryRun === true);
+print(res.toArray().length);
+print(res.hasNext());`
+	if _, err := eng2.Eval(script); err != nil {
+		t.Fatalf("script threw: %v", err)
+	}
+	if got := strings.TrimSpace(out2.String()); got != "true\n0\nfalse" {
+		t.Fatalf("stdout = %q", got)
+	}
+	if final := eng2.FinalExitCode(); final != 4 {
+		t.Fatalf("FinalExitCode = %d, want 4", final)
+	}
+}

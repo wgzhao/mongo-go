@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strings"
 
@@ -398,24 +399,95 @@ func mapToDoc(m bson.M) bson.D {
 	return doc
 }
 
+func isTruthyInline(v any) bool {
+	switch x := v.(type) {
+	case bool:
+		return x
+	case int:
+		return x != 0
+	case int8:
+		return x != 0
+	case int16:
+		return x != 0
+	case int32:
+		return x != 0
+	case int64:
+		return x != 0
+	case uint:
+		return x != 0
+	case uint8:
+		return x != 0
+	case uint16:
+		return x != 0
+	case uint32:
+		return x != 0
+	case uint64:
+		return x != 0
+	case float32:
+		return x != 0 && !math.IsNaN(float64(x))
+	case float64:
+		return x != 0 && !math.IsNaN(x)
+	default:
+		// Fail closed: anything that is not a truthy number/bool is not a
+		// valid inline output marker.
+		return false
+	}
+}
+
+// classifyMapReduceOut only treats the document form out: {inline: <truthy>}
+// (with no other keys such as replace/merge/reduce/sharded/db) as read-only.
+// A string out value is always a target collection name on the server — even
+// out: "inline" writes to a collection named "inline" — so it is OpWrite.
 func classifyMapReduceOut(out any) OpCategory {
+	classifyEntries := func(keys []string, vals []any) OpCategory {
+		if len(keys) == 0 {
+			return OpWrite
+		}
+		inlineTruthy := false
+		for i, k := range keys {
+			if !strings.EqualFold(k, "inline") {
+				// Any other key (replace/merge/reduce/sharded/db/unknown)
+				// could direct output to a write target: fail closed.
+				return OpWrite
+			}
+			if !isTruthyInline(vals[i]) {
+				return OpWrite
+			}
+			inlineTruthy = true
+		}
+		if inlineTruthy {
+			return OpRead
+		}
+		return OpWrite
+	}
 	switch v := out.(type) {
 	case bson.D:
-		if _, ok := commandField(v, "inline"); ok {
-			return OpRead
+		keys := make([]string, len(v))
+		vals := make([]any, len(v))
+		for i, kv := range v {
+			keys[i] = kv.Key
+			vals[i] = kv.Value
 		}
-		return OpWrite
+		return classifyEntries(keys, vals)
 	case bson.M:
-		if _, ok := v["inline"]; ok {
-			return OpRead
+		keys := make([]string, 0, len(v))
+		vals := make([]any, 0, len(v))
+		for k, val := range v {
+			keys = append(keys, k)
+			vals = append(vals, val)
 		}
-		return OpWrite
-	case string:
-		if v == "inline" {
-			return OpRead
+		return classifyEntries(keys, vals)
+	case map[string]any:
+		keys := make([]string, 0, len(v))
+		vals := make([]any, 0, len(v))
+		for k, val := range v {
+			keys = append(keys, k)
+			vals = append(vals, val)
 		}
-		return OpWrite
+		return classifyEntries(keys, vals)
 	default:
+		// Strings (including "inline"), arrays, nil, and unknown types all
+		// fail closed as writes.
 		return OpWrite
 	}
 }
@@ -819,10 +891,26 @@ func (e *Engine) FinalExitCode() int {
 	if e.exitReq {
 		return e.exitCode
 	}
+	if e.securityBlocked && !e.policy.IsREPL {
+		return 3
+	}
 	if e.dryRunPreviewed {
 		return 4
 	}
 	return 0
+}
+
+// SecurityBlocked reports whether any WriteGuard refusal (readonly, unknown
+// command under dry-run, or non-REPL destructive without --yes) occurred
+// during this session, even if a JS try/catch swallowed the SecurityError.
+func (e *Engine) SecurityBlocked() bool {
+	return e.securityBlocked
+}
+
+// ResetSecurityBlocked clears the recorded security refusal state (useful for
+// tests or callers starting a new logical run).
+func (e *Engine) ResetSecurityBlocked() {
+	e.securityBlocked = false
 }
 
 func (e *Engine) readConfirmLine() string {
@@ -851,6 +939,7 @@ func (e *Engine) checkWrite(op WriteOp) (GuardDecision, error) {
 	case GuardAllow:
 		return GuardAllow, nil
 	case GuardBlockedReadOnly, GuardBlockedUnknown, GuardNeedsYes:
+		e.securityBlocked = true
 		return GuardBlockedReadOnly, &SecurityError{Msg: res.Reason}
 	case GuardDryRunPreview:
 		w := e.errWriter()
@@ -893,6 +982,66 @@ func (e *Engine) guardSkipValue(dec GuardDecision) goja.Value {
 		})
 	}
 	return goja.Undefined()
+}
+
+// guardAggregateSkipValue is the JS value returned when a terminal-write
+// aggregation ($out/$merge) is skipped by --dry-run or cancelled in the REPL.
+// It keeps the {acknowledged:false, dryRun:true} marker used by other writes
+// and also implements common cursor methods so scripts such as
+// aggregate([{$out:"bak"}]).toArray() continue without a TypeError.
+func (e *Engine) guardAggregateSkipValue(dec GuardDecision) goja.Value {
+	e.guardSkipped = true
+	var doc bson.D
+	switch dec {
+	case GuardDryRunPreview:
+		doc = bson.D{
+			{Key: "acknowledged", Value: false},
+			{Key: "dryRun", Value: true},
+		}
+	case GuardCancelled:
+		doc = bson.D{
+			{Key: "acknowledged", Value: false},
+			{Key: "cancelled", Value: true},
+		}
+	default:
+		return goja.Undefined()
+	}
+	val := bsonconv.BSONToJS(e.vm, doc)
+	obj, ok := val.(*goja.Object)
+	if !ok {
+		return val
+	}
+	vm := e.vm
+	_ = obj.Set("toArray", func(goja.FunctionCall) goja.Value {
+		return vm.ToValue([]any{})
+	})
+	_ = obj.Set("hasNext", func(goja.FunctionCall) goja.Value {
+		return vm.ToValue(false)
+	})
+	_ = obj.Set("next", func(goja.FunctionCall) goja.Value {
+		return goja.Null()
+	})
+	_ = obj.Set("forEach", func(goja.FunctionCall) goja.Value {
+		return goja.Undefined()
+	})
+	_ = obj.Set("count", func(goja.FunctionCall) goja.Value {
+		return vm.ToValue(int64(0))
+	})
+	_ = obj.Set("close", func(goja.FunctionCall) goja.Value {
+		return goja.Undefined()
+	})
+	_ = obj.Set("isClosed", func(goja.FunctionCall) goja.Value {
+		return vm.ToValue(true)
+	})
+	for _, method := range []string{
+		"sort", "limit", "skip", "projection", "batchSize", "hint", "comment",
+		"maxTimeMS", "pretty",
+	} {
+		_ = obj.Set(method, func(goja.FunctionCall) goja.Value {
+			return obj
+		})
+	}
+	return obj
 }
 
 // extractGoError unwraps a goja.Exception created with vm.NewGoError so that
