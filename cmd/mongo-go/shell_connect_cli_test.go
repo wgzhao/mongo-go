@@ -629,13 +629,18 @@ func TestShellConnectHelpAndDocumentation(t *testing.T) {
 	root := filepath.Join("..", "..")
 	docs := map[string][]string{
 		"README.md": {
-			"Switching Connections in Init Scripts", "Final connection", "Banner and prompt",
-			"Previous query cleared", "Leftover `\\out` closed", "--readonly", "--dry-run",
-			"MONGO_GO_HISTORY", "Completion",
+			"--shell", `\connect`, "docs/guides/en/init-automation.md",
 		},
 		"README_zh.md": {
-			"初始化脚本中切换连接", "最终连接", "banner", "上一条查询", "关闭遗留 `\\out`",
-			"--readonly", "--dry-run", "MONGO_GO_HISTORY", "Tab 补全",
+			"--shell", `\connect`, "docs/guides/zh/init-automation.md",
+		},
+		"docs/guides/en/init-automation.md": {
+			`\connect`, "last successful", "previous-query", "Leftover `\\out`",
+			"--readonly", "--dry-run", "MONGO_GO_HISTORY",
+		},
+		"docs/guides/zh/init-automation.md": {
+			`\connect`, "最后一次成功", "上一条查询", `遗留`,
+			"--readonly", "--dry-run", "MONGO_GO_HISTORY",
 		},
 		"CHANGELOG.md": {
 			"Combined Experience", "init", "banner", "previous-query",

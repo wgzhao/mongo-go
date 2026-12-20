@@ -188,6 +188,12 @@ hint: see the SQL support matrix (docs/sql-support.md / help("sql")) (暂不支�
 | `SELECT` without `FROM` | Query a collection, or run a JS expression/constant in the shell |
 | `RETURNING`, `MERGE`, table-valued functions, `CROSS JOIN` of two tables | DML result objects, `ON CONFLICT`/`EXISTS`, `LEFT JOIN`, or JS aggregation |
 
+### Schema & index inspection (`DESCRIBE` / `SHOW INDEXES`)
+
+- **`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`**: default sample limit is `100` (allowed range `1-10000`). The document total comes from MongoDB `EstimatedDocumentCount`: when estimated `M <= N`, up to `N+1` docs are read to verify exhaustion (exhausted scans are labeled `(full scan)` with an exact total; otherwise only the first `N` are analyzed and labeled `(partial scan)` with `~M >= N`); when `M > N`, MongoDB `$sample` with size `N` is used and labeled `(random sample)` with estimated total `~M`. Expands up to 2 nested levels (`a -> a.b -> a.b.c`), truncates examples to 80 chars, and caps display at 200 fields. Sampling metadata goes to stderr for `json`/`csv`/`tsv` and any `\out` export.
+- **Standalone `desc` identifier**: a bare `desc` statement (trailing `;`/whitespace/comment only) is parsed as `DESC` and reports a missing-collection syntax error; JS expressions such as `desc = 1`, `desc()`, `desc.x`, `var desc = 1`, `print(desc)`, and `db.desc.find()` keep executing as JS.
+- **`SHOW INDEXES [FROM|ON] <coll>`**: nonexistent collections return `Collection "<db>.<coll>" not found.` (exit `1`), matching `DESCRIBE`; an existing collection with no indexes returns a friendly empty result (exit `0`). JSON output uses consistent column types (`unique`/`sparse`/`hidden` booleans, `v`/`expireAfterSeconds` numbers or `null`, `partialFilterExpression` JSON object or `null`).
+
 Write safety note: `UPDATE`/`DELETE` without `WHERE` or with a tautological `WHERE` (`TRUE`, `1`, `1=1`, and AND combinations) are classified as destructive; in non-REPL runs pass `--yes` or use `--dry-run` to preview (`matched: N` estimate), and in the REPL confirm unless `--yes` is set. `--readonly` blocks all writes.
 
 ## Common Errors & Troubleshooting

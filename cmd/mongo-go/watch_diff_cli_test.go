@@ -111,12 +111,20 @@ func TestWatchDiffHelpAndDocsCoverage(t *testing.T) {
 	docs := map[string][]string{
 		"README.md": {
 			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
+			"docs/guides/en/watch.md",
+		},
+		"README_zh.md": {
+			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
+			"docs/guides/zh/watch.md",
+		},
+		"docs/guides/en/watch.md": {
+			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
 			"--diff", "--no-diff", "--diff-only", "auto", "table", "vertical",
 			"Added X, Changed Y, Removed Z", "No changes.", "diff disabled: result too large",
 			"10,000", "8 MiB", "removed", "green", "yellow", "mutually exclusive",
-			"non-TTY", "--no-color", "NO_COLOR", "json/csv/tsv/markdown",
+			"non-TTY", "--no-color", "NO_COLOR", "`json`/`csv`/`tsv`/`markdown`",
 		},
-		"README_zh.md": {
+		"docs/guides/zh/watch.md": {
 			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
 			"--diff", "--no-diff", "--diff-only", "auto", "table", "vertical",
 			"Added X, Changed Y, Removed Z", "No changes.", "diff disabled: result too large",

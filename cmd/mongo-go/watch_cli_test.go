@@ -319,11 +319,17 @@ func TestWatchHelpAndDocs(t *testing.T) {
 	root := filepath.Join("..", "..")
 	docs := map[string][]string{
 		"README.md": {
-			`\watch [interval] [count]`, "default `2`", "0.5", "positive integer", "explicit `count`",
-			`\watch 只重放只读查询`, "`\\format`", "`\\limit`", "`\\timing`", "`\\out`", "pager", "[watch]", "JSON",
+			`\watch`, "docs/guides/en/watch.md",
 		},
 		"README_zh.md": {
-			`\watch [interval] [count]`, "默认 `2`", "0.5", "正整数", "显式", "`count`",
+			`\watch`, "docs/guides/zh/watch.md",
+		},
+		"docs/guides/en/watch.md": {
+			`\watch`, "default `2`", "0.5", "positive integer", "explicit `count`",
+			`\watch 只重放只读查询`, "`\\format`", "`\\limit`", "`\\timing`", "`\\out`", "pager", "[watch]", "JSON",
+		},
+		"docs/guides/zh/watch.md": {
+			`\watch`, "默认 `2`", "0.5", "正整数", "显式", "`count`",
 			`\watch 只重放只读查询`, "`\\format`", "`\\limit`", "`\\timing`", "`\\out`", "分页", "[watch]", "JSON",
 		},
 		"CHANGELOG.md": {

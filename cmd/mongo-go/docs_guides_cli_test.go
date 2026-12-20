@@ -19,6 +19,7 @@ func TestGuidesDocumentationLinksAndStructure(t *testing.T) {
 		"sql-migration.md",
 		"repl-efficiency.md",
 		"shell-completion.md",
+		"safety-and-auth.md",
 	}
 	languages := []struct {
 		dir       string
@@ -162,6 +163,8 @@ func TestGuidesDocumentationLinksAndStructure(t *testing.T) {
 		"docs/guides/zh/init-automation.md":  {"--shell", "--eval", "--readonly", "--no-history", "分号"},
 		"docs/guides/en/shell-completion.md": {"compinit", "fpath", "~/.config/fish/completions/mongo-go.fish", "bash-completion", "--nodb"},
 		"docs/guides/zh/shell-completion.md": {"compinit", "fpath", "~/.config/fish/completions/mongo-go.fish", "bash-completion", "--nodb"},
+		"docs/guides/en/safety-and-auth.md":  {"WriteGuard", "--readonly", "--dry-run", "--save-profile", "MONGO_GO_PASSWORD", "0/1/2/3/4"},
+		"docs/guides/zh/safety-and-auth.md":  {"WriteGuard", "--readonly", "--dry-run", "--save-profile", "MONGO_GO_PASSWORD", "0/1/2/3/4"},
 	}
 	for rel, wants := range checks {
 		b, err := os.ReadFile(filepath.Join(root, rel))

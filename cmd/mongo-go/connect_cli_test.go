@@ -150,13 +150,19 @@ func TestConnectDocumentationCoversAcceptance(t *testing.T) {
 	root := filepath.Join("..", "..")
 	docs := map[string][]string{
 		"README.md": {
-			`\connect`, "mongodb+srv://", "scheme", "host:port", "username", "password", "***",
+			`\connect`, "docs/guides/en/connect.md",
+		},
+		"README_zh.md": {
+			`\connect`, "docs/guides/zh/connect.md",
+		},
+		"docs/guides/en/connect.md": {
+			`\connect`, "mongodb+srv://", "scheme", "host:", "username", "password", "***",
 			"test", "idempotent", "stderr", "Ctrl-C", `\out`, "\\watch", "连接已切换/已关闭",
 			"`\\limit`", "`\\timing`", "`\\format`", "`\\pset`", "--readonly", "--dry-run", "--nodb",
 			"user:***@host", "history",
 		},
-		"README_zh.md": {
-			`\connect`, "mongodb+srv://", "scheme", "host:port", "用户名", "脱敏", "***",
+		"docs/guides/zh/connect.md": {
+			`\connect`, "mongodb+srv://", "scheme", "host:", "username", "脱敏", "***",
 			"`test`", "幂等", "stderr", "Ctrl-C", `\out`, `\watch`, "连接已切换/已关闭",
 			"`\\limit`", "`\\timing`", "`\\format`", "`\\pset`", "--readonly", "--dry-run", "--nodb",
 			"user:***@host", "历史",
