@@ -120,6 +120,37 @@ func sbeExplainRaw() bson.D {
 	}
 }
 
+func shardedExplainRaw() bson.D {
+	rs0Plan := bson.D{{Key: "stage", Value: "COLLSCAN"}}
+	rs1Plan := bson.D{
+		{Key: "stage", Value: "FETCH"},
+		{Key: "inputStage", Value: bson.D{{Key: "stage", Value: "IXSCAN"}, {Key: "indexName", Value: "age_1"}}},
+	}
+	return bson.D{
+		{Key: "queryPlanner", Value: bson.D{{Key: "winningPlan", Value: bson.D{{Key: "stage", Value: "SHARD_MERGE"}}}}},
+		{Key: "shards", Value: bson.D{
+			{Key: "rs0", Value: bson.D{
+				{Key: "queryPlanner", Value: bson.D{{Key: "winningPlan", Value: rs0Plan}}},
+				{Key: "executionStats", Value: bson.D{
+					{Key: "nReturned", Value: int32(2)},
+					{Key: "executionTimeMillis", Value: int32(5)},
+					{Key: "totalKeysExamined", Value: int32(0)},
+					{Key: "totalDocsExamined", Value: int32(10)},
+				}},
+			}},
+			{Key: "rs1", Value: bson.D{
+				{Key: "queryPlanner", Value: bson.D{{Key: "winningPlan", Value: rs1Plan}}},
+				{Key: "executionStats", Value: bson.D{
+					{Key: "nReturned", Value: int32(3)},
+					{Key: "executionTimeMillis", Value: int32(3)},
+					{Key: "totalKeysExamined", Value: int32(3)},
+					{Key: "totalDocsExamined", Value: int32(3)},
+				}},
+			}},
+		}},
+	}
+}
+
 type explainSnapshot struct {
 	NReturned         int64    `json:"nReturned"`
 	TotalDocsExamined int64    `json:"totalDocsExamined"`
@@ -217,6 +248,24 @@ func TestExtractExplainAnalyzeSnapshots(t *testing.T) {
 }`,
 		},
 		{
+			name:         "sharded_stats_summed",
+			raw:          shardedExplainRaw(),
+			filterFields: nil,
+			want: `{
+  "nReturned": 5,
+  "totalDocsExamined": 13,
+  "totalKeysExamined": 3,
+  "indexUsed": "age_1",
+  "planStages": [
+    "SHARD_MERGE",
+    "COLLSCAN",
+    "FETCH",
+    "IXSCAN"
+  ],
+  "advice": ""
+}`,
+		},
+		{
 			name: "empty_result_collscan_without_filter_fields_has_no_advice",
 			raw: bson.D{
 				{Key: "queryPlanner", Value: bson.D{{Key: "winningPlan", Value: bson.D{{Key: "stage", Value: "COLLSCAN"}}}}},
@@ -246,6 +295,9 @@ func TestExtractExplainAnalyzeSnapshots(t *testing.T) {
 			got := extractExplainAnalyze(tc.raw, tc.filterFields)
 			if got.ExecutionTimeMillis < 0 {
 				t.Fatalf("executionTimeMillis must be non-negative, got %d", got.ExecutionTimeMillis)
+			}
+			if tc.name == "sharded_stats_summed" && got.ExecutionTimeMillis != 8 {
+				t.Fatalf("sharded executionTimeMillis = %d, want sum 8", got.ExecutionTimeMillis)
 			}
 			if snap := snapshotExplainAnalyze(got); snap != tc.want {
 				t.Fatalf("snapshot mismatch:\ngot:\n%s\nwant:\n%s", snap, tc.want)
@@ -592,5 +644,115 @@ func TestGuardClassifiesExplainExecutionStatsAsReadOnlyAndRejectsWritePipelines(
 		{Key: "cursor", Value: bson.D{}},
 	})); got != OpWrite {
 		t.Fatalf("explain aggregate $merge executionStats category = %v, want OpWrite", got)
+	}
+}
+
+func TestExplainAnalyzeLimitZeroRunsRealExplainAndReportsIndex(t *testing.T) {
+	var errOut bytes.Buffer
+	eng, out := newExplainAnalyzeNoDBEngine(t, &errOut)
+	calls := 0
+	sawLimitZero := false
+	eng.explainAnalyzeFn = func(ctx context.Context, cmd bson.D) (bson.D, error) {
+		calls++
+		if inner, ok := cmd[0].Value.(bson.D); ok {
+			for _, elem := range inner {
+				if elem.Key == "limit" {
+					if n, ok := elem.Value.(int64); ok && n == 0 {
+						sawLimitZero = true
+					}
+				}
+			}
+		}
+		if calls == 1 {
+			return findIXSCANExplainRaw(), nil
+		}
+		return aggregateLookupGroupExplainRaw(), nil
+	}
+	if _, err := eng.Eval(`\format json`); err != nil {
+		t.Fatalf("\\format json: %v", err)
+	}
+	out.Reset()
+	if _, err := eng.Eval(`EXPLAIN ANALYZE SELECT name FROM users WHERE age = 30 LIMIT 0`); err != nil {
+		t.Fatalf("find LIMIT 0: %v", err)
+	}
+	if calls != 1 || !sawLimitZero {
+		t.Fatalf("expected real explain with limit:0, calls=%d sawLimitZero=%v", calls, sawLimitZero)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &obj); err != nil {
+		t.Fatalf("find LIMIT 0 json: %v\n%s", err, out.String())
+	}
+	if obj["indexUsed"] != "age_1" {
+		t.Fatalf("LIMIT 0 indexUsed = %#v, want real plan index age_1 (not COLLSCAN)", obj["indexUsed"])
+	}
+	stages := stageListForTest(t, obj)
+	if !containsStageForTest(stages, "IXSCAN") || containsStageForTest(stages, "COLLSCAN") {
+		t.Fatalf("LIMIT 0 planStages = %v, want IXSCAN without COLLSCAN", stages)
+	}
+
+	out.Reset()
+	if _, err := eng.Eval(`EXPLAIN ANALYZE SELECT dept, COUNT(*) AS c FROM users WHERE age >= 20 GROUP BY dept LIMIT 0`); err != nil {
+		t.Fatalf("aggregate LIMIT 0: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("aggregate LIMIT 0 should run real explain, calls=%d", calls)
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &obj); err != nil {
+		t.Fatalf("aggregate LIMIT 0 json: %v\n%s", err, out.String())
+	}
+	if obj["indexUsed"] != "age_1" {
+		t.Fatalf("aggregate LIMIT 0 indexUsed = %#v, want age_1", obj["indexUsed"])
+	}
+}
+
+func stageListForTest(t *testing.T, obj map[string]any) []string {
+	t.Helper()
+	raw, ok := obj["planStages"].([]any)
+	if !ok {
+		t.Fatalf("planStages is not an array: %#v", obj["planStages"])
+	}
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		s, ok := item.(string)
+		if !ok {
+			t.Fatalf("planStages item is not a string: %#v", item)
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func containsStageForTest(stages []string, want string) bool {
+	for _, s := range stages {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}
+
+func TestExplainAnalyzeOrFilterProducesNoAdvice(t *testing.T) {
+	var errOut bytes.Buffer
+	eng, out := newExplainAnalyzeNoDBEngine(t, &errOut)
+	eng.explainAnalyzeFn = func(ctx context.Context, cmd bson.D) (bson.D, error) {
+		return findCollscanExplainRaw(), nil
+	}
+	if _, err := eng.Eval(`\format json`); err != nil {
+		t.Fatalf("\\format json: %v", err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if _, err := eng.Eval(`EXPLAIN ANALYZE SELECT name FROM users WHERE age = 30 OR name = 'x'`); err != nil {
+		t.Fatalf("Eval OR: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &obj); err != nil {
+		t.Fatalf("json: %v\n%s", err, out.String())
+	}
+	if obj["advice"] != "" {
+		t.Fatalf("OR filter should not produce a combined compound-index suggestion, got %#v", obj["advice"])
+	}
+	if strings.Contains(errOut.String(), "hint:") {
+		t.Fatalf("OR filter should not print hint to stderr: %q", errOut.String())
 	}
 }

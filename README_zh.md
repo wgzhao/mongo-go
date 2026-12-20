@@ -196,7 +196,8 @@ EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 -- nReturned、totalDocsExamined、totalKeysExamined、indexUsed（未使用索引时为 COLLSCAN）
 -- 与 planStages（IXSCAN/COLLSCAN/$lookup/$group 等）。检测到 COLLSCAN 且存在真实等值/范围
 -- 过滤条件时，会向 stderr 输出一行索引建议（如 "hint: no index used; consider creating an
--- index on: age"）；错误与警告同样走 stderr。\format json 输出包含上述固定字段与 advice
+-- index on: age"）；错误与警告同样走 stderr。建议仅针对 AND 合取的真实等值/范围过滤条件，
+-- 遇到 $or 时不会合并生成误导性的联合索引建议（advice 留空）。\format json 输出包含上述固定字段与 advice
 -- 的单个 JSON 对象；\out 导出纯数据。UPDATE/DELETE/INSERT 及含 $out/$merge 的语句会明确
 -- 报错并提示不支持。--readonly 允许执行，--dry-run 下正常执行且退出码为 0（不产生写预览）。
 EXPLAIN ANALYZE SELECT name, age FROM users WHERE age >= 25;

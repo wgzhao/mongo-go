@@ -11,6 +11,11 @@ import (
 // conditions are inspected (never projections or sorts); unsupported forms
 // such as regex, negation, $expr, or $nor yield no field suggestions.
 func filterIndexFields(filter bson.D) []string {
+	// $or branches cannot be served by one combined compound-index suggestion;
+	// avoid misleading advice and leave the candidate list empty.
+	if filterContainsOr(filter) {
+		return nil
+	}
 	var fields []string
 	seen := make(map[string]bool)
 	add := func(field string) {
@@ -43,6 +48,48 @@ func filterIndexFields(filter bson.D) []string {
 
 	walk(filter)
 	return fields
+}
+
+func filterContainsOr(v any) bool {
+	switch node := v.(type) {
+	case bson.D:
+		for _, elem := range node {
+			if elem.Key == "$or" || filterContainsOr(elem.Value) {
+				return true
+			}
+		}
+	case bson.M:
+		for k, val := range node {
+			if k == "$or" || filterContainsOr(val) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, val := range node {
+			if k == "$or" || filterContainsOr(val) {
+				return true
+			}
+		}
+	case bson.A:
+		for _, item := range node {
+			if filterContainsOr(item) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range node {
+			if filterContainsOr(item) {
+				return true
+			}
+		}
+	case []bson.D:
+		for _, item := range node {
+			if filterContainsOr(item) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func toDocList(v any) []bson.D {

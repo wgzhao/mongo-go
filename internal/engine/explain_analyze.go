@@ -169,7 +169,7 @@ func buildExplainAnalyzeCommand(plan *sql.Plan) bson.D {
 		if plan.Skip != nil {
 			inner = append(inner, bson.E{Key: "skip", Value: *plan.Skip})
 		}
-		if plan.Limit != nil && *plan.Limit > 0 {
+		if plan.Limit != nil {
 			inner = append(inner, bson.E{Key: "limit", Value: *plan.Limit})
 		}
 	}
@@ -187,25 +187,17 @@ func (e *Engine) handleSQLExplainAnalyze(stmt sql.Statement, plan *sql.Plan) err
 		return fmt.Errorf("not connected to a MongoDB server (--nodb mode)")
 	}
 
-	var result ExplainAnalyzeResult
-	if plan.Limit != nil && *plan.Limit == 0 {
-		result = ExplainAnalyzeResult{
-			IndexUsed:  "COLLSCAN",
-			PlanStages: []string{"LIMIT0"},
+	ctx, cancel := e.session.OpContext()
+	defer cancel()
+	cmd := buildExplainAnalyzeCommand(plan)
+	raw, err := e.runExplainAnalyzeCommand(ctx, cmd)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("EXPLAIN ANALYZE timed out after %s: %w", e.session.Timeout(), err)
 		}
-	} else {
-		ctx, cancel := e.session.OpContext()
-		defer cancel()
-		cmd := buildExplainAnalyzeCommand(plan)
-		raw, err := e.runExplainAnalyzeCommand(ctx, cmd)
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) {
-				return fmt.Errorf("EXPLAIN ANALYZE timed out after %s: %w", e.session.Timeout(), err)
-			}
-			return fmt.Errorf("EXPLAIN ANALYZE failed: %w", err)
-		}
-		result = extractExplainAnalyze(raw, plan.FilterFields)
+		return fmt.Errorf("EXPLAIN ANALYZE failed: %w", err)
 	}
+	result := extractExplainAnalyze(raw, plan.FilterFields)
 
 	for _, warning := range plan.Warnings {
 		fmt.Fprintln(e.errWriter(), warning)
@@ -251,13 +243,9 @@ type explainAnalyzeAccumulator struct {
 	collscan bool
 	idhack   bool
 
-	timeSet  bool
 	timeMS   int64
-	retSet   bool
 	returned int64
-	docsSet  bool
 	docs     int64
-	keysSet  bool
 	keys     int64
 
 	finalRetSet   bool
@@ -271,7 +259,7 @@ func extractExplainAnalyze(raw bson.D, filterFields []string) ExplainAnalyzeResu
 		indexSeen: make(map[string]bool),
 	}
 	if doc, ok := toExplainDoc(raw); ok {
-		acc.consumeExplainDoc(doc, true)
+		acc.consumeExplainDoc(doc, true, false)
 	}
 	indexUsed := "COLLSCAN"
 	if len(acc.indexNames) > 0 {
@@ -328,14 +316,21 @@ func (a *explainAnalyzeAccumulator) addIndex(name string) {
 	a.indexNames = append(a.indexNames, name)
 }
 
-func (a *explainAnalyzeAccumulator) consumeExplainDoc(doc bson.D, top bool) {
+// consumeExplainDoc parses one explain document. allowStats controls whether its
+// executionStats are counted; sumStats adds the stats to the accumulator instead
+// of replacing it (used when summing per-shard docs without top-level totals).
+func (a *explainAnalyzeAccumulator) consumeExplainDoc(doc bson.D, allowStats, sumStats bool) {
 	if qp, ok := explainFieldDoc(doc, "queryPlanner"); ok {
 		if wp, ok := explainFieldDoc(qp, "winningPlan"); ok {
 			a.walkPlan(wp)
 		}
 	}
+	hasDirectStats := false
 	if es, ok := explainFieldDoc(doc, "executionStats"); ok {
-		a.applyExecutionStats(es)
+		hasDirectStats = true
+		if allowStats {
+			a.applyExecutionStats(es, sumStats)
+		}
 		if execStages, ok := explainFieldDoc(es, "executionStages"); ok {
 			a.walkPlan(execStages)
 		}
@@ -346,11 +341,16 @@ func (a *explainAnalyzeAccumulator) consumeExplainDoc(doc bson.D, top bool) {
 	if shards, ok := explainFieldDoc(doc, "shards"); ok {
 		for _, kv := range shards {
 			if sd, ok := toExplainDoc(kv.Value); ok {
-				a.consumeExplainDoc(sd, false)
+				if hasDirectStats {
+					// Parent totals already aggregate shards; merge plans/indexes
+					// from shard details without double-counting their stats.
+					a.consumeExplainDoc(sd, false, false)
+				} else {
+					a.consumeExplainDoc(sd, allowStats, true)
+				}
 			}
 		}
 	}
-	_ = top
 }
 
 func (a *explainAnalyzeAccumulator) consumeStages(stages []any) {
@@ -363,7 +363,7 @@ func (a *explainAnalyzeAccumulator) consumeStages(stages []any) {
 			if strings.HasPrefix(elem.Key, "$") {
 				if elem.Key == "$cursor" {
 					if cursorDoc, ok := toExplainDoc(elem.Value); ok {
-						a.consumeExplainDoc(cursorDoc, false)
+						a.consumeExplainDoc(cursorDoc, true, false)
 					}
 					continue
 				}
@@ -380,46 +380,34 @@ func (a *explainAnalyzeAccumulator) consumeStages(stages []any) {
 		}
 		if docs, ok := explainFieldInt(stageDoc, "totalDocsExamined"); ok && docs > 0 {
 			a.docs += docs
-			a.docsSet = true
 		}
 		if keys, ok := explainFieldInt(stageDoc, "totalKeysExamined"); ok && keys > 0 {
 			a.keys += keys
-			a.keysSet = true
 		}
-		if !a.timeSet {
+		if a.timeMS == 0 {
 			if ms, ok := explainFieldInt(stageDoc, "executionTimeMillisEstimate"); ok && ms > 0 {
 				a.timeMS += ms
-				a.timeSet = true
 			}
 		}
 	}
 }
 
-func (a *explainAnalyzeAccumulator) applyExecutionStats(es bson.D) {
-	if !a.timeSet {
-		if ms, ok := explainFieldInt(es, "executionTimeMillis"); ok {
-			a.timeMS = ms
-			a.timeSet = true
-		}
+func (a *explainAnalyzeAccumulator) applyExecutionStats(es bson.D, sum bool) {
+	ms, _ := explainFieldInt(es, "executionTimeMillis")
+	n, _ := explainFieldInt(es, "nReturned")
+	docs, _ := explainFieldInt(es, "totalDocsExamined")
+	keys, _ := explainFieldInt(es, "totalKeysExamined")
+	if sum {
+		a.timeMS += ms
+		a.returned += n
+		a.docs += docs
+		a.keys += keys
+		return
 	}
-	if !a.retSet {
-		if n, ok := explainFieldInt(es, "nReturned"); ok {
-			a.returned = n
-			a.retSet = true
-		}
-	}
-	if !a.docsSet {
-		if docs, ok := explainFieldInt(es, "totalDocsExamined"); ok {
-			a.docs = docs
-			a.docsSet = true
-		}
-	}
-	if !a.keysSet {
-		if keys, ok := explainFieldInt(es, "totalKeysExamined"); ok {
-			a.keys = keys
-			a.keysSet = true
-		}
-	}
+	a.timeMS = ms
+	a.returned = n
+	a.docs = docs
+	a.keys = keys
 }
 
 func (a *explainAnalyzeAccumulator) walkPlan(doc bson.D) {

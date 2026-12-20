@@ -198,7 +198,9 @@ EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 -- (IXSCAN/COLLSCAN/$lookup/$group/...). When a COLLSCAN is detected for real
 -- equality/range filters, one index hint line goes to stderr (e.g. "hint: no index
 -- used; consider creating an index on: age"); warnings/errors also go to stderr.
--- ormat json emits one object with those fixed fields plus advice; \out exports
+-- Suggestions are only generated for AND-conjunction equality/range filters; $or
+-- predicates produce no combined compound-index hint (advice is left empty).
+-- \format json emits one object with those fixed fields plus advice; \out exports
 -- pure data. UPDATE/DELETE/INSERT and pipelines containing $out/$merge are rejected.
 -- --readonly allows it, and --dry-run executes it normally (exit 0, no write preview).
 EXPLAIN ANALYZE SELECT name, age FROM users WHERE age >= 25;

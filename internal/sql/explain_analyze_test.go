@@ -89,6 +89,16 @@ func TestPlanFilterFields(t *testing.T) {
 			want:  nil,
 		},
 		{
+			name:  "or branches are not merged into one compound suggestion",
+			query: `SELECT name FROM users WHERE age = 30 OR name = 'x'`,
+			want:  nil,
+		},
+		{
+			name:  "or nested inside and yields no suggestion",
+			query: `SELECT name FROM users WHERE active = true AND (age = 30 OR name = 'x')`,
+			want:  nil,
+		},
+		{
 			name:  "no where",
 			query: `SELECT name FROM users ORDER BY age`,
 			want:  nil,
