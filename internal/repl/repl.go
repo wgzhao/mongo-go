@@ -262,7 +262,17 @@ type replLoopConfig struct {
 	suspendTerminal func() func()
 }
 
-func runREPLLoop(le replLineEditor, cfg replLoopConfig) error {
+func runREPLLoop(le replLineEditor, cfg replLoopConfig) (retErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := config.RedactText(fmt.Sprintf("%v", r))
+			if cfg.stderr != nil {
+				fmt.Fprintf(cfg.stderr, "Error: internal error (recovered from panic): %s\n", msg)
+			}
+			retErr = fmt.Errorf("internal error (recovered from panic): %s", msg)
+		}
+	}()
+
 	var buf strings.Builder
 	cachedHighlight := cfg.highlight
 	if cachedHighlight == nil {
@@ -324,7 +334,7 @@ func runREPLLoop(le replLineEditor, cfg replLoopConfig) error {
 		buf.Reset()
 		cachedHighlight.Store(highlightState{})
 
-		shouldExit, evalErr := cfg.eng.Eval(code)
+		shouldExit, evalErr := safeEval(cfg.eng, code)
 		if evalErr != nil {
 			fmt.Fprintf(cfg.stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
 		}
@@ -332,6 +342,23 @@ func runREPLLoop(le replLineEditor, cfg replLoopConfig) error {
 			return nil
 		}
 	}
+}
+
+func safeEval(eng *engine.Engine, code string) (shouldExit bool, err error) {
+	return evalWithRecover(func() (bool, error) {
+		return eng.Eval(code)
+	})
+}
+
+func evalWithRecover(fn func() (bool, error)) (shouldExit bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg := config.RedactText(fmt.Sprintf("%v", r))
+			shouldExit = false
+			err = fmt.Errorf("internal error (recovered from panic): %s", msg)
+		}
+	}()
+	return fn()
 }
 
 // parseEditCommandLine recognizes a standalone \e meta-command (optionally
@@ -429,7 +456,7 @@ func evalEditedInput(eng *engine.Engine, content string, stderr io.Writer) (bool
 		if strings.TrimSpace(code) == "" {
 			continue
 		}
-		shouldExit, evalErr := eng.Eval(code)
+		shouldExit, evalErr := safeEval(eng, code)
 		if evalErr != nil {
 			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
 		}
@@ -443,7 +470,7 @@ func evalEditedInput(eng *engine.Engine, content string, stderr io.Writer) (bool
 			if engine.IsIncomplete(code) {
 				return false, code
 			}
-			shouldExit, evalErr := eng.Eval(code)
+			shouldExit, evalErr := safeEval(eng, code)
 			if evalErr != nil {
 				fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
 			}

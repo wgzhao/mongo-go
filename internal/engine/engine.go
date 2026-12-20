@@ -61,6 +61,7 @@ type Engine struct {
 	lastSQLCursor   *SQLCursor
 	sqlFormat       string
 	interactive     bool
+	trackJSVars     bool
 	maxRows         int64
 	maxRowsExplicit bool
 	sqlPageSize     int
@@ -173,6 +174,13 @@ func (e *Engine) SetSlowThreshold(d time.Duration) {
 // SetInteractive enables or disables interactive pagination for SQL table/markdown output.
 func (e *Engine) SetInteractive(v bool) {
 	e.interactive = v
+}
+
+// SetTrackJSVars enables or disables AST parsing of JS declarations for REPL
+// Tab completion. When false and the engine is non-interactive, recordJSVariables
+// skips parser.ParseFile to avoid overhead on script/--eval/pipe runs.
+func (e *Engine) SetTrackJSVars(v bool) {
+	e.trackJSVars = v
 }
 
 // SetMaxRows configures the default row cap for SQL SELECT queries without an explicit LIMIT (0 = unlimited).

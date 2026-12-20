@@ -116,8 +116,9 @@ var (
 		"BSON":             "the BSON namespace is not available in mongo-go; use the built-in BSON helpers and EJSON",
 	}
 
-	noMemberRe   = regexp.MustCompile(`has no member '([^']+)'`)
-	notDefinedRe = regexp.MustCompile(`^ReferenceError: ([A-Za-z_$][\w$]*) is not defined`)
+	noMemberRe         = regexp.MustCompile(`has no member '([^']+)'`)
+	notDefinedRe       = regexp.MustCompile(`^ReferenceError: ([A-Za-z_$][\w$]*) is not defined`)
+	fallbackCallSiteRe = regexp.MustCompile(`((?:db|rs|sh)(?:\.[A-Za-z_$][\w$]*(?:\s*\([^()]*\))?)*)\.\s*([A-Za-z_$][\w$]*)\s*\(`)
 )
 
 // sanitizeEngineError redacts credentials from driver/Goja error text while
@@ -318,8 +319,7 @@ func extractCallSite(source, member string) (expr, method string) {
 		}
 	}
 	// Fallback: any db./rs./sh. call chain followed by a paren.
-	re := regexp.MustCompile(`((?:db|rs|sh)(?:\.[A-Za-z_$][\w$]*(?:\s*\([^()]*\))?)*)\.\s*([A-Za-z_$][\w$]*)\s*\(`)
-	matches := re.FindAllStringSubmatch(source, -1)
+	matches := fallbackCallSiteRe.FindAllStringSubmatch(source, -1)
 	if len(matches) > 0 {
 		m := matches[0]
 		return m[1], m[2]

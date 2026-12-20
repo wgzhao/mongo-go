@@ -722,6 +722,88 @@ func pipelineHasMerge(p any) bool {
 	return found
 }
 
+// opServerJSOperator reports whether op contains a server-side JavaScript
+// execution operator ($where, $function, or $accumulator) in its filter,
+// aggregation pipeline, or raw command document.
+func opServerJSOperator(op WriteOp) (string, bool) {
+	if op.FilterProvided {
+		if name, ok := containsServerJS(op.Filter); ok {
+			return name, true
+		}
+	}
+	if op.Pipeline != nil {
+		if name, ok := containsServerJS(op.Pipeline); ok {
+			return name, true
+		}
+	}
+	if len(op.Command) > 0 {
+		if name, ok := containsServerJS(op.Command); ok {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+func containsServerJS(v any) (string, bool) {
+	switch x := v.(type) {
+	case bson.D:
+		for _, kv := range x {
+			switch kv.Key {
+			case "$where", "$function", "$accumulator":
+				return kv.Key, true
+			}
+			if name, ok := containsServerJS(kv.Value); ok {
+				return name, true
+			}
+		}
+	case bson.M:
+		for k, val := range x {
+			switch k {
+			case "$where", "$function", "$accumulator":
+				return k, true
+			}
+			if name, ok := containsServerJS(val); ok {
+				return name, true
+			}
+		}
+	case map[string]any:
+		for k, val := range x {
+			switch k {
+			case "$where", "$function", "$accumulator":
+				return k, true
+			}
+			if name, ok := containsServerJS(val); ok {
+				return name, true
+			}
+		}
+	case bson.A:
+		for _, item := range x {
+			if name, ok := containsServerJS(item); ok {
+				return name, true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if name, ok := containsServerJS(item); ok {
+				return name, true
+			}
+		}
+	case []bson.D:
+		for _, item := range x {
+			if name, ok := containsServerJS(item); ok {
+				return name, true
+			}
+		}
+	case []bson.M:
+		for _, item := range x {
+			if name, ok := containsServerJS(item); ok {
+				return name, true
+			}
+		}
+	}
+	return "", false
+}
+
 // Check classifies op and applies the session policy:
 // --readonly > --dry-run > destructive confirmation (--yes / REPL) > execute.
 func (g *WriteGuard) Check(op WriteOp, policy SafetyPolicy) CheckResult {
@@ -752,6 +834,11 @@ func (g *WriteGuard) Check(op WriteOp, policy SafetyPolicy) CheckResult {
 
 	if policy.ReadOnly {
 		if res.Category == OpRead {
+			if opName, found := opServerJSOperator(op); found {
+				res.Decision = GuardBlockedReadOnly
+				res.Reason = fmt.Sprintf("server-side JavaScript operator %s is blocked by --readonly: %s", opName, res.Summary)
+				return res
+			}
 			res.Decision = GuardAllow
 			return res
 		}

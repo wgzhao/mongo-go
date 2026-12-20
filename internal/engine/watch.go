@@ -296,7 +296,7 @@ func (e *Engine) runWatchRound(ctx context.Context, header, query string) error 
 		// terminals, so redirecting stdout never writes escape sequences to a file.
 		fmt.Fprint(e.baseOut, "\033[H\033[2J")
 	}
-	scope := e.beginPagerCapture()
+	scope := e.beginPagerCaptureContext(ctx)
 	fmt.Fprintln(e.baseOut, header)
 	_, err := e.runWatchQuery(ctx, query)
 	scope.finishContext(e, ctx)
@@ -307,7 +307,7 @@ func (e *Engine) runWatchRoundDiff(ctx context.Context, header, query string, mo
 	if e.watchShouldClearScreen() {
 		fmt.Fprint(e.baseOut, "\033[H\033[2J")
 	}
-	scope := e.beginPagerCapture()
+	scope := e.beginPagerCaptureContext(ctx)
 	fmt.Fprintln(e.baseOut, header)
 	col := newWatchCollector(e, e.sqlFormat, e.watchColorEnabled())
 	prevCollector := e.watchCollector

@@ -376,6 +376,9 @@ func isCompletionBuiltin(name string) bool {
 // function, class, and direct global assignment names. This supplements goja's
 // global object (which does not enumerate let/const) for completion.
 func (e *Engine) recordJSVariables(src string) {
+	if !e.interactive && !e.trackJSVars {
+		return
+	}
 	prog, err := parser.ParseFile(nil, "", src, 0)
 	if err != nil || prog == nil {
 		return
