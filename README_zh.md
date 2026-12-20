@@ -199,7 +199,11 @@ EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 -- index on: age"）；错误与警告同样走 stderr。建议仅针对 AND 合取的真实等值/范围过滤条件，
 -- 遇到 $or 时不会合并生成误导性的联合索引建议（advice 留空）。\format json 输出包含上述固定字段与 advice
 -- 的单个 JSON 对象；\out 导出纯数据。UPDATE/DELETE/INSERT 及含 $out/$merge 的语句会明确
--- 报错并提示不支持。--readonly 允许执行，--dry-run 下正常执行且退出码为 0（不产生写预览）。
+-- 报错并提示不支持。LIMIT 0 与普通 SQL 一样短路：Find 与聚合两条路径都改用
+-- verbosity "queryPlanner" 获取真实计划与索引信息（不扫描文档、不执行完整聚合），
+-- 其余执行统计（耗时/返回/扫描/索引键数）均为 0，且不会向 MongoDB 发送 find
+-- limit:0（MongoDB 会将其解释为不限制）。
+-- --readonly 允许执行，--dry-run 下正常执行且退出码为 0（不产生写预览）。
 EXPLAIN ANALYZE SELECT name, age FROM users WHERE age >= 25;
 
 -- DML 写入与修改：INSERT（单/多行、嵌套字段、ObjectId/ISODate）、UPSERT（ON CONFLICT）、UPDATE（$set/$inc）、DELETE

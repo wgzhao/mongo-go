@@ -202,6 +202,10 @@ EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 -- predicates produce no combined compound-index hint (advice is left empty).
 -- \format json emits one object with those fixed fields plus advice; \out exports
 -- pure data. UPDATE/DELETE/INSERT and pipelines containing $out/$merge are rejected.
+-- LIMIT 0 short-circuits SQL execution: EXPLAIN ANALYZE uses verbosity "queryPlanner"
+-- on both Find and Aggregate paths (no document scan/full aggregation), reports real
+-- plan/index info with all execution stats set to 0, and never sends find limit:0
+-- (which MongoDB interprets as unlimited).
 -- --readonly allows it, and --dry-run executes it normally (exit 0, no write preview).
 EXPLAIN ANALYZE SELECT name, age FROM users WHERE age >= 25;
 

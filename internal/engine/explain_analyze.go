@@ -146,7 +146,14 @@ func findExplainWriteStages(v any) (hasOut, hasMerge bool) {
 	return hasOut, hasMerge
 }
 
-func buildExplainAnalyzeCommand(plan *sql.Plan) bson.D {
+func explainAnalyzeVerbosity(plan *sql.Plan) string {
+	if plan.Limit != nil && *plan.Limit == 0 {
+		return "queryPlanner"
+	}
+	return "executionStats"
+}
+
+func buildExplainAnalyzeCommand(plan *sql.Plan, verbosity string) bson.D {
 	var inner bson.D
 	switch plan.Kind {
 	case sql.PlanAggregate:
@@ -169,13 +176,15 @@ func buildExplainAnalyzeCommand(plan *sql.Plan) bson.D {
 		if plan.Skip != nil {
 			inner = append(inner, bson.E{Key: "skip", Value: *plan.Skip})
 		}
-		if plan.Limit != nil {
+		// Find limit:0 means "unlimited" to MongoDB, so do not send it; LIMIT 0
+		// uses queryPlanner verbosity and must not execute document scans.
+		if plan.Limit != nil && *plan.Limit > 0 {
 			inner = append(inner, bson.E{Key: "limit", Value: *plan.Limit})
 		}
 	}
 	return bson.D{
 		{Key: "explain", Value: inner},
-		{Key: "verbosity", Value: "executionStats"},
+		{Key: "verbosity", Value: verbosity},
 	}
 }
 
@@ -187,9 +196,10 @@ func (e *Engine) handleSQLExplainAnalyze(stmt sql.Statement, plan *sql.Plan) err
 		return fmt.Errorf("not connected to a MongoDB server (--nodb mode)")
 	}
 
+	verbosity := explainAnalyzeVerbosity(plan)
 	ctx, cancel := e.session.OpContext()
 	defer cancel()
-	cmd := buildExplainAnalyzeCommand(plan)
+	cmd := buildExplainAnalyzeCommand(plan, verbosity)
 	raw, err := e.runExplainAnalyzeCommand(ctx, cmd)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
@@ -198,6 +208,14 @@ func (e *Engine) handleSQLExplainAnalyze(stmt sql.Statement, plan *sql.Plan) err
 		return fmt.Errorf("EXPLAIN ANALYZE failed: %w", err)
 	}
 	result := extractExplainAnalyze(raw, plan.FilterFields)
+	if verbosity == "queryPlanner" {
+		// LIMIT 0 short-circuits SQL execution; queryPlanner explains the plan
+		// and index choice without scanning documents, so execution stats are 0.
+		result.ExecutionTimeMillis = 0
+		result.NReturned = 0
+		result.TotalDocsExamined = 0
+		result.TotalKeysExamined = 0
+	}
 
 	for _, warning := range plan.Warnings {
 		fmt.Fprintln(e.errWriter(), warning)

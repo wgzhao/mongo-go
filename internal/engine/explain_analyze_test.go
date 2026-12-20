@@ -647,26 +647,72 @@ func TestGuardClassifiesExplainExecutionStatsAsReadOnlyAndRejectsWritePipelines(
 	}
 }
 
-func TestExplainAnalyzeLimitZeroRunsRealExplainAndReportsIndex(t *testing.T) {
+func findIXSCANQueryPlannerRaw() bson.D {
+	winning := bson.D{
+		{Key: "stage", Value: "FETCH"},
+		{Key: "inputStage", Value: bson.D{{Key: "stage", Value: "IXSCAN"}, {Key: "indexName", Value: "age_1"}}},
+	}
+	return bson.D{
+		{Key: "queryPlanner", Value: bson.D{{Key: "winningPlan", Value: winning}}},
+	}
+}
+
+func aggregateLookupGroupQueryPlannerRaw() bson.D {
+	return bson.D{
+		{Key: "stages", Value: bson.A{
+			bson.D{{Key: "$cursor", Value: bson.D{
+				{Key: "queryPlanner", Value: bson.D{{Key: "winningPlan", Value: bson.D{
+					{Key: "stage", Value: "FETCH"},
+					{Key: "inputStage", Value: bson.D{{Key: "stage", Value: "IXSCAN"}, {Key: "indexName", Value: "age_1"}}},
+				}}}},
+			}}},
+			bson.D{{Key: "$group", Value: bson.D{{Key: "_id", Value: "$dept"}, {Key: "c", Value: bson.D{{Key: "$sum", Value: int32(1)}}}}}},
+		}},
+	}
+}
+
+func commandVerbosity(t *testing.T, cmd bson.D) string {
+	t.Helper()
+	for _, elem := range cmd {
+		if elem.Key == "verbosity" {
+			v, _ := elem.Value.(string)
+			return v
+		}
+	}
+	t.Fatalf("explain command missing verbosity: %#v", cmd)
+	return ""
+}
+
+func TestExplainAnalyzeLimitZeroUsesQueryPlannerAndZeroStats(t *testing.T) {
 	var errOut bytes.Buffer
 	eng, out := newExplainAnalyzeNoDBEngine(t, &errOut)
 	calls := 0
-	sawLimitZero := false
+	var seenVerbosity []string
 	eng.explainAnalyzeFn = func(ctx context.Context, cmd bson.D) (bson.D, error) {
 		calls++
-		if inner, ok := cmd[0].Value.(bson.D); ok {
+		verbosity := commandVerbosity(t, cmd)
+		seenVerbosity = append(seenVerbosity, verbosity)
+		inner, _ := cmd[0].Value.(bson.D)
+		switch calls {
+		case 1:
+			if verbosity != "queryPlanner" {
+				t.Fatalf("find LIMIT 0 verbosity = %q, want queryPlanner", verbosity)
+			}
 			for _, elem := range inner {
 				if elem.Key == "limit" {
-					if n, ok := elem.Value.(int64); ok && n == 0 {
-						sawLimitZero = true
-					}
+					t.Fatalf("find LIMIT 0 must not send MongoDB limit:0 (means unlimited), got %#v", inner)
 				}
 			}
+			return findIXSCANQueryPlannerRaw(), nil
+		default:
+			if verbosity != "queryPlanner" {
+				t.Fatalf("aggregate LIMIT 0 verbosity = %q, want queryPlanner", verbosity)
+			}
+			if len(inner) == 0 || inner[0].Key != "aggregate" {
+				t.Fatalf("expected aggregate explain command, got %#v", inner)
+			}
+			return aggregateLookupGroupQueryPlannerRaw(), nil
 		}
-		if calls == 1 {
-			return findIXSCANExplainRaw(), nil
-		}
-		return aggregateLookupGroupExplainRaw(), nil
 	}
 	if _, err := eng.Eval(`\format json`); err != nil {
 		t.Fatalf("\\format json: %v", err)
@@ -675,12 +721,17 @@ func TestExplainAnalyzeLimitZeroRunsRealExplainAndReportsIndex(t *testing.T) {
 	if _, err := eng.Eval(`EXPLAIN ANALYZE SELECT name FROM users WHERE age = 30 LIMIT 0`); err != nil {
 		t.Fatalf("find LIMIT 0: %v", err)
 	}
-	if calls != 1 || !sawLimitZero {
-		t.Fatalf("expected real explain with limit:0, calls=%d sawLimitZero=%v", calls, sawLimitZero)
+	if calls != 1 {
+		t.Fatalf("expected one explain call, calls=%d", calls)
 	}
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &obj); err != nil {
 		t.Fatalf("find LIMIT 0 json: %v\n%s", err, out.String())
+	}
+	for _, key := range []string{"executionTimeMillis", "nReturned", "totalDocsExamined", "totalKeysExamined"} {
+		if obj[key].(float64) != 0 {
+			t.Fatalf("find LIMIT 0 %s = %v, want 0 execution stat", key, obj[key])
+		}
 	}
 	if obj["indexUsed"] != "age_1" {
 		t.Fatalf("LIMIT 0 indexUsed = %#v, want real plan index age_1 (not COLLSCAN)", obj["indexUsed"])
@@ -695,13 +746,94 @@ func TestExplainAnalyzeLimitZeroRunsRealExplainAndReportsIndex(t *testing.T) {
 		t.Fatalf("aggregate LIMIT 0: %v", err)
 	}
 	if calls != 2 {
-		t.Fatalf("aggregate LIMIT 0 should run real explain, calls=%d", calls)
+		t.Fatalf("aggregate LIMIT 0 should run queryPlanner explain, calls=%d", calls)
 	}
 	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &obj); err != nil {
 		t.Fatalf("aggregate LIMIT 0 json: %v\n%s", err, out.String())
 	}
+	for _, key := range []string{"executionTimeMillis", "nReturned", "totalDocsExamined", "totalKeysExamined"} {
+		if obj[key].(float64) != 0 {
+			t.Fatalf("aggregate LIMIT 0 %s = %v, want 0 execution stat", key, obj[key])
+		}
+	}
 	if obj["indexUsed"] != "age_1" {
 		t.Fatalf("aggregate LIMIT 0 indexUsed = %#v, want age_1", obj["indexUsed"])
+	}
+	stages = stageListForTest(t, obj)
+	if !containsStageForTest(stages, "$group") || !containsStageForTest(stages, "IXSCAN") {
+		t.Fatalf("aggregate LIMIT 0 planStages = %v, want $group and IXSCAN from queryPlanner", stages)
+	}
+	if len(seenVerbosity) != 2 || seenVerbosity[0] != "queryPlanner" || seenVerbosity[1] != "queryPlanner" {
+		t.Fatalf("verbosity sequence = %v, want [queryPlanner queryPlanner]", seenVerbosity)
+	}
+}
+
+func TestExplainAnalyzePositiveLimitKeepsExecutionStats(t *testing.T) {
+	var errOut bytes.Buffer
+	eng, out := newExplainAnalyzeNoDBEngine(t, &errOut)
+	calls := 0
+	eng.explainAnalyzeFn = func(ctx context.Context, cmd bson.D) (bson.D, error) {
+		calls++
+		if v := commandVerbosity(t, cmd); v != "executionStats" {
+			t.Fatalf("LIMIT > 0 verbosity = %q, want executionStats", v)
+		}
+		inner, _ := cmd[0].Value.(bson.D)
+		switch calls {
+		case 1:
+			sawLimit := int64(-1)
+			for _, elem := range inner {
+				if elem.Key == "limit" {
+					sawLimit, _ = elem.Value.(int64)
+				}
+			}
+			if sawLimit != 1 {
+				t.Fatalf("find LIMIT 1 command limit = %d, want 1 (inner=%#v)", sawLimit, inner)
+			}
+			return findIXSCANExplainRaw(), nil
+		default:
+			sawLimit := int64(-1)
+			for _, elem := range inner {
+				if elem.Key == "pipeline" {
+					if stages, ok := elem.Value.([]bson.D); ok {
+						for _, stage := range stages {
+							for _, kv := range stage {
+								if kv.Key == "$limit" {
+									sawLimit, _ = kv.Value.(int64)
+								}
+							}
+						}
+					}
+				}
+			}
+			if sawLimit != 5 {
+				t.Fatalf("aggregate LIMIT 5 pipeline limit = %d, want 5 (inner=%#v)", sawLimit, inner)
+			}
+			return aggregateLookupGroupExplainRaw(), nil
+		}
+	}
+	if _, err := eng.Eval(`\format json`); err != nil {
+		t.Fatalf("\\format json: %v", err)
+	}
+	out.Reset()
+	if _, err := eng.Eval(`EXPLAIN ANALYZE SELECT name FROM users WHERE age = 30 LIMIT 1`); err != nil {
+		t.Fatalf("find LIMIT 1: %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &obj); err != nil {
+		t.Fatalf("find LIMIT 1 json: %v\n%s", err, out.String())
+	}
+	if obj["nReturned"].(float64) != 2 || obj["indexUsed"] != "age_1" {
+		t.Fatalf("find LIMIT 1 unexpected result: %#v", obj)
+	}
+	out.Reset()
+	if _, err := eng.Eval(`EXPLAIN ANALYZE SELECT dept, COUNT(*) AS c FROM users WHERE age >= 20 GROUP BY dept LIMIT 5`); err != nil {
+		t.Fatalf("aggregate LIMIT 5: %v", err)
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &obj); err != nil {
+		t.Fatalf("aggregate LIMIT 5 json: %v\n%s", err, out.String())
+	}
+	if obj["nReturned"].(float64) != 3 || obj["indexUsed"] != "age_1" {
+		t.Fatalf("aggregate LIMIT 5 unexpected result: %#v", obj)
 	}
 }
 
