@@ -192,7 +192,44 @@ Runtime Connect (\connect [<mongodb-uri>]):
                to history redacted (user:***@host); passwords go directly to the
                driver without a shell.
 
-Shell completion (outer CLI arguments only; REPL completion is unchanged):
+REPL Tab completion (interactive TTY prompt only):
+  Trigger        Press Tab at the interactive REPL prompt (REPL Tab completion). Disabled for non-TTY stdin,
+                 pipes, scripts, --eval, --shell init scripts, the pager, and \watch
+                 loops; completion never performs database writes (works under --readonly).
+  Coverage       Meta-command names at line start (\connect, \watch, \history, \pset,
+                 \format, \out, \limit, \timing, \?, \d, \o, \sql) and known args
+                 (\format table/json/csv/tsv/markdown/vertical, \pset pager
+                 on/off/always/default, \history clear, \timing on/off, \limit). SQL
+                 keywords match case-insensitively and complete uppercase, collections
+                 complete after FROM/JOIN/INTO/UPDATE, and fields complete when the
+                 owning collection is unambiguous. JS completes db. collections,
+                 db.<collection>. methods, use databases, show dbs/collections, and
+                 current session JS variables.
+  Source/cache   Field candidates prefer listIndexes index keys; when index information is
+                 insufficient, each collection may be sampled at most once per 30s cache
+                 period with a bounded read-only sample of at most 20 documents using
+                 maxTimeMS within the 200ms completion budget, extracting field names only
+                 and immediately discarding contents (document bodies never cached/logged/
+                 displayed; system.* collections skipped). Timeout/failure/insufficient
+                 budget silently drops field candidates without affecting static candidates.
+                 Sampling works under --readonly, executes no user queries, and never writes.
+                 Catalog metadata (listDatabases/listCollections/listIndexes) is cached for
+                 30s and invalidated by successful use or \connect (failed \connect keeps old
+                 cache) so old-database candidates are never reused; \connect lines trigger
+                 no queries at all; candidates/errors never include passwords or URI
+                 credentials.
+  Timeout        Catalog lookups cap at 200ms; timeout/failure silently degrades to
+                 static candidates (meta commands, keywords, methods, variables);
+                 duplicate concurrent lookups share one query.
+  Display        One candidate completes inline; multiple complete the common prefix and
+                 list deterministic candidates (prefix match then alphabetical, original
+                 case preserved, special/space names quoted per syntax) capped at 50 with
+                 a remaining-count marker; Tab never executes the line or inserts a
+                 newline; empty lines do nothing and multi-line input is preserved.
+  Distinct from  Outer shell completion below: mongo-go completion bash|zsh|fish only
+                 completes CLI arguments before mongo-go starts.
+
+Shell completion (outer CLI arguments only; separate from REPL Tab completion):
   mongo-go completion bash|zsh|fish
                Print a completion script for mongo-go CLI flags/arguments to stdout
                and exit 0 without loading profiles, reading connection settings, or

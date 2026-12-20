@@ -101,7 +101,14 @@ func (e *Engine) handleShellCommandAt(line string, baseLine, baseCol int) (bool,
 		if len(fields) < 2 {
 			return true, fmt.Errorf("usage: use <database>")
 		}
-		dbName := fields[1]
+		rest := strings.TrimSpace(clean[len(fields[0]):])
+		if rest == "" {
+			return true, fmt.Errorf("usage: use <database>")
+		}
+		dbName := rest
+		if len(rest) >= 2 && ((rest[0] == '"' && rest[len(rest)-1] == '"') || (rest[0] == '\'' && rest[len(rest)-1] == '\'')) {
+			dbName = rest[1 : len(rest)-1]
+		}
 		e.session.UseDB(dbName)
 		e.invalidateCache()
 		fmt.Fprintf(e.baseOut, "switched to db %s\n", dbName)
@@ -485,6 +492,41 @@ Line Editing Shortcuts (Readline):
   Ctrl+Y / Ctrl+_              Yank (paste) killed text / Undo
   Ctrl+R / Ctrl+S              Reverse / forward history search (case-insensitive)
   Ctrl+L / Tab                 Clear screen / Auto-complete (DBs, collections, SQL, methods)
+
+REPL Tab completion (interactive TTY prompt only):
+  Trigger        Press Tab at the interactive REPL prompt. Disabled for non-TTY stdin,
+                 pipes, scripts, --eval, --shell init scripts, the pager, and \watch loops.
+  Coverage       Meta-command names at line start (\connect, \watch, \history, \pset,
+                 \format, \out, \limit, \timing, \?, \d, \o, \sql) and known argument
+                 values (\format table/json/csv/tsv/markdown/vertical, \pset pager
+                 on/off/always/default, \history clear, \timing on/off, \limit). SQL
+                 keywords match case-insensitively and complete uppercase, collections
+                 complete after FROM/JOIN/INTO/UPDATE, and fields complete when one
+                 collection is unambiguous. JS completes db. collections,
+                 db.<collection>. methods, use databases, show dbs/collections, and current
+                 session JS variables.
+  Source & cache Field candidates prefer listIndexes index keys; when index information is
+                 insufficient, each collection may be sampled at most once per 30s cache
+                 period with a bounded read-only sample of at most 20 documents using
+                 maxTimeMS within the 200ms completion budget, extracting field names only
+                 and immediately discarding contents (document bodies never cached/logged/
+                 displayed; system.* collections skipped). Timeout/failure/insufficient
+                 budget silently drops field candidates without affecting static candidates.
+                 Sampling works under --readonly, executes no user queries, and never writes.
+                 Catalog metadata (listDatabases/listCollections/listIndexes) is cached for
+                 30s and invalidated after successful use or \connect (failed \connect keeps
+                 the old cache); \connect lines trigger no queries at all; candidates/errors
+                 never contain passwords or URI credentials.
+  Timeout        Catalog lookups cap at 200ms; timeout/failure silently degrades to static
+                 candidates (meta commands, keywords, methods, variables); concurrent
+                 lookups of the same dataset share one query.
+  Display        1 candidate completes inline; multiple complete the common prefix and list
+                 deterministic candidates (prefix match then alphabetical, original case,
+                 special/space names quoted per syntax) capped at 50 with a remaining-count
+                 marker; Tab never executes the line or inserts a newline; empty lines do
+                 nothing and multi-line input is preserved.
+  Separate from  the outer-shell completion command: mongo-go completion bash|zsh|fish
+                 only completes CLI arguments before mongo-go starts (see --help / README).
 
 Topic Help:
   help("<topic>")              Focused help with examples (also: help <topic>)

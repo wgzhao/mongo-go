@@ -38,15 +38,16 @@ type ConnectionInfo struct {
 }
 
 type Session struct {
-	mu            sync.RWMutex
-	client        *mongo.Client
-	currentDB     string
-	timeout       time.Duration
-	serverInfo    ServerInfo
-	activeCancels map[uint64]context.CancelFunc
-	nextCancelID  uint64
-	generation    uint64
-	info          ConnectionInfo
+	mu              sync.RWMutex
+	client          *mongo.Client
+	currentDB       string
+	timeout         time.Duration
+	serverInfo      ServerInfo
+	activeCancels   map[uint64]context.CancelFunc
+	nextCancelID    uint64
+	generation      uint64
+	catalogRevision uint64
+	info            ConnectionInfo
 }
 
 // NewSession wraps an existing driver client using the parsed options for the
@@ -57,11 +58,12 @@ func NewSession(mc *mongo.Client, opts *config.Options) *Session {
 		opts = &config.Options{}
 	}
 	s := &Session{
-		client:     mc,
-		currentDB:  opts.Database,
-		timeout:    opts.Timeout,
-		generation: 1,
-		info:       buildConnectionInfo(opts),
+		client:          mc,
+		currentDB:       opts.Database,
+		timeout:         opts.Timeout,
+		generation:      1,
+		catalogRevision: 1,
+		info:            buildConnectionInfo(opts),
 	}
 	if s.currentDB == "" {
 		s.currentDB = "test"
@@ -100,9 +102,10 @@ func buildConnectionInfo(opts *config.Options) ConnectionInfo {
 func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 	if opts.NoDB {
 		return &Session{
-			currentDB:  opts.Database,
-			timeout:    opts.Timeout,
-			generation: 1,
+			currentDB:       opts.Database,
+			timeout:         opts.Timeout,
+			generation:      1,
+			catalogRevision: 1,
 		}, nil
 	}
 
@@ -321,6 +324,15 @@ func (s *Session) Generation() uint64 {
 	return s.generation
 }
 
+// CatalogRevision increments whenever the set of catalog metadata relevant to
+// completion/listing may change (a successful use or \connect). Failed
+// connects leave it untouched so cached metadata remains valid.
+func (s *Session) CatalogRevision() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.catalogRevision
+}
+
 // Adopt atomically replaces this session's live connection, current database,
 // server info, timeout, and display metadata with next's state. It increments
 // this session's generation (invalidating old handles/cursors) and returns the
@@ -352,6 +364,10 @@ func (s *Session) Adopt(next *Session) *mongo.Client {
 	s.generation++
 	if s.generation == 0 {
 		s.generation = 1
+	}
+	s.catalogRevision++
+	if s.catalogRevision == 0 {
+		s.catalogRevision = 1
 	}
 	s.mu.Unlock()
 	return old
@@ -388,6 +404,10 @@ func (s *Session) UseDB(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.currentDB = name
+	s.catalogRevision++
+	if s.catalogRevision == 0 {
+		s.catalogRevision = 1
+	}
 }
 
 func (s *Session) Timeout() time.Duration {
