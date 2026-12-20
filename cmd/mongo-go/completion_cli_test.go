@@ -181,17 +181,14 @@ func TestCompletionHelpAndFlagDrift(t *testing.T) {
 	help := helpOut + helpErr
 	for _, want := range []string{
 		"completion bash|zsh|fish",
-		"source <(mongo-go completion bash)",
-		"source <(mongo-go completion zsh)",
-		"mongo-go completion fish | source",
-		"~/.local/share/bash-completion/completions/mongo-go",
-		"~/.zsh/completions/_mongo-go",
-		"~/.config/fish/completions/mongo-go.fish",
-		"without loading profiles",
+		"docs/guides/",
 	} {
 		if !strings.Contains(help, want) {
 			t.Fatalf("--help missing %q", want)
 		}
+	}
+	if lines := len(strings.Split(strings.TrimSpace(help), "\n")); lines > 100 {
+		t.Fatalf("--help should remain concise (<= 100 lines), got %d lines", lines)
 	}
 
 	flagRe := regexp.MustCompile(`--[A-Za-z][A-Za-z0-9-]*`)

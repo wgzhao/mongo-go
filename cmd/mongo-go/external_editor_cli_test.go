@@ -82,10 +82,7 @@ func TestExternalEditorHelpAndDocs(t *testing.T) {
 	}
 	help := helpOut + helpErr
 	for _, want := range []string{
-		`\e`, "External Editor", "VISUAL", "EDITOR", "vi", "notepad",
-		"0600", "1 MiB", "mongo-go-edit-", "--readonly", "--dry-run", `\out`,
-		"non-TTY", "--eval", "--shell", "Ctrl-C", "os.CreateTemp", "quotes",
-		"usage error", "history", `\watch`, "deleted",
+		`\e`, "VISUAL", "EDITOR", "--readonly", "--dry-run", "docs/guides/",
 	} {
 		if !strings.Contains(help, want) {
 			t.Fatalf("--help missing %q", want)

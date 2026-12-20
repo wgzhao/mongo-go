@@ -292,7 +292,7 @@ func TestFirstRunHintsDocumentationAndControlChars(t *testing.T) {
 		t.Fatalf("--help code=%d stderr=%q", code, helpErr)
 	}
 	helpText += helpErr
-	for _, want := range []string{"First-run hints", "\\hints", "--quiet", "seen-hints", "os.UserConfigDir"} {
+	for _, want := range []string{`\hints`, "--quiet", "docs/guides/"} {
 		if !strings.Contains(helpText, want) {
 			t.Fatalf("--help missing %q", want)
 		}
