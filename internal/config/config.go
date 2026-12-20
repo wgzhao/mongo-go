@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"strconv"
@@ -96,18 +97,44 @@ func normalizePasswordArgs(args []string) []string {
 	return out
 }
 
-// Parse parses command-line arguments in mongosh-compatible style.
-func Parse(args []string) (*Options, *pflag.FlagSet, error) {
-	opts := &Options{
+// normalizeOptionalValueArgs lets value-taking flags with pflag NoOptDefVal
+// accept the documented "--flag value" form in addition to "--flag=value".
+// Only explicit known values are rewritten so unrelated positionals are never
+// consumed.
+func normalizeOptionalValueArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if a == "--json" && i+1 < len(args) {
+			next := args[i+1]
+			if next == "relaxed" || next == "canonical" {
+				out = append(out, "--json="+next)
+				i++
+				continue
+			}
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
+func defaultOptions() *Options {
+	return &Options{
 		Host:        "localhost",
 		Port:        27017,
 		Database:    "test",
 		Timeout:     30 * time.Second,
 		ConnTimeout: 10 * time.Second,
 	}
+}
 
-	var directFlag bool
-
+// newFlagSet registers every CLI flag used by Parse. Completion generation and
+// --help both derive from this same definition so new flags cannot drift.
+func newFlagSet(opts *Options, directFlag *bool) *pflag.FlagSet {
 	fs := pflag.NewFlagSet("mongo-go", pflag.ContinueOnError)
 	fs.SortFlags = false
 
@@ -118,7 +145,7 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	fs.Lookup("password").NoOptDefVal = "__PROMPT__"
 	fs.StringVar(&opts.AuthDB, "authenticationDatabase", "", "User source database for authentication")
 	fs.StringVar(&opts.AuthMech, "authenticationMechanism", "", "Authentication mechanism (SCRAM-SHA-256, SCRAM-SHA-1, X509, etc.)")
-	fs.BoolVar(&directFlag, "directConnection", false, "Force direct connection to a single host")
+	fs.BoolVar(directFlag, "directConnection", false, "Force direct connection to a single host")
 
 	fs.StringVar(&opts.Profile, "profile", "", "Load connection settings from a saved profile (password via MONGO_GO_PASSWORD or -p)")
 	fs.StringVar(&opts.SaveProfile, "save-profile", "", "Save current connection settings (never plaintext passwords) under a profile name and exit")
@@ -149,8 +176,44 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	fs.BoolVarP(&opts.Yes, "yes", "y", false, "Confirm destructive operations in non-interactive mode and skip REPL confirmation prompts")
 	fs.BoolVarP(&opts.Version, "version", "v", false, "Show version information")
 	fs.BoolVarP(&opts.Help, "help", "h", false, "Show help message")
+	return fs
+}
 
-	if err := fs.Parse(normalizePasswordArgs(args)); err != nil {
+// FlagSet returns a fresh FlagSet containing all mongo-go CLI flags with their
+// default values. It does not parse arguments or touch profiles/environment.
+func FlagSet() *pflag.FlagSet {
+	opts := defaultOptions()
+	var directFlag bool
+	return newFlagSet(opts, &directFlag)
+}
+
+// CompletionCommandArgs reports whether args invoke the top-level completion
+// subcommand, optionally preceded by global flags (for example --nodb or
+// connection flags), and returns the arguments after "completion". It only
+// parses flag syntax with a throwaway FlagSet: no profile is loaded, no file or
+// environment is read, and no connection is attempted.
+func CompletionCommandArgs(args []string) ([]string, bool) {
+	opts := defaultOptions()
+	var directFlag bool
+	fs := newFlagSet(opts, &directFlag)
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(normalizeOptionalValueArgs(normalizePasswordArgs(args))); err != nil {
+		return nil, false
+	}
+	pos := fs.Args()
+	if len(pos) == 0 || pos[0] != "completion" {
+		return nil, false
+	}
+	return pos[1:], true
+}
+
+// Parse parses command-line arguments in mongosh-compatible style.
+func Parse(args []string) (*Options, *pflag.FlagSet, error) {
+	opts := defaultOptions()
+	var directFlag bool
+	fs := newFlagSet(opts, &directFlag)
+
+	if err := fs.Parse(normalizeOptionalValueArgs(normalizePasswordArgs(args))); err != nil {
 		return nil, fs, err
 	}
 

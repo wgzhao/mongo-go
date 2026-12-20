@@ -50,6 +50,7 @@
 - **实时查询监控（`\watch [interval] [count]`）**：按固定间隔重放上一条只读查询，`interval` 为秒（默认 2，支持 0.5 等小数，必须大于 0），`count` 为正整数。交互 TTY 每轮清屏并打印头部；非 TTY 不清屏、每轮输出一行头部加结果且必须显式给出 `count`。仅重放 SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`、`EXPLAIN`；写操作、DDL、`$out`/`$merge` 一律拒绝。Ctrl-C 中断返回提示符，`\format`/`\limit`/`\timing` 每轮生效，`\out` 激活期间拒绝使用。
 - **运行时切换连接（`\connect [<mongodb-uri>]`）**：使用 `\connect mongodb://...` 或 `mongodb+srv://...` 运行时切换连接/数据库（复用启动 URI 解析，URI 内认证/TLS 选项照常生效；不接受 profile/别名）。无参数打印脱敏连接摘要。新连接先 ping 校验再原子替换；失败或 Ctrl-C 保持旧连接、当前库、变量与设置不变。`\out` 激活时拒绝；成功后清空 `\watch` 上一条查询记录，旧游标/句柄调用给出明确“连接已切换/已关闭”错误；`--readonly`/`--dry-run` 等安全开关跨切换持续生效，`--nodb` 后可直接 `\connect` 接入真实连接。
 - **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、`--shell`（执行初始化脚本/eval 后在同一连接与上下文中进入 REPL）、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
+- **外层 Shell 补全（`mongo-go completion bash|zsh|fish`）**：将确定性的外层 shell 补全脚本输出到 stdout 并以 0 退出，覆盖命令行参数、枚举值、文件/路径参数、`completion` 子命令，以及首个位置参数的 `.js`/`.sql` 文件或 MongoDB URI 前缀。完全离线可用（不解析/连接 MongoDB、不读取 URI 或环境连接参数、不加载 profile、不打印 banner、不依赖 `--nodb`），不修改任何 shell 配置文件，也不改变 REPL 内置 Tab 补全与高亮（见 [Shell 补全（外层命令行参数）](#shell-补全外层命令行参数)）。
 - **统一写保护（`WriteGuard`）**：会话级唯一判定点将全部 JS/SQL/原始命令归类为只读、写入、破坏性、未知；支持 `--readonly`（拦截全部写入）、`--dry-run`（仅在 stderr 预览写入及 SQL `(matched: N)` 估算，不执行）与 `--yes` / `-y`（非交互模式确认破坏性操作）；交互式 REPL 对破坏性操作弹出确认。完整退出码 `0/1/2/3/4`。
 - **字段画像与索引查看**：`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` 基于有界采样展示字段类型、出现率与示例（默认采样 100，范围 1-10000；估算总数显示为 `~M`，并标注 `(full scan)`、`(partial scan)` 或 `(random sample)`）；`SHOW INDEXES [FROM|ON] <coll>` 输出列类型一致的索引表。不存在的集合返回 `Collection "<db>.<coll>" not found.` 且退出码为 1。
 
@@ -388,6 +389,53 @@ SELECT name, active FROM users WHERE active = true;
 | `-v, --version` | 显示版本信息 | |
 | `-h, --help` | 显示帮助信息 | |
 
+### Shell 补全（外层命令行参数）
+
+`mongo-go completion bash|zsh|fish` 只把**外层 shell 命令行**的补全脚本输出到 stdout，退出码为 `0`。命令可完全离线使用：不解析或连接 MongoDB，不读取 URI 或环境中的连接参数，不加载 profile，不打印启动 banner，也不需要 `--nodb`；相同参数重复执行输出一致。缺少 shell 名或传入不支持的 shell（如 `powershell`、`fishh`）属于用法错误：错误信息写入 stderr，退出码非零（`2`），stdout 保持为空。该命令绝不自动修改 `~/.bashrc`、`~/.zshrc` 或 fish 配置，不定义覆盖 `mongo-go` 行为的函数/别名，也不会触发交互模式、分页器或 `--shell` 副作用。
+
+生成的补全脚本覆盖 `--help` 中列出的全部顶层 flag（含短参数），同时支持 `--flag=value` 与 `--flag value` 两种写法；静态可确定的枚举值直接补全（`--json relaxed|canonical`、`--authenticationMechanism ...`），文件/路径类参数使用文件补全（`--tlsCAFile`、`--tlsCertificateKeyFile`、`-f`/`--file`、`--config`），并补全 `completion bash|zsh|fish`。首个位置参数补全 `.js`/`.sql` 文件以及 `mongodb://`、`mongodb+srv://` 和 `completion`，后续位置参数做文件补全，不猜测主机名或数据库名。flag 候选与 `--help` 使用同一份定义生成，新增 flag 不会漂移漏掉。
+
+外层补全与 REPL 内置的 Tab 补全/语法高亮（命令、数据库、集合、JS/SQL 方法）相互独立，后者行为保持不变；补全脚本只作用于在交互式 shell 中输入 `mongo-go` 命令行参数。
+
+Bash 安装示例：
+
+```bash
+# 当前 shell 立即生效
+source <(mongo-go completion bash)
+
+# 或写入 bash 补全目录持久生效
+mkdir -p ~/.local/share/bash-completion/completions
+mongo-go completion bash > ~/.local/share/bash-completion/completions/mongo-go
+# macOS Homebrew 示例：
+# mongo-go completion bash > "$(brew --prefix)/etc/bash_completion.d/mongo-go"
+```
+
+Zsh 安装示例：
+
+```zsh
+# 当前 shell 立即生效（先初始化 compinit）
+autoload -Uz compinit && compinit
+source <(mongo-go completion zsh)
+
+# 或以 _mongo-go 为名写入 $fpath 中的补全目录持久生效
+mkdir -p ~/.zsh/completions
+mongo-go completion zsh > ~/.zsh/completions/_mongo-go
+# 在 ~/.zshrc 的 compinit 之前加入一次：
+# fpath=(~/.zsh/completions $fpath)
+# autoload -Uz compinit && compinit
+```
+
+Fish 安装示例：
+
+```fish
+# 当前 shell 立即生效
+mongo-go completion fish | source
+
+# 或写入 fish 补全目录持久生效
+mkdir -p ~/.config/fish/completions
+mongo-go completion fish > ~/.config/fish/completions/mongo-go.fish
+```
+
 ## 写保护（`WriteGuard`）
 
 所有写保护统一由单一判定点 `WriteGuard.Check(op, policy)` 决定；策略挂在会话/引擎层，跨 `db.getSiblingDB(...)`、`use` 与重连持续生效：
@@ -440,6 +488,7 @@ mongo-go/
 ├── internal/
 │   ├── bsonconv/       # JS 与 BSON 双向转换及 BSON 辅助函数
 │   ├── client/         # MongoDB Driver v2 会话、TLS、认证与提示符状态
+│   ├── completion/     # 外层 shell 补全脚本生成器（bash/zsh/fish）
 │   ├── config/         # 兼容 mongosh 的参数与 URI 解析
 │   ├── engine/         # Goja JS 引擎、Shell 预处理器及 db/collection/cursor/rs/sh 实现
 │   ├── output/         # 彩色 Pretty 输出、Extended JSON 与 ASCII 表格格式化
