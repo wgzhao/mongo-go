@@ -193,14 +193,24 @@ func TestEJSONParseOptionsAndQueryUsableTypes(t *testing.T) {
 	vm := goja.New()
 	RegisterHelpers(vm)
 
-	// Default parse accepts relaxed forms; relaxed:false rejects them.
+	// Default parse accepts both relaxed and canonical forms.
 	if _, err := vm.RunString(`EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}')`); err != nil {
 		t.Fatalf("default relaxed parse failed: %v", err)
 	}
-	if _, err := vm.RunString(`EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}', {relaxed:false})`); err == nil {
-		t.Fatal("expected relaxed date to be rejected when relaxed:false")
-	} else if !strings.Contains(err.Error(), "EJSON.parse") {
-		t.Fatalf("unexpected relaxed:false error: %v", err)
+	if _, err := vm.RunString(`EJSON.parse('{"at":{"$date":{"$numberLong":"1704164645678"}}}')`); err != nil {
+		t.Fatalf("default canonical parse failed: %v", err)
+	}
+	// explicit relaxed:true also accepts both relaxed and canonical input.
+	if _, err := vm.RunString(`EJSON.parse('{"at":{"$date":{"$numberLong":"1704164645678"}}}', {relaxed:true})`); err != nil {
+		t.Fatalf("relaxed:true canonical parse failed: %v", err)
+	}
+	// relaxed:false and canonical:true both reject relaxed BSON wrappers.
+	for _, opts := range []string{`{relaxed:false}`, `{canonical:true}`} {
+		if _, err := vm.RunString(`EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}', ` + opts + `)`); err == nil {
+			t.Fatalf("expected relaxed date to be rejected with %s", opts)
+		} else if !strings.Contains(err.Error(), "EJSON.parse") {
+			t.Fatalf("unexpected %s error: %v", opts, err)
+		}
 	}
 	// Canonical mode still accepts plain JSON scalars/numbers and documents;
 	// only relaxed BSON wrappers are rejected.
@@ -217,14 +227,16 @@ func TestEJSONParseOptionsAndQueryUsableTypes(t *testing.T) {
 	if err != nil || scalar.ToInteger() != 42 {
 		t.Fatalf("canonical parse of plain scalar = %v (err %v)", scalar, err)
 	}
-	val, err := vm.RunString(`EJSON.parse('{"at":{"$date":{"$numberLong":"1704164645678"}}}', {relaxed:false})`)
-	if err != nil {
-		t.Fatalf("canonical parse failed: %v", err)
-	}
-	_ = vm.Set("canonicalDoc", val)
-	out, err := vm.RunString(`canonicalDoc.at.toISOString()`)
-	if err != nil || out.String() != "2024-01-02T03:04:05.678Z" {
-		t.Fatalf("canonical date parsed as %v (err %v)", out, err)
+	for _, opts := range []string{`{relaxed:false}`, `{canonical:true}`} {
+		val, err := vm.RunString(`EJSON.parse('{"at":{"$date":{"$numberLong":"1704164645678"}}}', ` + opts + `)`)
+		if err != nil {
+			t.Fatalf("canonical parse with %s failed: %v", opts, err)
+		}
+		_ = vm.Set("canonicalDoc", val)
+		out, err := vm.RunString(`canonicalDoc.at.toISOString()`)
+		if err != nil || out.String() != "2024-01-02T03:04:05.678Z" {
+			t.Fatalf("canonical date parsed with %s as %v (err %v)", opts, out, err)
+		}
 	}
 
 	// Parsed EJSON must convert back to exact BSON types for use as query conditions.

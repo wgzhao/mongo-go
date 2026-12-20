@@ -39,7 +39,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
 
 - **Zero-CGO Single Binary**: Built on `go.mongodb.org/mongo-driver/v2` with `CGO_ENABLED=0`—no Node.js runtime, fast startup, and easy cross-platform distribution.
 - **Embedded JavaScript Engine**: Powered by `github.com/dop251/goja` with `db.<collection>` dynamic proxies, supporting native JS expressions, variables, regex literals (`/pattern/i`), and chained cursors.
-- **Built-in SQL-Like Query Engine**: Run `SELECT`, `WITH` CTEs, subqueries, `UNNEST`, `CASE WHEN` & scalar functions, `INSERT` / `ON CONFLICT` UPSERT, `UPDATE`, `DELETE`, and `EXPLAIN` directly in the shell—with `table`, `json`, `csv`, `tsv`, `markdown`, and `vertical` (MySQL `\G` style) output formats (`\format`), file export (`\out`), and execution timing (`\timing`).
+- **Built-in SQL-Like Query Engine**: Run `SELECT`, `WITH` CTEs, subqueries, `UNNEST`, `CASE WHEN` & scalar functions, `INSERT` / `ON CONFLICT` UPSERT, `UPDATE`, `DELETE`, `EXPLAIN`, and `EXPLAIN ANALYZE` directly in the shell—with `table`, `json`, `csv`, `tsv`, `markdown`, and `vertical` (MySQL `\G` style) output formats (`\format`), file export (`\out`), and execution timing (`\timing`).
 - **Familiar `mongosh` Experience**:
   - Shell commands: `show dbs`, `show collections`, `show indexes [from|on] <coll>`, `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help` / `help("<topic>")`, `exit`/`quit`, and runtime `\connect [<mongodb-uri>]` connection switching.
   - BSON helpers: `ObjectId()` (including `new ObjectId()` and static `ObjectId.isValid()`), `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
@@ -62,7 +62,7 @@ Download the latest static binary archive for your platform (`linux/amd64`, `lin
 
 ```bash
 # Example: Linux amd64 (replace version, OS, and arch as needed)
-tar -xzf mongo-go_v0.7.0_linux_amd64.tar.gz
+tar -xzf mongo-go_v0.8.0_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
@@ -477,7 +477,7 @@ Profiles never store plaintext passwords: `--save-profile` strips passwords from
 
 ## Help & Error Guidance
 
-- `help()` prints the command overview; `help("<topic>")` (case-insensitive, also `help <topic>`) prints focused help and examples for `sql`, `find`, `format`, `crud`, `index`, `describe`, `cluster`, `connect`, `shell`, and `pset`. Unknown topics are reported on stderr with the sorted topic list (non-interactive exit code `1`; the REPL returns to the prompt).
+- `help()` prints the command overview; `help("<topic>")` (case-insensitive, also `help <topic>`) prints focused help and examples for `sql`, `find`, `format`, `crud`, `index`, `describe`, `cluster`, `connect`, `watch`, `shell`, and `pset`. Unknown topics are reported on stderr with the sorted topic list (non-interactive exit code `1`; the REPL returns to the prompt).
 - SQL lexer/parser errors report `Error: SQL syntax error at line L, column C: ...` with a `near:` snippet and a `hint:` fix suggestion (including did-you-mean for mistyped keywords such as `FORM → FROM`). Positions are absolute across `-f` files and stdin streams, and relative to the string/block for `--eval` and the REPL.
 - Unknown JS methods provide did-you-mean candidates (e.g. `Did you mean findOne?`), clearly mark unsupported high-frequency `mongosh` APIs (change streams, sessions/transactions, GridFS, Node.js runtime globals, `rs.*`/`sh.*` admin operations), or suggest `db.runCommand(...)`. Unsupported mongosh entry points print one actionable hint on stderr pointing to [docs/mongosh-compat.md](docs/mongosh-compat.md), and scripts still exit non-zero with clean stdout. Custom properties such as `db.users.x = 1` keep normal JS semantics.
 

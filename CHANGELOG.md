@@ -5,9 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.8.0] - 2026-12-20
 
 ### Added
+
+**v0.8.0 feature highlights (value + minimal usage):**
+
+- **SQL `EXPLAIN ANALYZE SELECT ...` (#24)**: See where MongoDB spends time and which index a read-only query uses without leaving the shell — `EXPLAIN ANALYZE SELECT name, age FROM users WHERE age >= 25;` (use `\format json` for a single machine-readable object).
+- **`--shell` init scripts then REPL (#25)**: Load context, variables, and session settings once and continue interactively on the same connection — `mongo-go mydb --shell init.js` or `mongo-go mydb --shell --eval 'use shop; var threshold = 10'`.
+- **Interactive output pager `PAGER` / `\pset pager` (#26)**: Read long or wide REPL results comfortably with `less -SR` by default and control paging at runtime — `PAGER='less -SR' mongo-go mydb` or `\pset pager on|off|always|default|<command>`.
+- **`mongosh` compatibility pack (#27)**: Use familiar `ObjectId.isValid`, `db.getMongo()`, and `EJSON.stringify` / `EJSON.parse` round-trips, with actionable guidance for unsupported entry points — `EJSON.parse(EJSON.stringify({ _id: ObjectId(), big: NumberLong("9007199254740993") }))` (see `docs/mongosh-compat.md`).
+- **Live query watch `\watch` (#28)**: Re-run the last read-only query on an interval to monitor changing data — `SELECT count(*) FROM users;` then `\watch 2 5` (or `\watch 0.5` on a TTY).
+- **Runtime connection switching `\connect` (#29)**: Switch databases or clusters at runtime without losing variables or restarting — `\connect mongodb://localhost:27017/shop` (or `\connect` to print the password-masked current summary).
+- **Outer shell completion (#30)**: Complete `mongo-go` flags, enum values, files, and URIs in bash, zsh, or fish — `source <(mongo-go completion bash)` (see Shell Completion in the README for zsh/fish).
 
 - **Outer Shell Completion (`mongo-go completion bash|zsh|fish`) (`internal/completion/`, `internal/config/`, `cmd/mongo-go/`)**:
   - Added the offline `mongo-go completion bash|zsh|fish` subcommand. It writes only the completion script to stdout and exits `0` without parsing connection options, loading profiles, reading MongoDB URIs/environment connection settings, connecting to a server, printing a banner, or requiring `--nodb`; output is deterministic for a given shell. Missing or unsupported shell names (for example `powershell`, `fishh`) and extra arguments are usage errors written to stderr with exit code `2` and empty stdout. The command never edits `~/.bashrc`, `~/.zshrc`, or fish configuration.
@@ -62,6 +72,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Respects existing syntax error `line:col` reporting, `--timeout` via operation context, `--readonly` allow (read-only), and `--dry-run` normal execution with exit code `0`.
   - Added unit snapshot tests with injected `explain("executionStats")` fixtures (timing excluded from snapshots, asserted non-negative), output-format/guard tests, and integration tests under `-tags=integration` covering MongoDB 7/8 COLLSCAN + advice, index creation IXSCAN + index name, aggregate `$lookup`/`$group`, and empty results.
   - Updated English/Chinese READMEs, `--help`, `help("sql")`, shell help, REPL completion/highlighting, and CHANGELOG.
+
+### Behavior Changes
+
+- **`JSToBSON` rejects function values**: JS functions are no longer silently converted into empty documents. Passing a function as a document, filter, update, array element, or EJSON value now returns an explicit `unsupported type function` error instead of producing an empty `{}` document. Migration: remove function values from query/update documents (or call the function first and pass its result).
+- **`EvalFile` mixed statement splitting now applies to ordinary `.js` files**: Any JavaScript script containing top-level shell commands (for example `use shop;`, `\format json;`, `\timing on;`) now executes statement-by-statement through `EvalAt`, so shell commands and session settings persist across the script and into `--shell` REPL; pure JavaScript files still execute whole-file.
+- **`--shell init.js` and ordinary script row limits are unified**: Init scripts (both `mongo-go init.js` and `mongo-go --shell init.js`) run with non-REPL defaults (SQL `SELECT` rows unlimited unless `--max-rows` or an explicit `\limit` is given). The interactive default of 1000 rows is applied only when the REPL actually starts and neither `--max-rows` nor a script `\limit` set a limit; a script `\limit 7` remains `7` in the REPL.
+- **`--readonly` persists across `\connect`**: Safety flags (`--readonly`, `--dry-run`, `--yes`) are process-level and stay active after switching connections. Writes remain blocked with exit code `3` under `--readonly` on the new connection; changing safety mode requires restarting the process.
+
+### Known Boundaries
+
+- **`EXPLAIN ANALYZE`** only supports read-only `SELECT` (Find/Aggregation); `UPDATE`/`DELETE`/`INSERT` and pipelines containing `$out`/`$merge` are rejected before execution. `LIMIT 0` uses `queryPlanner` with zero execution stats, and COLLSCAN index hints are only generated for AND-conjunction equality/range filters.
+- **`--shell` on non-TTY stdin** stays non-interactive and exits after scripts or stdin; script/eval failures exit non-zero without entering the REPL.
+- **PAGER / `\pset pager`** default is `less -SR`; paging only runs in the interactive REPL on a TTY and is disabled for pipes, redirection, scripts, `--eval`, `-f`, and non-interactive stdin. `\out` exports are never paged.
+- **`\watch`** defaults to a 2-second interval; non-TTY entry points (pipes, redirection, scripts, `--eval`, `--shell` init) must pass an explicit `count`. Only the previous successfully executed read-only query is replayed, and `\watch` is refused while `\out` is active.
+- **`\connect`** accepts only `mongodb://` and `mongodb+srv://` URIs (no profiles/aliases); a URI without a database selects `test` rather than inheriting the old database. On success, old cursors/handles are invalidated, the previous `\watch` query is cleared, and ordinary JS variables plus `\limit`/`\timing`/`\format`/`\pset` preferences are preserved.
+- **`mongo-go completion bash|zsh|fish`** only completes outer CLI arguments and does not replace REPL-internal completion; it never edits shell rc files and does not guess hosts or databases.
+- **`mongosh` compatibility** covers `ObjectId.isValid`, `db.getMongo()`, and `EJSON.stringify`/`EJSON.parse`; unsupported entry points (sessions/transactions, change streams, GridFS, Node.js runtime APIs, admin helpers) print an actionable hint to stderr pointing to `docs/mongosh-compat.md` and fail non-zero in scripts.
+- **EJSON canonical parsing**: default `EJSON.parse` accepts relaxed and canonical input; `{relaxed:false}` and `{canonical:true}` parse BSON wrappers in canonical form (plain JSON scalars/documents remain accepted, relaxed BSON wrappers are rejected).
 
 ## [0.7.0] - 2026-12-20
 
