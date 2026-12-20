@@ -299,7 +299,7 @@ func (e *Engine) printHelp() {
   use <db>                     Switch current database
   show collections / tables    Show collections in current database
   show indexes [from|on] <c>   Show indexes on a collection (columns: name, key, unique, sparse, expireAfterSeconds, partialFilterExpression, v, hidden)
-  DESCRIBE / DESC / \d <c> [LIMIT n]  Profile collection schema (default n=100, range 1-10000; full scan if M<=n else $sample; max 2 nested levels, 80-char examples, max 200 fields)
+  DESCRIBE / DESC / \d <c> [LIMIT n]  Profile collection schema (default n=100, range 1-10000; uses EstimatedDocumentCount estimate: full scan if M<=n else $sample; summary shows ~M for estimates; max 2 nested levels, 80-char examples, max 200 fields)
   show users / roles           Show users or roles in current database
   show profile                 Show 5 most recent system.profile entries
   show log [global|rs]         Show recent server log entries

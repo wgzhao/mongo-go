@@ -210,9 +210,20 @@ DELETE FROM users WHERE age < 18;
 EXPLAIN DELETE FROM users WHERE 1 = 1;
 
 -- 集合字段画像（DESCRIBE / DESC / \d）与索引查看（SHOW INDEXES）
--- 默认采样 100 条（显式 LIMIT 合法范围 1-10000）：当集合文档数 M <= N 时全量扫描，
--- 当 M > N 时使用 $sample 随机抽样。最多展开两层嵌套（a -> a.b -> a.b.c），示例值截断至 80 字符，
--- 最多展示 200 个字段。json/csv/tsv 或任意 \out 文件重定向时，采样元信息统一输出到 stderr，保持纯数据导出。
+-- 默认采样 100 条（显式 LIMIT 合法范围 1-10000）。集合总数来自 MongoDB
+-- EstimatedDocumentCount，这是估算值而非精确计数：当估算 M <= N 时最多读取 N+1 条
+-- 以确认是否耗尽（仅确认耗尽时标注 "(full scan)" 与精确总数；若估算偏低实际存在
+-- N+1 条，则只分析前 N 条并标注 "(partial scan)"，且 "~M" 不低于 N）；当 M > N 时使用
+-- $sample(size=N) 随机抽样。估算总数统一显示为 "~M"（如 Sampled 3 of ~250 documents）。
+-- 最多展开两层嵌套（a -> a.b -> a.b.c），示例值截断至 80 字符，最多展示 200 个字段。
+-- json/csv/tsv 或任意 \out 文件重定向时，采样元信息统一输出到 stderr，保持纯数据导出。
+-- 裸 DESC/DESCRIBE（仅含尾随分号/空白/注释）会识别为缺少集合名的语法错误并附带
+-- 行列号与修复提示；desc = 1、desc()、desc.x、var desc = 1、print(desc)、
+-- db.desc.find() 等 JS 表达式仍按 JS 执行。SHOW INDEXES 对不存在的集合报错
+-- Collection "<db>.<coll>" not found.（退出码 1，与 DESCRIBE 一致），集合存在但无索引
+-- 时输出友好空结果（退出码 0）。SHOW INDEXES 的 JSON 输出保持列类型一致：
+-- unique/sparse/hidden 为布尔值（未设置时 false），v/expireAfterSeconds 为数字或 null，
+-- partialFilterExpression 为 JSON 对象或 null；table/csv/tsv 仍保持人类可读展示。
 DESCRIBE users;
 DESC orders LIMIT 500;
 \d users 200;

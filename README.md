@@ -210,10 +210,25 @@ DELETE FROM users WHERE age < 18;
 EXPLAIN DELETE FROM users WHERE 1 = 1;
 
 -- Inspect collection schema (DESCRIBE / DESC / \d) & indexes (SHOW INDEXES)
--- Default sample limit is 100 (allowed range: 1-10000). Performs a full scan when
--- total docs M <= N, or uses MongoDB $sample when M > N. Expands up to 2 nested
--- levels (a -> a.b -> a.b.c), truncates example values to 80 chars, and caps display
--- at 200 fields. Sampling metadata goes to stderr for json/csv/tsv and any \out export.
+-- Default sample limit is 100 (allowed range: 1-10000). The document total comes from
+-- MongoDB EstimatedDocumentCount, which is an estimate (not an exact count): if the
+-- estimated M <= N, up to N+1 docs are read to verify exhaustion (only exhausted scans
+-- are labeled "(full scan)" with an exact total; if the estimate was too low and N+1
+-- docs exist, only the first N are analyzed and labeled "(partial scan)" with "~M" >= N);
+-- if M > N, MongoDB $sample with size N is used. Summaries show estimated totals as
+-- "~M" (e.g. "Sampled 3 of ~250 documents (random sample)").
+-- Expands up to 2 nested levels (a -> a.b -> a.b.c), truncates example values to 80
+-- chars, and caps display at 200 fields. Sampling metadata goes to stderr for
+-- json/csv/tsv and any \out export. A bare DESC/DESCRIBE statement (trailing ;/space/
+-- comment only) is reported as a missing-collection syntax error with line/column and
+-- hint; JS expressions such as desc = 1, desc(), desc.x, var desc = 1, print(desc),
+-- and db.desc.find() keep executing as JS. SHOW INDEXES on a nonexistent collection
+-- errors with Collection "<db>.<coll>" not found. (exit 1), matching DESCRIBE; an
+-- existing collection with no indexes returns a friendly empty result (exit 0).
+-- JSON output of SHOW INDEXES uses consistent column types: unique/sparse/hidden are
+-- booleans (false when unset), v/expireAfterSeconds are numbers or null, and
+-- partialFilterExpression is a JSON object or null; table/csv/tsv keep human-readable
+-- values (missing optional fields blank).
 DESCRIBE users;
 DESC orders LIMIT 500;
 \d users 200;

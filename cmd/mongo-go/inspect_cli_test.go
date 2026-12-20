@@ -58,8 +58,9 @@ func fixedCLISample() engine.InspectSampleResult {
 				{Key: "profile", Value: bson.D{{Key: "city", Value: "Shanghai"}}},
 			},
 		},
-		TotalDocs:    250,
-		RandomSample: true,
+		TotalDocs:      250,
+		RandomSample:   true,
+		TotalEstimated: true,
 	}
 }
 
@@ -104,7 +105,7 @@ func TestDescribeCLIEvalMode(t *testing.T) {
 		if out1 != out2 {
 			t.Fatalf("DESCRIBE output must be deterministic:\n--- run1 ---\n%s\n--- run2 ---\n%s", out1, out2)
 		}
-		for _, want := range []string{"profile.city", "Sampled 2 of 250 documents (random sample)"} {
+		for _, want := range []string{"profile.city", "Sampled 2 of ~250 documents (random sample)"} {
 			if !strings.Contains(out1, want) {
 				t.Fatalf("stdout missing %q:\n%s", want, out1)
 			}
@@ -141,7 +142,7 @@ func TestDescribeCLIEvalMode(t *testing.T) {
 				if strings.Contains(stdout, "Sampled") || strings.Contains(stdout, "SQL output format set") {
 					t.Fatalf("stdout must be pure row data, got:\n%s", stdout)
 				}
-				if !strings.Contains(errOut.String(), "Sampled 2 of 250 documents (random sample)") {
+				if !strings.Contains(errOut.String(), "Sampled 2 of ~250 documents (random sample)") {
 					t.Fatalf("stderr missing sample note: %q", errOut.String())
 				}
 				switch tc.name {
@@ -231,7 +232,7 @@ func TestDescribeCLIFileMode(t *testing.T) {
 		if code != 0 || exited {
 			t.Fatalf("evalFilesTo = (%d,%v), stderr=%q", code, exited, errOut.String())
 		}
-		if !strings.Contains(out.String(), "profile.city") || !strings.Contains(out.String(), "Sampled 2 of 250 documents (random sample)") {
+		if !strings.Contains(out.String(), "profile.city") || !strings.Contains(out.String(), "Sampled 2 of ~250 documents (random sample)") {
 			t.Fatalf("unexpected file-mode stdout:\n%s", out.String())
 		}
 		if errOut.Len() != 0 {
@@ -258,7 +259,7 @@ func TestDescribeCLIFileMode(t *testing.T) {
 		if err := json.Unmarshal([]byte(out.String()), &rows); err != nil || len(rows) == 0 {
 			t.Fatalf("stdout is not pure JSON: err=%v\n%s", err, out.String())
 		}
-		if !strings.Contains(errOut.String(), "Sampled 2 of 250 documents (random sample)") {
+		if !strings.Contains(errOut.String(), "Sampled 2 of ~250 documents (random sample)") {
 			t.Fatalf("stderr missing sample note: %q", errOut.String())
 		}
 	})
@@ -296,7 +297,7 @@ func TestDescribeCLIStdinMode(t *testing.T) {
 		got := out.String()
 		if !strings.Contains(got, `db.users.find({"age":{"$gt":20}}`) ||
 			!strings.Contains(got, "profile.city") ||
-			!strings.Contains(got, "Sampled 2 of 250 documents (random sample)") {
+			!strings.Contains(got, "Sampled 2 of ~250 documents (random sample)") {
 			t.Fatalf("unexpected stdin output:\n%s", got)
 		}
 		if errOut.Len() != 0 {
@@ -318,7 +319,7 @@ func TestDescribeCLIStdinMode(t *testing.T) {
 		if err := json.Unmarshal([]byte(out.String()), &rows); err != nil || len(rows) == 0 {
 			t.Fatalf("stdout is not pure JSON: err=%v\n%s", err, out.String())
 		}
-		if !strings.Contains(errOut.String(), "Sampled 2 of 250 documents (random sample)") {
+		if !strings.Contains(errOut.String(), "Sampled 2 of ~250 documents (random sample)") {
 			t.Fatalf("stderr missing sample note: %q", errOut.String())
 		}
 	})
@@ -330,11 +331,36 @@ func TestDescribeCLIStdinMode(t *testing.T) {
 		if code := evalStdinTo(strings.NewReader("DESC users LIMIT 0\n"), eng, errOut); code != 1 {
 			t.Fatalf("stdin code = %d, want 1", code)
 		}
-		if out.Len() != 0 || !strings.Contains(errOut.String(), "Error: LIMIT 0 out of range") {
-			t.Fatalf("stdout=%q stderr=%q", out.String(), errOut.String())
+		stderr := errOut.String()
+		if out.Len() != 0 ||
+			!strings.Contains(stderr, "Error: SQL syntax error at line 1, column 18: LIMIT 0 out of range") ||
+			!strings.Contains(stderr, "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]") {
+			t.Fatalf("stdout=%q stderr=%q", out.String(), stderr)
 		}
 		if backend.sampleCalls != 0 {
 			t.Fatalf("invalid limit must not sample")
+		}
+	})
+
+	t.Run("stdin_bare_desc_exit_1_with_hint", func(t *testing.T) {
+		backend := newCLIMockBackend()
+		eng, out, errOut := newInspectCLIEngine(t, "", backend)
+		if code := evalStdinTo(strings.NewReader("desc\n"), eng, errOut); code != 1 {
+			t.Fatalf("stdin bare desc code = %d, want 1", code)
+		}
+		stderr := errOut.String()
+		if out.Len() != 0 ||
+			!strings.Contains(stderr, "SQL syntax error at line 1, column 1: missing collection name") ||
+			!strings.Contains(stderr, "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]") {
+			t.Fatalf("stdout=%q stderr=%q", out.String(), stderr)
+		}
+
+		// Multi-line --eval input keeps accurate line/column after leading comment.
+		eng2, out2, errOut2 := newInspectCLIEngine(t, "", backend)
+		code, done := evalExprsTo(eng2, []string{"-- header\ndesc"}, errOut2)
+		if code != 1 || !done || out2.Len() != 0 ||
+			!strings.Contains(errOut2.String(), "SQL syntax error at line 2, column 1: missing collection name") {
+			t.Fatalf("eval bare desc: code=%d done=%v stdout=%q stderr=%q", code, done, out2.String(), errOut2.String())
 		}
 	})
 
@@ -362,6 +388,18 @@ func TestDescribeCLIStdinMode(t *testing.T) {
 		}
 		if errOut.Len() != 0 {
 			t.Fatalf("unexpected stderr: %q", errOut.String())
+		}
+	})
+
+	t.Run("stdin_show_indexes_missing_collection_exit_1", func(t *testing.T) {
+		backend := newCLIMockBackend()
+		backend.exists = false
+		eng, out, errOut := newInspectCLIEngine(t, "", backend)
+		if code := evalStdinTo(strings.NewReader("SHOW INDEXES FROM missing\n"), eng, errOut); code != 1 {
+			t.Fatalf("stdin code = %d, want 1", code)
+		}
+		if out.Len() != 0 || !strings.Contains(errOut.String(), `Error: Collection "test.missing" not found.`) {
+			t.Fatalf("stdout=%q stderr=%q", out.String(), errOut.String())
 		}
 	})
 }

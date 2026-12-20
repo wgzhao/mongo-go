@@ -6,6 +6,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -113,9 +114,10 @@ func fixedProfileDocs() []bson.D {
 func fixedProfileBackend() *mockInspectBackend {
 	m := newMockInspectBackend()
 	m.sample = InspectSampleResult{
-		Docs:         fixedProfileDocs(),
-		TotalDocs:    250,
-		RandomSample: true,
+		Docs:           fixedProfileDocs(),
+		TotalDocs:      250,
+		RandomSample:   true,
+		TotalEstimated: true,
 	}
 	return m
 }
@@ -169,10 +171,10 @@ func TestParseDescribeCommand(t *testing.T) {
 		{"\\d users -1", "out of range"},
 		{"DESCRIBE users LIMIT abc", "expected an integer"},
 		{"DESC users LIMIT 1.5", "expected an integer"},
-		{"DESCRIBE users LIMIT", "unexpected arguments"},
+		{"DESCRIBE users LIMIT", "LIMIT requires"},
 		{"DESCRIBE", "usage:"},
 		{"\\d", "usage:"},
-		{"DESCRIBE users extra", "unexpected arguments"},
+		{"DESCRIBE users extra", "unexpected argument"},
 		{`DESCRIBE "unterminated`, "unterminated"},
 	}
 	for _, tc := range invalid {
@@ -195,13 +197,15 @@ func TestParseDescribeCommand(t *testing.T) {
 		"SELECT * FROM desc",
 		"desc = 1",
 		"desc()",
+		"desc.x",
 		"var desc = 1",
+		"print(desc)",
+		"var desc = 1; desc",
 		"db.desc.find()",
 		"desc + 1",
 		"desc in obj",
 		"describe = 1",
 		"describe()",
-		"desc",
 		"\\dt users",
 	}
 	for _, input := range notDescribe {
@@ -286,7 +290,7 @@ func TestDescribeRoutingMultiStatementAndSQLRegression(t *testing.T) {
 		t.Fatalf("multi-statement EXPLAIN; DESC failed: %v", err)
 	}
 	got := out.String()
-	if !strings.Contains(got, `db.users.find({"age":{"$gt":20}}`) || !strings.Contains(got, "Sampled 2 of 250 documents") {
+	if !strings.Contains(got, `db.users.find({"age":{"$gt":20}}`) || !strings.Contains(got, "Sampled 2 of ~250 documents") {
 		t.Fatalf("unexpected multi-statement output:\n%s", got)
 	}
 	if backend.sampleCalls != 1 {
@@ -325,7 +329,7 @@ func TestDescribeRoutingAliasesAndJSGuard(t *testing.T) {
 				t.Fatalf("Eval(%q) sampled collection = %q, want %q", tc.cmd, backend.sampleColl, tc.wantColl)
 			}
 			if !strings.Contains(out.String(), "profile.city") ||
-				!strings.Contains(out.String(), "Sampled 2 of 250 documents (random sample)") {
+				!strings.Contains(out.String(), "Sampled 2 of ~250 documents (random sample)") {
 				t.Fatalf("unexpected describe output for %q:\n%s", tc.cmd, out.String())
 			}
 			if errOut.Len() != 0 {
@@ -335,7 +339,7 @@ func TestDescribeRoutingAliasesAndJSGuard(t *testing.T) {
 	}
 
 	// JS expressions must not be intercepted as DESCRIBE.
-	eng, _, _ := newInspectTestEngine(t)
+	eng, out, _ := newInspectTestEngine(t)
 	backend := fixedProfileBackend()
 	eng.SetInspectBackend(backend)
 	if _, err := eng.Eval("desc = 1"); err != nil {
@@ -350,6 +354,24 @@ func TestDescribeRoutingAliasesAndJSGuard(t *testing.T) {
 	if _, err := eng.Eval("function desc() { return 7 }; desc()"); err != nil {
 		t.Fatalf("Eval(desc()): %v", err)
 	}
+	// Mixed JS lines with a trailing bare desc identifier must remain JS.
+	out.Reset()
+	if _, err := eng.Eval("var desc = 1; desc"); err != nil {
+		t.Fatalf("Eval(var desc = 1; desc) must stay JS: %v", err)
+	}
+	if !strings.Contains(out.String(), "1") {
+		t.Fatalf("expected JS result 1, got %q", out.String())
+	}
+	if _, err := eng.Eval("desc = { x: 42 }; desc.x"); err != nil {
+		t.Fatalf("Eval(desc.x): %v", err)
+	}
+	out.Reset()
+	if _, err := eng.Eval("print(desc.x)"); err != nil {
+		t.Fatalf("Eval(print(desc)): %v", err)
+	}
+	if !strings.Contains(out.String(), "42") {
+		t.Fatalf("expected JS print(desc.x)=42, got %q", out.String())
+	}
 	if _, err := eng.Eval("db.desc.find()"); err == nil {
 		t.Fatal("expected db.desc.find() to fail with not-connected in --nodb, not describe")
 	} else if !strings.Contains(err.Error(), "not connected") {
@@ -357,6 +379,171 @@ func TestDescribeRoutingAliasesAndJSGuard(t *testing.T) {
 	}
 	if backend.sampleCalls != 0 {
 		t.Fatalf("JS expressions must not invoke describe sampler, got %d calls", backend.sampleCalls)
+	}
+}
+
+func TestInspectSyntaxErrorsLineColumnAndHint(t *testing.T) {
+	cases := []struct {
+		name     string
+		input    string
+		wantLine int
+		wantCol  int
+		wantSub  string
+		wantHint string
+	}{
+		{
+			name:     "bare_upper_DESC",
+			input:    "DESC",
+			wantLine: 1, wantCol: 1,
+			wantSub: "missing collection name", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "bare_lower_desc",
+			input:    "desc",
+			wantLine: 1, wantCol: 1,
+			wantSub: "missing collection name", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "bare_mixed_Desc_semicolon",
+			input:    "Desc;",
+			wantLine: 1, wantCol: 1,
+			wantSub: "missing collection name", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "bare_DESCRIBE",
+			input:    "DESCRIBE",
+			wantLine: 1, wantCol: 1,
+			wantSub: "missing collection name", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "bare_describe_with_trailing_comment",
+			input:    "describe /* trailing */",
+			wantLine: 1, wantCol: 1,
+			wantSub: "missing collection name", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "bare_backslash_d",
+			input:    "-- header\n  \\d",
+			wantLine: 2, wantCol: 3,
+			wantSub: "missing collection name", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "bare_desc_after_comments",
+			input:    "-- header\n  /* block */\n  desc",
+			wantLine: 3, wantCol: 3,
+			wantSub: "missing collection name", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "invalid_limit_zero_after_comment",
+			input:    "-- header\n  DESCRIBE users LIMIT 0",
+			wantLine: 2, wantCol: 24,
+			wantSub: "LIMIT 0 out of range: must be between 1 and 10000", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "invalid_limit_99999_block_comment",
+			input:    "/* c */ DESC users LIMIT 99999",
+			wantLine: 1, wantCol: 26,
+			wantSub: "LIMIT 99999 out of range: must be between 1 and 10000", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "invalid_limit_non_integer_backslash_d",
+			input:    "-- c\n/* b */\n   \\d users xyz",
+			wantLine: 3, wantCol: 13,
+			wantSub: "expected an integer between 1 and 10000", wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "unexpected_extra_argument",
+			input:    "DESCRIBE users LIMIT 5 extra",
+			wantLine: 1, wantCol: 24,
+			wantSub: `unexpected argument "extra"`, wantHint: "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]",
+		},
+		{
+			name:     "show_indexes_missing_collection",
+			input:    "-- header\n  SHOW INDEXES FROM",
+			wantLine: 2, wantCol: 3,
+			wantSub: "missing collection name", wantHint: "hint: usage: SHOW INDEXES [FROM|ON] <collection>",
+		},
+		{
+			name:     "show_indexes_extra_token",
+			input:    "SHOW INDEXES FROM users extra",
+			wantLine: 1, wantCol: 25,
+			wantSub: `unexpected token "extra"`, wantHint: "hint: usage: SHOW INDEXES [FROM|ON] <collection>",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			if strings.HasPrefix(strings.TrimSpace(strings.TrimLeft(strings.Split(tc.input, "\n")[0], " -/")), "show") ||
+				strings.Contains(tc.input, "SHOW INDEXES") {
+				_, _, err = parseShowIndexesCommand(tc.input)
+			} else {
+				_, _, err = parseDescribeCommand(tc.input)
+			}
+			if err == nil {
+				t.Fatalf("expected syntax error for %q", tc.input)
+			}
+			msg := err.Error()
+			wantPrefix := fmt.Sprintf("SQL syntax error at line %d, column %d: ", tc.wantLine, tc.wantCol)
+			if !strings.HasPrefix(msg, wantPrefix) {
+				t.Fatalf("error for %q = %q, want prefix %q", tc.input, msg, wantPrefix)
+			}
+			if !strings.Contains(msg, tc.wantSub) {
+				t.Fatalf("error for %q = %q, want substring %q", tc.input, msg, tc.wantSub)
+			}
+			if !strings.Contains(msg, tc.wantHint) {
+				t.Fatalf("error for %q = %q, want hint %q", tc.input, msg, tc.wantHint)
+			}
+		})
+	}
+}
+
+func TestBareDescribeUsageErrorsAndJSExpressions(t *testing.T) {
+	for _, input := range []string{"DESC", "desc", "Desc", "DESCRIBE", "describe", "desc;", "-- c\nDESCRIBE", "/* c */ \\d"} {
+		eng, out, _ := newInspectTestEngine(t)
+		backend := fixedProfileBackend()
+		eng.SetInspectBackend(backend)
+		_, err := eng.Eval(input)
+		if err == nil {
+			t.Fatalf("Eval(%q) expected missing-collection syntax error", input)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, "SQL syntax error at line ") ||
+			!strings.Contains(msg, "missing collection name") ||
+			!strings.Contains(msg, "hint: usage: DESCRIBE <collection> [LIMIT <1-10000>]") {
+			t.Fatalf("Eval(%q) unexpected error: %v", input, err)
+		}
+		if strings.Contains(msg, "ReferenceError") || strings.Contains(msg, "is not defined") {
+			t.Fatalf("bare DESC/DESCRIBE must not fall through to JS: %v", err)
+		}
+		if out.Len() != 0 || backend.sampleCalls != 0 {
+			t.Fatalf("Eval(%q) should not sample or output: out=%q calls=%d", input, out.String(), backend.sampleCalls)
+		}
+	}
+
+	// JS forms remain JS (not syntax errors from DESCRIBE routing).
+	eng, out, _ := newInspectTestEngine(t)
+	backend := fixedProfileBackend()
+	eng.SetInspectBackend(backend)
+	for _, input := range []string{
+		"desc = 1",
+		"var desc = 1; desc",
+		"var desc = 2; print(desc)",
+		"desc = { x: 3 }; desc.x",
+		"desc = function() { return 4 }; desc()",
+		"db.desc.find()",
+	} {
+		out.Reset()
+		_, err := eng.Eval(input)
+		if input == "db.desc.find()" {
+			if err == nil || !strings.Contains(err.Error(), "not connected") {
+				t.Fatalf("Eval(%q) expected JS not-connected error, got %v", input, err)
+			}
+		} else if err != nil {
+			t.Fatalf("Eval(%q) must execute as JS, got error: %v", input, err)
+		}
+	}
+	if backend.sampleCalls != 0 {
+		t.Fatalf("JS expressions must never invoke describe sampler, got %d calls", backend.sampleCalls)
 	}
 }
 
@@ -694,6 +881,109 @@ func TestFormatExampleValueTruncation(t *testing.T) {
 	if utf8.RuneCountInString(gotObj) > 80 {
 		t.Fatalf("object example length = %d > 80: %q", utf8.RuneCountInString(gotObj), gotObj)
 	}
+
+	// Huge float64/float32 examples must also be truncated to maxLen (80 runes).
+	for _, tc := range []struct {
+		name string
+		val  any
+	}{
+		{"float64_max", 1.2345678901234567e+308},
+		{"float32_max", float32(3.4028235e+38)},
+		{"float64_neg", -1.2345678901234567e+308},
+		{"float64_pos_inf", math.Inf(1)},
+		{"float64_neg_inf", math.Inf(-1)},
+		{"float64_nan", math.NaN()},
+		{"float64_small", 1.5},
+	} {
+		got := formatExampleValue(tc.val, DefaultProfileMaxExampleLen)
+		if n := utf8.RuneCountInString(got); n > DefaultProfileMaxExampleLen {
+			t.Fatalf("%s example length = %d > %d: %q", tc.name, n, DefaultProfileMaxExampleLen, got)
+		}
+		switch tc.name {
+		case "float64_pos_inf":
+			if got != "Infinity" {
+				t.Fatalf("+Inf example = %q, want Infinity", got)
+			}
+		case "float64_neg_inf":
+			if got != "-Infinity" {
+				t.Fatalf("-Inf example = %q, want -Infinity", got)
+			}
+		case "float64_nan":
+			if got != "NaN" {
+				t.Fatalf("NaN example = %q, want NaN", got)
+			}
+		case "float64_small":
+			if got != "1.5" {
+				t.Fatalf("1.5 example = %q, want 1.5", got)
+			}
+		case "float64_max", "float64_neg":
+			if !strings.HasSuffix(got, "...") {
+				t.Fatalf("%s example should be truncated with ellipsis: %q", tc.name, got)
+			}
+		}
+	}
+}
+
+func TestClassifyFullScanResultEstimateLowTruncation(t *testing.T) {
+	makeDocs := func(n int) []bson.D {
+		docs := make([]bson.D, 0, n)
+		for i := 0; i < n; i++ {
+			docs = append(docs, bson.D{{Key: "n", Value: int32(i)}})
+		}
+		return docs
+	}
+
+	// Exhausted before limit: exact total known, true full scan, no "~".
+	full := classifyFullScanResult(makeDocs(5), 10, 3)
+	if len(full.Docs) != 5 || full.TotalDocs != 5 || full.TotalEstimated || full.PartialScan || full.RandomSample {
+		t.Fatalf("exhausted full scan result = %+v, want exact total 5 full scan", full)
+	}
+	exactAtLimit := classifyFullScanResult(makeDocs(10), 10, 2)
+	if len(exactAtLimit.Docs) != 10 || exactAtLimit.TotalDocs != 10 || exactAtLimit.TotalEstimated || exactAtLimit.PartialScan {
+		t.Fatalf("exactly N docs exhausted result = %+v, want exact full scan", exactAtLimit)
+	}
+
+	// Estimate too low: N+1 docs fetched -> only first N profiled, partial scan, ~M >= N.
+	partial := classifyFullScanResult(makeDocs(11), 10, 3)
+	if len(partial.Docs) != 10 {
+		t.Fatalf("partial scan docs = %d, want 10", len(partial.Docs))
+	}
+	if !partial.PartialScan || !partial.TotalEstimated || partial.RandomSample {
+		t.Fatalf("partial scan flags = %+v, want PartialScan+TotalEstimated only", partial)
+	}
+	if partial.TotalDocs < 10 {
+		t.Fatalf("partial scan ~M = %d must be >= N (10)", partial.TotalDocs)
+	}
+
+	// Summary wording for partial scan must not claim (full scan) or random sample.
+	eng, out, _ := newInspectTestEngine(t)
+	m := newMockInspectBackend()
+	m.sample = partial
+	eng.SetInspectBackend(m)
+	if _, err := eng.Eval("DESCRIBE users LIMIT 10"); err != nil {
+		t.Fatalf("DESCRIBE partial scan: %v", err)
+	}
+	got := out.String()
+	if strings.Contains(got, "(full scan)") {
+		t.Fatalf("estimate-low truncated result must never be labeled full scan:\n%s", got)
+	}
+	if !strings.Contains(got, "Sampled 10 of ~11 documents (partial scan)") {
+		t.Fatalf("unexpected partial scan summary:\n%s", got)
+	}
+
+	// Estimate-based random sample summary shows ~M.
+	if !strings.Contains(got, "partial scan") {
+		t.Fatal("expected partial scan marker")
+	}
+	eng2, out2, _ := newInspectTestEngine(t)
+	eng2.SetInspectBackend(fixedProfileBackend())
+	if _, err := eng2.Eval("DESCRIBE users"); err != nil {
+		t.Fatalf("DESCRIBE random sample: %v", err)
+	}
+	if !strings.Contains(out2.String(), "Sampled 2 of ~250 documents (random sample)") ||
+		strings.Contains(out2.String(), "of 250 documents") {
+		t.Fatalf("estimate total must be rendered with ~M:\n%s", out2.String())
+	}
 }
 
 func TestBuildSamplePipelineAndBackendDeadline(t *testing.T) {
@@ -878,7 +1168,7 @@ func TestDescribeFormatsAndStdoutStderrContract(t *testing.T) {
 			}
 			stdout := out.String()
 			stderr := errOut.String()
-			sampleNote := "Sampled 2 of 250 documents (random sample)"
+			sampleNote := "Sampled 2 of ~250 documents (random sample)"
 			const moreMarker = "... 0 more fields"
 
 			switch format {
@@ -1034,7 +1324,7 @@ func TestDescribeOutRedirectKeepsExportedFilePureData(t *testing.T) {
 			if strings.Contains(out.String(), "_id") || strings.Contains(out.String(), "Sampled") {
 				t.Fatalf("console out leaked data/metadata during \\out: %q", out.String())
 			}
-			if !strings.Contains(errOut.String(), "Sampled 2 of 250 documents (random sample)") {
+			if !strings.Contains(errOut.String(), "Sampled 2 of ~250 documents (random sample)") {
 				t.Fatalf("stderr missing sampling note during \\out: %q", errOut.String())
 			}
 			if strings.Contains(errOut.String(), moreFieldsPrefix) {
@@ -1149,7 +1439,7 @@ func TestDescribeResponsiveInInteractiveAndNonInteractiveModes(t *testing.T) {
 				t.Fatalf("DESCRIBE users: %v", err)
 			}
 			got := out.String()
-			if !strings.Contains(got, "profile.city") || !strings.Contains(got, "Sampled 2 of 250 documents (random sample)") {
+			if !strings.Contains(got, "profile.city") || !strings.Contains(got, "Sampled 2 of ~250 documents (random sample)") {
 				t.Fatalf("unexpected output (interactive=%v):\n%s", interactive, got)
 			}
 			if strings.Contains(got, "Type \"it\" for more") || strings.Contains(got, "truncated") {

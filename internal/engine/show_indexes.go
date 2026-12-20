@@ -114,65 +114,159 @@ func formatPartialFilterExpr(v any) string {
 	}
 }
 
-// FormatIndexRows converts raw listIndexes BSON documents into structured table rows.
+type indexDocFields struct {
+	name         string
+	keyVal       any
+	uniqueSet    bool
+	unique       bool
+	sparseSet    bool
+	sparse       bool
+	ttlSet       bool
+	ttlVal       int64
+	partialVal   any
+	partialStr   string
+	versionVal   any
+	versionIsNum bool
+	versionNum   int64
+	hiddenSet    bool
+	hidden       bool
+}
+
+func parseIndexDoc(idx bson.D) indexDocFields {
+	var f indexDocFields
+	for _, elem := range idx {
+		switch elem.Key {
+		case "name":
+			if s, ok := elem.Value.(string); ok {
+				f.name = s
+			} else if elem.Value != nil {
+				f.name = fmt.Sprintf("%v", elem.Value)
+			}
+		case "key":
+			f.keyVal = elem.Value
+		case "unique":
+			if b, ok := elem.Value.(bool); ok {
+				f.uniqueSet = true
+				f.unique = b
+			}
+		case "sparse":
+			if b, ok := elem.Value.(bool); ok {
+				f.sparseSet = true
+				f.sparse = b
+			}
+		case "expireAfterSeconds":
+			if sec, ok := toInt64Value(elem.Value); ok {
+				f.ttlSet = true
+				f.ttlVal = sec
+			}
+		case "partialFilterExpression":
+			if elem.Value != nil {
+				f.partialVal = normalizePartialFilterValue(elem.Value)
+				f.partialStr = formatPartialFilterExpr(elem.Value)
+			}
+		case "v":
+			if v, ok := toInt64Value(elem.Value); ok {
+				f.versionIsNum = true
+				f.versionNum = v
+				f.versionVal = v
+			} else if elem.Value != nil {
+				f.versionVal = fmt.Sprintf("%v", elem.Value)
+			}
+		case "hidden":
+			if b, ok := elem.Value.(bool); ok {
+				f.hiddenSet = true
+				f.hidden = b
+			}
+		}
+	}
+	return f
+}
+
+func normalizePartialFilterValue(v any) any {
+	switch doc := v.(type) {
+	case bson.D:
+		return doc
+	case bson.M:
+		return sortedBSONMapToDoc(doc)
+	case map[string]any:
+		return sortedAnyMapToDoc(doc)
+	default:
+		return v
+	}
+}
+
+// FormatIndexRows converts raw listIndexes BSON documents into human-readable
+// table rows (missing optional fields are left blank).
 func FormatIndexRows(idxs []bson.D) []bson.D {
 	rows := make([]bson.D, 0, len(idxs))
 	for _, idx := range idxs {
-		var (
-			name       string
-			keyVal     any
-			unique     any = ""
-			sparse     any = ""
-			ttlVal     any = ""
-			partialStr string
-			versionVal any = ""
-			hidden     any = ""
-		)
-		for _, elem := range idx {
-			switch elem.Key {
-			case "name":
-				if s, ok := elem.Value.(string); ok {
-					name = s
-				} else if elem.Value != nil {
-					name = fmt.Sprintf("%v", elem.Value)
-				}
-			case "key":
-				keyVal = elem.Value
-			case "unique":
-				if b, ok := elem.Value.(bool); ok {
-					unique = b
-				}
-			case "sparse":
-				if b, ok := elem.Value.(bool); ok {
-					sparse = b
-				}
-			case "expireAfterSeconds":
-				if sec, ok := toInt64Value(elem.Value); ok {
-					ttlVal = sec
-				}
-			case "partialFilterExpression":
-				partialStr = formatPartialFilterExpr(elem.Value)
-			case "v":
-				if v, ok := toInt64Value(elem.Value); ok {
-					versionVal = v
-				} else if elem.Value != nil {
-					versionVal = fmt.Sprintf("%v", elem.Value)
-				}
-			case "hidden":
-				if b, ok := elem.Value.(bool); ok {
-					hidden = b
-				}
-			}
+		f := parseIndexDoc(idx)
+		var uniqueVal any = ""
+		if f.uniqueSet {
+			uniqueVal = f.unique
+		}
+		var sparseVal any = ""
+		if f.sparseSet {
+			sparseVal = f.sparse
+		}
+		var ttlVal any = ""
+		if f.ttlSet {
+			ttlVal = f.ttlVal
+		}
+		var versionVal any = ""
+		if f.versionVal != nil {
+			versionVal = f.versionVal
+		}
+		var hiddenVal any = ""
+		if f.hiddenSet {
+			hiddenVal = f.hidden
 		}
 		rows = append(rows, bson.D{
-			{Key: "name", Value: name},
-			{Key: "key", Value: FormatIndexKey(keyVal)},
-			{Key: "unique", Value: unique},
-			{Key: "sparse", Value: sparse},
+			{Key: "name", Value: f.name},
+			{Key: "key", Value: FormatIndexKey(f.keyVal)},
+			{Key: "unique", Value: uniqueVal},
+			{Key: "sparse", Value: sparseVal},
 			{Key: "expireAfterSeconds", Value: ttlVal},
-			{Key: "partialFilterExpression", Value: partialStr},
+			{Key: "partialFilterExpression", Value: f.partialStr},
 			{Key: "v", Value: versionVal},
-			{Key: "hidden", Value: hidden},
+			{Key: "hidden", Value: hiddenVal},
+		})
+	}
+	return rows
+}
+
+// FormatIndexRowsJSON converts raw listIndexes BSON documents into JSON-friendly
+// rows with consistent column types:
+//   - unique / sparse / hidden: JSON boolean (false when unset)
+//   - v / expireAfterSeconds: JSON number when present, null when missing
+//   - partialFilterExpression: JSON object when present, null when missing
+func FormatIndexRowsJSON(idxs []bson.D) []bson.D {
+	rows := make([]bson.D, 0, len(idxs))
+	for _, idx := range idxs {
+		f := parseIndexDoc(idx)
+		var ttlVal any
+		if f.ttlSet {
+			ttlVal = f.ttlVal
+		}
+		var partialVal any
+		if f.partialVal != nil {
+			partialVal = f.partialVal
+		}
+		var versionVal any
+		if f.versionIsNum {
+			versionVal = f.versionNum
+		} else if f.versionVal != nil {
+			versionVal = f.versionVal
+		}
+		rows = append(rows, bson.D{
+			{Key: "name", Value: f.name},
+			{Key: "key", Value: FormatIndexKey(f.keyVal)},
+			{Key: "unique", Value: f.uniqueSet && f.unique},
+			{Key: "sparse", Value: f.sparseSet && f.sparse},
+			{Key: "expireAfterSeconds", Value: ttlVal},
+			{Key: "partialFilterExpression", Value: partialVal},
+			{Key: "v", Value: versionVal},
+			{Key: "hidden", Value: f.hiddenSet && f.hidden},
 		})
 	}
 	return rows
@@ -221,13 +315,13 @@ func (e *Engine) handleShowIndexes(collName string) error {
 		return fmt.Errorf("show indexes on %q failed: %s", collName, sanitizeInspectError(err))
 	}
 	if checked && !exists {
-		return e.renderEmptyInspectMessage(fmt.Sprintf("No indexes found on collection %q (collection not found).", ns))
+		return fmt.Errorf("Collection %q not found.", ns)
 	}
 
 	idxs, err := backend.ListIndexes(ctx, dbName, collName)
 	if err != nil {
 		if isNamespaceNotFound(err) {
-			return e.renderEmptyInspectMessage(fmt.Sprintf("No indexes found on collection %q (collection not found).", ns))
+			return fmt.Errorf("Collection %q not found.", ns)
 		}
 		return fmt.Errorf("show indexes on %q failed: %s", collName, sanitizeInspectError(err))
 	}
@@ -236,7 +330,12 @@ func (e *Engine) handleShowIndexes(collName string) error {
 		return e.renderEmptyInspectMessage(fmt.Sprintf("No indexes found on collection %q.", ns))
 	}
 
-	rows := FormatIndexRows(idxs)
+	var rows []bson.D
+	if e.isSQLJSONMode() {
+		rows = FormatIndexRowsJSON(idxs)
+	} else {
+		rows = FormatIndexRows(idxs)
+	}
 	noun := "indexes"
 	if len(rows) == 1 {
 		noun = "index"

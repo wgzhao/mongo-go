@@ -214,8 +214,35 @@ func TestShowIndexesFormatsAndOutRedirect(t *testing.T) {
 				if len(rows) != 3 || rows[1]["key"] != "{ email: 1, createdAt: -1 }" {
 					t.Fatalf("unexpected json rows: %+v", rows)
 				}
-				if _, ok := rows[0]["unique"]; !ok {
-					t.Fatalf("json row missing unique column: %+v", rows[0])
+				// JSON column type consistency: booleans always bool, numbers number/null,
+				// partialFilterExpression object/null.
+				for i, row := range rows {
+					for _, col := range []string{"unique", "sparse", "hidden"} {
+						if _, ok := row[col].(bool); !ok {
+							t.Fatalf("json row[%d].%s = %#v (%T), want bool", i, col, row[col], row[col])
+						}
+					}
+					if _, ok := row["v"].(float64); !ok {
+						t.Fatalf("json row[%d].v = %#v (%T), want number", i, row["v"], row["v"])
+					}
+				}
+				if rows[0]["unique"] != false || rows[0]["sparse"] != false || rows[0]["hidden"] != false ||
+					rows[0]["expireAfterSeconds"] != nil || rows[0]["partialFilterExpression"] != nil {
+					t.Fatalf("default _id index json row should use false/null, got: %+v", rows[0])
+				}
+				if rows[1]["unique"] != true || rows[1]["sparse"] != true || rows[1]["hidden"] != false ||
+					rows[1]["expireAfterSeconds"] != nil || rows[1]["partialFilterExpression"] != nil {
+					t.Fatalf("unique/sparse json row types wrong: %+v", rows[1])
+				}
+				if rows[2]["unique"] != false || rows[2]["sparse"] != false || rows[2]["hidden"] != true {
+					t.Fatalf("hidden json row types wrong: %+v", rows[2])
+				}
+				if exp, ok := rows[2]["expireAfterSeconds"].(float64); !ok || exp != 3600 {
+					t.Fatalf("expireAfterSeconds json = %#v (%T), want number 3600", rows[2]["expireAfterSeconds"], rows[2]["expireAfterSeconds"])
+				}
+				pfe, ok := rows[2]["partialFilterExpression"].(map[string]any)
+				if !ok || pfe["status"] != "active" {
+					t.Fatalf("partialFilterExpression json = %#v (%T), want object {\"status\":\"active\"}", rows[2]["partialFilterExpression"], rows[2]["partialFilterExpression"])
 				}
 			case "csv":
 				recs, err := csv.NewReader(strings.NewReader(stdout)).ReadAll()
@@ -295,23 +322,20 @@ func TestShowIndexesEmptyMissingAndErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("missing_collection_friendly_empty_result", func(t *testing.T) {
+	t.Run("missing_collection_error", func(t *testing.T) {
 		eng, out, errOut := newInspectTestEngine(t)
 		m := newMockInspectBackend()
 		m.exists = false
 		eng.SetInspectBackend(m)
-		if _, err := eng.Eval("SHOW INDEXES FROM missing"); err != nil {
-			t.Fatalf("SHOW INDEXES missing should be friendly empty result, got error: %v", err)
-		}
-		want := `No indexes found on collection "test.missing" (collection not found).`
-		if strings.TrimSpace(out.String()) != want {
-			t.Fatalf("stdout = %q, want %q", out.String(), want)
+		_, err := eng.Eval("SHOW INDEXES FROM missing")
+		if err == nil || err.Error() != `Collection "test.missing" not found.` {
+			t.Fatalf("SHOW INDEXES missing error = %v, want exact not-found message", err)
 		}
 		if m.indexCalls != 0 {
 			t.Fatalf("missing collection should not list indexes, calls=%d", m.indexCalls)
 		}
-		if errOut.Len() != 0 {
-			t.Fatalf("unexpected stderr: %q", errOut.String())
+		if out.Len() != 0 || errOut.Len() != 0 {
+			t.Fatalf("engine should return error without writing output: out=%q err=%q", out.String(), errOut.String())
 		}
 	})
 
@@ -320,10 +344,11 @@ func TestShowIndexesEmptyMissingAndErrors(t *testing.T) {
 		m := newMockInspectBackend()
 		m.indexesErr = mongo.CommandError{Code: 26, Name: "NamespaceNotFound", Message: "ns not found"}
 		eng.SetInspectBackend(m)
-		if _, err := eng.Eval("SHOW INDEXES users"); err != nil {
-			t.Fatalf("expected friendly empty result, got %v", err)
+		_, err := eng.Eval("SHOW INDEXES users")
+		if err == nil || err.Error() != `Collection "test.users" not found.` {
+			t.Fatalf("SHOW INDEXES namespace-not-found error = %v, want exact not-found message", err)
 		}
-		if !strings.Contains(out.String(), "No indexes found") || !strings.Contains(out.String(), "test.users") {
+		if out.Len() != 0 {
 			t.Fatalf("unexpected output: %q", out.String())
 		}
 	})

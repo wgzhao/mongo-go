@@ -397,9 +397,9 @@ func formatExampleValue(v any, maxLen int) string {
 	case int64:
 		return strconv.FormatInt(val, 10)
 	case float32:
-		return formatExampleFloat(float64(val))
+		return truncateRunes(formatExampleFloat(float64(val)), maxLen)
 	case float64:
-		return formatExampleFloat(val)
+		return truncateRunes(formatExampleFloat(val), maxLen)
 	case bson.Decimal128:
 		return truncateRunes(val.String(), maxLen)
 	case bson.ObjectID:
@@ -691,10 +691,18 @@ func (e *Engine) handleDescribe(cmd describeCommand) error {
 	if totalDocs < int64(profile.SampledDocs) {
 		totalDocs = int64(profile.SampledDocs)
 	}
-	sampleNote := fmt.Sprintf("Sampled %d of %d documents (full scan)", profile.SampledDocs, totalDocs)
-	if sampleRes.RandomSample {
-		sampleNote = fmt.Sprintf("Sampled %d of %d documents (random sample)", profile.SampledDocs, totalDocs)
+	totalLabel := strconv.FormatInt(totalDocs, 10)
+	if sampleRes.TotalEstimated {
+		totalLabel = "~" + totalLabel
 	}
+	scanKind := "full scan"
+	switch {
+	case sampleRes.RandomSample:
+		scanKind = "random sample"
+	case sampleRes.PartialScan:
+		scanKind = "partial scan"
+	}
+	sampleNote := fmt.Sprintf("Sampled %d of %s documents (%s)", profile.SampledDocs, totalLabel, scanKind)
 
 	fieldWord := "fields"
 	if len(rows) == 1 {

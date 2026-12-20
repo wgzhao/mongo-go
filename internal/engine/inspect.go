@@ -29,10 +29,18 @@ const (
 
 // InspectSampleResult holds documents sampled for DESCRIBE together with the
 // collection total and whether MongoDB $sample random sampling was used.
+//
+// TotalEstimated is true when TotalDocs came from MongoDB's EstimatedDocumentCount
+// (an estimate that can be slightly low/approximate) or another non-exact source;
+// the summary renders it as "~M". PartialScan is true when the M <= N branch
+// fetched N+1 docs and discovered the collection actually had more than N
+// documents (i.e. the estimate was too low), so "(full scan)" must not be claimed.
 type InspectSampleResult struct {
-	Docs         []bson.D
-	TotalDocs    int64
-	RandomSample bool
+	Docs           []bson.D
+	TotalDocs      int64
+	RandomSample   bool
+	TotalEstimated bool
+	PartialScan    bool
 }
 
 // InspectBackend abstracts MongoDB metadata & sampling queries so DESCRIBE and
@@ -67,31 +75,25 @@ func (b *mongoInspectBackend) CollectionExists(ctx context.Context, dbName, coll
 func (b *mongoInspectBackend) SampleDocuments(ctx context.Context, dbName, collName string, limit int) (InspectSampleResult, error) {
 	coll := b.eng.session.SiblingDB(dbName).Collection(collName)
 
-	// Check document count first: full scan when M <= N, $sample when M > N.
+	// EstimatedDocumentCount is an estimate (from collection metadata), not an
+	// exact count. Use it only to choose the sampling strategy; totals derived
+	// from it are reported with "~" in the summary.
 	total, countErr := coll.EstimatedDocumentCount(ctx)
 	if countErr == nil {
 		if total <= int64(limit) {
-			cur, err := coll.Find(ctx, bson.D{}, options.Find().SetLimit(int64(limit)))
+			// Fetch one extra document beyond N so we can detect whether the
+			// estimated count was low and the collection actually has > N docs.
+			cur, err := coll.Find(ctx, bson.D{}, options.Find().SetLimit(int64(limit)+1))
 			if err != nil {
 				return InspectSampleResult{}, err
 			}
 			defer cur.Close(ctx)
 
-			docs, err := readCursorDocs(ctx, cur, limit)
+			docs, err := readCursorDocs(ctx, cur, limit+1)
 			if err != nil {
 				return InspectSampleResult{}, err
 			}
-			actualTotal := total
-			if len(docs) < limit {
-				actualTotal = int64(len(docs))
-			} else if int64(len(docs)) > actualTotal {
-				actualTotal = int64(len(docs))
-			}
-			return InspectSampleResult{
-				Docs:         docs,
-				TotalDocs:    actualTotal,
-				RandomSample: false,
-			}, nil
+			return classifyFullScanResult(docs, limit, total), nil
 		}
 
 		docs, err := runSampleAggregate(ctx, coll, limit)
@@ -102,9 +104,10 @@ func (b *mongoInspectBackend) SampleDocuments(ctx context.Context, dbName, collN
 			total = int64(len(docs))
 		}
 		return InspectSampleResult{
-			Docs:         docs,
-			TotalDocs:    total,
-			RandomSample: true,
+			Docs:           docs,
+			TotalDocs:      total,
+			RandomSample:   true,
+			TotalEstimated: true,
 		}, nil
 	}
 
@@ -120,10 +123,48 @@ func (b *mongoInspectBackend) SampleDocuments(ctx context.Context, dbName, collN
 		return InspectSampleResult{}, err
 	}
 	return InspectSampleResult{
-		Docs:         docs,
-		TotalDocs:    int64(len(docs)),
-		RandomSample: len(docs) >= limit,
+		Docs:           docs,
+		TotalDocs:      int64(len(docs)),
+		RandomSample:   len(docs) >= limit,
+		TotalEstimated: len(docs) >= limit,
 	}, nil
+}
+
+// classifyFullScanResult interprets documents fetched with a Find limit of
+// limit+1 for the M <= N branch.
+//
+//   - If at most limit docs were returned, the cursor was exhausted and we know
+//     the exact document count; the result is a true full scan with an exact
+//     total (no "~").
+//   - If limit+1 docs were returned, the collection actually has > N documents
+//     (EstimatedDocumentCount was too low). Only the first N docs are profiled,
+//     the result is marked PartialScan (never labeled full scan), and TotalDocs
+//     keeps the estimated "~M" marker while never being lower than N.
+func classifyFullScanResult(docs []bson.D, limit int, estimatedTotal int64) InspectSampleResult {
+	if len(docs) > limit {
+		trimmed := docs[:limit]
+		total := estimatedTotal
+		if total < int64(len(docs)) {
+			total = int64(len(docs))
+		}
+		if total < int64(limit) {
+			total = int64(limit)
+		}
+		return InspectSampleResult{
+			Docs:           trimmed,
+			TotalDocs:      total,
+			RandomSample:   false,
+			TotalEstimated: true,
+			PartialScan:    true,
+		}
+	}
+	return InspectSampleResult{
+		Docs:           docs,
+		TotalDocs:      int64(len(docs)),
+		RandomSample:   false,
+		TotalEstimated: false,
+		PartialScan:    false,
+	}
 }
 
 // buildSamplePipeline returns the MongoDB aggregation pipeline used when the
@@ -213,70 +254,199 @@ func sanitizeInspectError(err error) string {
 	})
 }
 
+const (
+	describeUsageHint    = "usage: DESCRIBE <collection> [LIMIT <1-10000>]"
+	showIndexesUsageHint = "usage: SHOW INDEXES [FROM|ON] <collection>"
+)
+
+// inspectSyntaxError is a command syntax/usage error with a 1-based source
+// position (computed after skipping leading whitespace and comments), a clear
+// message, and a "hint: usage: ..." repair suggestion.
+type inspectSyntaxError struct {
+	line       int
+	column     int
+	msg        string
+	hint       string
+	missingArg bool
+}
+
+func (e *inspectSyntaxError) Error() string {
+	if e.hint != "" {
+		return fmt.Sprintf("SQL syntax error at line %d, column %d: %s\nhint: %s", e.line, e.column, e.msg, e.hint)
+	}
+	return fmt.Sprintf("SQL syntax error at line %d, column %d: %s", e.line, e.column, e.msg)
+}
+
+func newInspectSyntaxError(input string, offset int, msg, hint string) error {
+	line, column := lineColumnAt(input, offset)
+	return &inspectSyntaxError{line: line, column: column, msg: msg, hint: hint}
+}
+
+func newInspectMissingArgError(input string, offset int, msg, hint string) error {
+	line, column := lineColumnAt(input, offset)
+	return &inspectSyntaxError{line: line, column: column, msg: msg, hint: hint, missingArg: true}
+}
+
+// lineColumnAt converts a byte offset in input into a 1-based line and rune
+// column. It is always called with offsets relative to the original input
+// (after skipping leading whitespace/comments), so positions are accurate.
+func lineColumnAt(input string, offset int) (line, column int) {
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > len(input) {
+		offset = len(input)
+	}
+	line, column = 1, 1
+	for i := 0; i < offset; {
+		r, size := utf8.DecodeRuneInString(input[i:])
+		if r == '\n' {
+			line++
+			column = 1
+		} else if r != '\r' {
+			column++
+		}
+		i += size
+	}
+	return line, column
+}
+
+func trimLeftSpaceOffset(s string) (trimmed string, removed int) {
+	i := 0
+	for i < len(s) {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		i += size
+	}
+	return s[i:], i
+}
+
+type fieldSpan struct {
+	text   string
+	offset int
+}
+
+func splitFieldsWithOffsets(s string) []fieldSpan {
+	var fields []fieldSpan
+	i := 0
+	for i < len(s) {
+		for i < len(s) {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if !unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		if i >= len(s) {
+			break
+		}
+		start := i
+		for i < len(s) {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if unicode.IsSpace(r) {
+				break
+			}
+			i += size
+		}
+		fields = append(fields, fieldSpan{text: s[start:i], offset: start})
+	}
+	return fields
+}
+
+// isOnlySemicolonsSpaceAndComments reports whether s contains nothing besides
+// whitespace, ';', and SQL-style comments (-- line comments, /* ... */ block
+// comments). Used to detect bare DESCRIBE/DESC statements that end with an
+// optional semicolon/trailing comment but have no collection argument.
+func isOnlySemicolonsSpaceAndComments(s string) bool {
+	i := 0
+	for i < len(s) {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if unicode.IsSpace(r) || r == ';' {
+			i += size
+			continue
+		}
+		if strings.HasPrefix(s[i:], "--") {
+			if idx := strings.IndexByte(s[i:], '\n'); idx >= 0 {
+				i += idx + 1
+				continue
+			}
+			return true
+		}
+		if strings.HasPrefix(s[i:], "/*") {
+			if idx := strings.Index(s[i+2:], "*/"); idx >= 0 {
+				i += 2 + idx + 2
+				continue
+			}
+			return true
+		}
+		return false
+	}
+	return true
+}
+
+type inspectArgError struct {
+	offset  int
+	msg     string
+	missing bool
+}
+
+type inspectCollectionError struct {
+	offset int
+	msg    string
+}
+
 type describeCommand struct {
 	collection string
 	sampleSize int
 }
 
 // IsDescribeCommand reports whether a single statement's first non-comment token
-// is DESCRIBE, DESC (followed by a collection identifier), or \d.
+// is DESCRIBE, DESC (optionally followed by a collection identifier), or \d.
 func IsDescribeCommand(stmt string) bool {
 	_, matched, _ := parseDescribeCommand(stmt)
 	return matched
+}
+
+// isBareDescribeMissingArg reports whether stmt is a bare DESCRIBE/DESC command
+// statement (any case) with no collection argument. It is used by multi-statement
+// routing so lines like `var desc = 1; desc` still execute as JavaScript instead
+// of splitting on the trailing bare identifier.
+func isBareDescribeMissingArg(stmt string) bool {
+	_, matched, err := parseDescribeCommand(stmt)
+	if !matched || err == nil {
+		return false
+	}
+	var se *inspectSyntaxError
+	return errors.As(err, &se) && se.missingArg
 }
 
 // IsDescribeCommandStart reports whether stmt (at a statement boundary) begins
 // with a DESCRIBE or DESC command without conflicting with JS expressions like
 // `desc = 1`, `desc()`, or `desc.foo`. Used by REPL syntax highlighting.
 func IsDescribeCommandStart(stmt string) bool {
-	s := stripLeadingCommentsAndSpace(stmt)
-	if s == "" {
-		return false
-	}
-	word, rest := readLeadingWord(s)
-	lower := strings.ToLower(word)
-	if lower != "describe" && lower != "desc" {
-		return false
-	}
-	if rest == "" {
-		return lower == "describe"
-	}
-	r, _ := utf8.DecodeRuneInString(rest)
-	if !unicode.IsSpace(r) {
-		return false
-	}
-	if lower == "desc" {
-		trimmedHoriz := strings.TrimLeft(rest, " \t")
-		if trimmedHoriz == "" || trimmedHoriz[0] == '\n' || trimmedHoriz[0] == '\r' {
-			return false
-		}
-		if !startsCollectionIdent(trimmedHoriz) {
-			return false
-		}
-		nextWord, afterNext := readLeadingWord(trimmedHoriz)
-		if (nextWord == "in" || nextWord == "instanceof") && strings.TrimSpace(afterNext) != "" {
-			return false
-		}
-		return true
-	}
-	trimmed := strings.TrimSpace(rest)
-	if trimmed == "" || trimmed == ";" {
-		return true
-	}
-	if !startsCollectionIdent(trimmed) {
-		return false
-	}
-	nextWord, afterNext := readLeadingWord(trimmed)
-	if (nextWord == "in" || nextWord == "instanceof") && strings.TrimSpace(afterNext) != "" {
-		return false
-	}
-	return true
+	return IsDescribeCommand(stmt)
 }
 
+// parseDescribeCommand recognizes DESCRIBE / DESC / \d commands at the start of
+// a single statement (after skipping leading whitespace and comments).
+//
+// Statement-level rule: the first non-comment token must be DESCRIBE, DESC (any
+// case), or \d. A bare DESC/DESCRIBE/\d statement (trailing ';', whitespace, or
+// comments only) is reported as a missing-collection usage error with line/column
+// and hint. JS expressions such as `desc = 1`, `desc()`, `desc.x`, `var desc = 1`,
+// `print(desc)`, and `db.desc.find()` are deliberately not matched.
 func parseDescribeCommand(input string) (describeCommand, bool, error) {
-	s := stripLeadingCommentsAndSpace(input)
+	s, base := stripLeadingCommentsAndSpaceOffset(input)
 	if s == "" {
 		return describeCommand{}, false, nil
+	}
+	failMissing := func(msg string) (describeCommand, bool, error) {
+		return describeCommand{}, true, newInspectMissingArgError(input, base, msg, describeUsageHint)
+	}
+	failAt := func(offset int, msg string) (describeCommand, bool, error) {
+		return describeCommand{}, true, newInspectSyntaxError(input, base+offset, msg, describeUsageHint)
 	}
 
 	// Handle \d / \D backslash meta-command.
@@ -288,8 +458,17 @@ func parseDescribeCommand(input string) (describeCommand, bool, error) {
 				return describeCommand{}, false, nil
 			}
 		}
-		cmd, err := parseDescribeArgs(rest, `\d`, true)
-		return cmd, true, err
+		if isOnlySemicolonsSpaceAndComments(rest) {
+			return failMissing("missing collection name")
+		}
+		cmd, argErr := parseDescribeArgs(rest, true)
+		if argErr != nil {
+			if argErr.missing {
+				return failMissing(argErr.msg)
+			}
+			return failAt(2+argErr.offset, argErr.msg)
+		}
+		return cmd, true, nil
 	}
 
 	word, rest := readLeadingWord(s)
@@ -307,80 +486,114 @@ func parseDescribeCommand(input string) (describeCommand, bool, error) {
 		}
 	}
 
+	// Bare DESC/DESCRIBE (any case; trailing ';', whitespace, or comments only)
+	// is a missing-collection usage error rather than a JS ReferenceError.
+	if isOnlySemicolonsSpaceAndComments(rest) {
+		return failMissing("missing collection name")
+	}
+
+	trimmedLeft, leftRemoved := trimLeftSpaceOffset(rest)
+	wordEnd := len(word)
+
 	if lower == "desc" {
-		// Statement-level token rule: only `DESC <identifier>` (on the same line)
-		// is recognized as a describe command so bare JS `desc`, `desc = 1`,
-		// `desc()`, `desc + 1`, `desc in obj`, etc. are never misclassified.
-		if rest == "" {
+		// Statement-level token rule: only `DESC <identifier>` (same line) is a
+		// valid describe command so JS like `desc = 1`, `desc + 1`, `desc in obj`,
+		// `desc()` (guarded above) stays with the JS engine.
+		if trimmedLeft == "" || trimmedLeft[0] == '\n' || trimmedLeft[0] == '\r' || !startsCollectionIdent(trimmedLeft) {
 			return describeCommand{}, false, nil
 		}
-		trimmedHoriz := strings.TrimLeft(rest, " \t")
-		if trimmedHoriz == "" || trimmedHoriz[0] == ';' || trimmedHoriz[0] == '\n' || trimmedHoriz[0] == '\r' {
-			return describeCommand{}, false, nil
-		}
-		if !startsCollectionIdent(trimmedHoriz) {
-			return describeCommand{}, false, nil
-		}
-		nextWord, afterNext := readLeadingWord(trimmedHoriz)
+		nextWord, afterNext := readLeadingWord(trimmedLeft)
 		if (nextWord == "in" || nextWord == "instanceof") && strings.TrimSpace(afterNext) != "" {
 			return describeCommand{}, false, nil
 		}
-		cmd, err := parseDescribeArgs(trimmedHoriz, "DESC", false)
-		return cmd, true, err
+		cmd, argErr := parseDescribeArgs(trimmedLeft, false)
+		if argErr != nil {
+			if argErr.missing {
+				return failMissing(argErr.msg)
+			}
+			return failAt(wordEnd+leftRemoved+argErr.offset, argErr.msg)
+		}
+		return cmd, true, nil
 	}
 
-	// DESCRIBE: guard against JS expressions with space before operator (`describe = 1`, `describe (x)`).
-	trimmed := strings.TrimSpace(rest)
-	if trimmed != "" && !strings.HasPrefix(trimmed, ";") && !startsCollectionIdent(trimmed) {
+	// DESCRIBE: guard against JS expressions with space before operator
+	// (`describe = 1`, `describe (x)`).
+	if !startsCollectionIdent(trimmedLeft) {
 		return describeCommand{}, false, nil
 	}
-	nextWord, afterNext := readLeadingWord(trimmed)
+	nextWord, afterNext := readLeadingWord(trimmedLeft)
 	if (nextWord == "in" || nextWord == "instanceof") && strings.TrimSpace(afterNext) != "" {
 		return describeCommand{}, false, nil
 	}
-	cmd, err := parseDescribeArgs(trimmed, "DESCRIBE", false)
-	return cmd, true, err
+	cmd, argErr := parseDescribeArgs(trimmedLeft, false)
+	if argErr != nil {
+		if argErr.missing {
+			return failMissing(argErr.msg)
+		}
+		return failAt(wordEnd+leftRemoved+argErr.offset, argErr.msg)
+	}
+	return cmd, true, nil
 }
 
-func parseDescribeArgs(raw, verb string, allowBareLimit bool) (describeCommand, error) {
-	usage := fmt.Sprintf("usage: %s <collection> [LIMIT <n>]", verb)
-	if allowBareLimit {
-		usage = fmt.Sprintf("usage: %s <collection> [n | LIMIT <n>]", verb)
-	}
-
-	s := trimTrailingSemicolonsAndSpace(raw)
+func parseDescribeArgs(raw string, allowBareLimit bool) (describeCommand, *inspectArgError) {
+	trimmedLeft, lead := trimLeftSpaceOffset(raw)
+	s := trimTrailingSemicolonsAndSpace(trimmedLeft)
 	if s == "" {
-		return describeCommand{}, errors.New(usage)
+		return describeCommand{}, &inspectArgError{offset: lead, msg: "missing collection name", missing: true}
 	}
 
-	coll, rest, _, err := parseCollectionIdent(s)
-	if err != nil {
-		return describeCommand{}, err
+	coll, rest, _, cerr := parseCollectionIdentAt(s)
+	if cerr != nil {
+		return describeCommand{}, &inspectArgError{offset: lead + cerr.offset, msg: cerr.msg}
 	}
 	if coll == "" {
-		return describeCommand{}, errors.New(usage)
+		return describeCommand{}, &inspectArgError{offset: lead, msg: "missing collection name", missing: true}
+	}
+
+	restStart := lead + (len(s) - len(rest))
+	fields := splitFieldsWithOffsets(rest)
+	if len(fields) == 0 {
+		return describeCommand{collection: coll, sampleSize: DefaultDescribeSampleSize}, nil
+	}
+
+	isLimitKw := func(tok string) bool {
+		return strings.EqualFold(tok, "LIMIT") || strings.EqualFold(tok, "SAMPLE")
 	}
 
 	sampleSize := DefaultDescribeSampleSize
-	rest = strings.TrimSpace(rest)
-	if rest != "" {
-		fields := strings.Fields(rest)
-		switch {
-		case len(fields) == 2 && (strings.EqualFold(fields[0], "LIMIT") || strings.EqualFold(fields[0], "SAMPLE")):
-			n, convErr := parseDescribeLimit(fields[1])
-			if convErr != nil {
-				return describeCommand{}, convErr
-			}
-			sampleSize = n
-		case allowBareLimit && len(fields) == 1:
-			n, convErr := parseDescribeLimit(fields[0])
-			if convErr != nil {
-				return describeCommand{}, convErr
-			}
-			sampleSize = n
-		default:
-			return describeCommand{}, fmt.Errorf("unexpected arguments %q (%s)", rest, usage)
+	switch {
+	case len(fields) == 1 && isLimitKw(fields[0].text):
+		return describeCommand{}, &inspectArgError{
+			offset: restStart + fields[0].offset,
+			msg:    fmt.Sprintf("LIMIT requires an integer between 1 and %d", MaxDescribeSampleSize),
 		}
+	case isLimitKw(fields[0].text) && len(fields) == 2:
+		n, convErr := parseDescribeLimit(fields[1].text)
+		if convErr != nil {
+			return describeCommand{}, &inspectArgError{offset: restStart + fields[1].offset, msg: convErr.Error()}
+		}
+		sampleSize = n
+	case isLimitKw(fields[0].text) && len(fields) > 2:
+		return describeCommand{}, &inspectArgError{
+			offset: restStart + fields[2].offset,
+			msg:    fmt.Sprintf("unexpected argument %q after LIMIT", fields[2].text),
+		}
+	case allowBareLimit && len(fields) == 1:
+		n, convErr := parseDescribeLimit(fields[0].text)
+		if convErr != nil {
+			return describeCommand{}, &inspectArgError{offset: restStart + fields[0].offset, msg: convErr.Error()}
+		}
+		sampleSize = n
+	default:
+		texts := make([]string, len(fields))
+		for i, f := range fields {
+			texts[i] = f.text
+		}
+		msg := fmt.Sprintf("unexpected arguments %q", strings.Join(texts, " "))
+		if len(fields) == 1 {
+			msg = fmt.Sprintf("unexpected argument %q", fields[0].text)
+		}
+		return describeCommand{}, &inspectArgError{offset: restStart + fields[0].offset, msg: msg}
 	}
 
 	return describeCommand{
@@ -407,7 +620,7 @@ func IsShowIndexesCommand(stmt string) bool {
 }
 
 func parseShowIndexesCommand(input string) (collName string, matched bool, err error) {
-	s := stripLeadingCommentsAndSpace(input)
+	s, base := stripLeadingCommentsAndSpaceOffset(input)
 	if s == "" {
 		return "", false, nil
 	}
@@ -422,8 +635,8 @@ func parseShowIndexesCommand(input string) (collName string, matched bool, err e
 	if !unicode.IsSpace(r) {
 		return "", false, nil
 	}
-	rest = strings.TrimSpace(rest)
-	target, afterTarget := readLeadingWord(rest)
+	restTrim, restLead := trimLeftSpaceOffset(rest)
+	target, afterTarget := readLeadingWord(restTrim)
 	if !strings.EqualFold(target, "indexes") && !strings.EqualFold(target, "index") {
 		return "", false, nil
 	}
@@ -433,67 +646,98 @@ func parseShowIndexesCommand(input string) (collName string, matched bool, err e
 			return "", false, nil
 		}
 	}
-	coll, parseErr := parseShowIndexesArgs(afterTarget)
-	return coll, true, parseErr
+	argBase := base + len(word) + restLead + len(target)
+	coll, argErr := parseShowIndexesArgs(afterTarget)
+	if argErr != nil {
+		if argErr.missing {
+			return "", true, newInspectMissingArgError(input, base, argErr.msg, showIndexesUsageHint)
+		}
+		return "", true, newInspectSyntaxError(input, argBase+argErr.offset, argErr.msg, showIndexesUsageHint)
+	}
+	return coll, true, nil
 }
 
-func parseShowIndexesArgs(raw string) (string, error) {
-	s := trimTrailingSemicolonsAndSpace(raw)
+func parseShowIndexesArgs(raw string) (string, *inspectArgError) {
+	trimmedLeft, lead := trimLeftSpaceOffset(raw)
+	s := trimTrailingSemicolonsAndSpace(trimmedLeft)
 	if s == "" {
-		return "", fmt.Errorf("usage: SHOW INDEXES [FROM|ON] <collection>")
+		return "", &inspectArgError{offset: lead, msg: "missing collection name", missing: true}
 	}
+	sOffset := lead
 
 	// Optional unquoted FROM or ON keyword.
 	if s[0] != '`' && s[0] != '"' {
 		kw, afterKW := readLeadingWord(s)
 		if strings.EqualFold(kw, "FROM") || strings.EqualFold(kw, "ON") {
 			if afterKW == "" {
-				return "", fmt.Errorf("usage: SHOW INDEXES [FROM|ON] <collection>")
+				return "", &inspectArgError{offset: lead, msg: "missing collection name", missing: true}
 			}
 			r, _ := utf8.DecodeRuneInString(afterKW)
 			if unicode.IsSpace(r) {
-				s = strings.TrimSpace(afterKW)
+				afterTrim, afterLead := trimLeftSpaceOffset(afterKW)
+				if trimTrailingSemicolonsAndSpace(afterTrim) == "" {
+					return "", &inspectArgError{offset: lead, msg: "missing collection name", missing: true}
+				}
+				sOffset += len(kw) + afterLead
+				s = trimTrailingSemicolonsAndSpace(afterTrim)
 			}
 		}
 	}
 
 	if s == "" {
-		return "", fmt.Errorf("usage: SHOW INDEXES [FROM|ON] <collection>")
+		return "", &inspectArgError{offset: sOffset, msg: "missing collection name", missing: true}
 	}
 
-	coll, rest, _, err := parseCollectionIdent(s)
-	if err != nil {
-		return "", err
+	coll, rest, _, cerr := parseCollectionIdentAt(s)
+	if cerr != nil {
+		return "", &inspectArgError{offset: sOffset + cerr.offset, msg: cerr.msg}
 	}
 	if coll == "" {
-		return "", fmt.Errorf("usage: SHOW INDEXES [FROM|ON] <collection>")
+		return "", &inspectArgError{offset: sOffset, msg: "missing collection name", missing: true}
 	}
-	rest = strings.TrimSpace(rest)
-	if rest != "" {
-		return "", fmt.Errorf("unexpected token %q (usage: SHOW INDEXES [FROM|ON] <collection>)", rest)
+	restTrimmed := strings.TrimSpace(rest)
+	if restTrimmed != "" {
+		_, restLead := trimLeftSpaceOffset(rest)
+		restStart := sOffset + (len(s) - len(rest))
+		return "", &inspectArgError{
+			offset: restStart + restLead,
+			msg:    fmt.Sprintf("unexpected token %q", restTrimmed),
+		}
 	}
 	return coll, nil
 }
 
-func stripLeadingCommentsAndSpace(input string) string {
-	s := strings.TrimSpace(input)
-	for {
-		if strings.HasPrefix(s, "--") {
-			if idx := strings.IndexByte(s, '\n'); idx >= 0 {
-				s = strings.TrimSpace(s[idx+1:])
-				continue
-			}
-			return ""
+// stripLeadingCommentsAndSpaceOffset skips leading whitespace and SQL comments
+// and returns the remaining suffix together with its byte offset in input.
+func stripLeadingCommentsAndSpaceOffset(input string) (string, int) {
+	i := 0
+	for i < len(input) {
+		r, size := utf8.DecodeRuneInString(input[i:])
+		if unicode.IsSpace(r) {
+			i += size
+			continue
 		}
-		if strings.HasPrefix(s, "/*") {
-			if idx := strings.Index(s, "*/"); idx >= 0 {
-				s = strings.TrimSpace(s[idx+2:])
+		if strings.HasPrefix(input[i:], "--") {
+			if idx := strings.IndexByte(input[i:], '\n'); idx >= 0 {
+				i += idx + 1
 				continue
 			}
-			return ""
+			return "", len(input)
+		}
+		if strings.HasPrefix(input[i:], "/*") {
+			if idx := strings.Index(input[i+2:], "*/"); idx >= 0 {
+				i += 2 + idx + 2
+				continue
+			}
+			return "", len(input)
 		}
 		break
 	}
+	return input[i:], i
+}
+
+func stripLeadingCommentsAndSpace(input string) string {
+	s, _ := stripLeadingCommentsAndSpaceOffset(input)
 	return s
 }
 
@@ -534,18 +778,21 @@ func startsCollectionIdent(s string) bool {
 	return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
-// parseCollectionIdent parses an unquoted, backtick-quoted, or double-quoted
-// collection identifier at the start of s and returns the unescaped name and
-// the remaining unparsed suffix.
-func parseCollectionIdent(s string) (name string, rest string, quoted bool, err error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
+// parseCollectionIdentAt parses an unquoted, backtick-quoted, or double-quoted
+// collection identifier at the start of s and returns the unescaped name, the
+// remaining suffix, and error offsets relative to s.
+func parseCollectionIdentAt(s string) (name string, rest string, quoted bool, cerr *inspectCollectionError) {
+	_, lead := trimLeftSpaceOffset(s)
+	if len(s) == 0 {
 		return "", "", false, nil
 	}
-	if s[0] == '`' || s[0] == '"' {
-		quote := s[0]
+	if lead == len(s) {
+		return "", "", false, nil
+	}
+	if s[lead] == '`' || s[lead] == '"' {
+		quote := s[lead]
 		var sb strings.Builder
-		i := 1
+		i := lead + 1
 		for i < len(s) {
 			if s[i] == quote {
 				if i+1 < len(s) && s[i+1] == quote {
@@ -555,13 +802,16 @@ func parseCollectionIdent(s string) (name string, rest string, quoted bool, err 
 				}
 				val := sb.String()
 				if val == "" {
-					return "", "", true, fmt.Errorf("collection name cannot be empty")
+					return "", "", true, &inspectCollectionError{offset: lead, msg: "collection name cannot be empty"}
 				}
 				rem := s[i+1:]
 				if rem != "" {
 					r, _ := utf8.DecodeRuneInString(rem)
 					if !unicode.IsSpace(r) && r != ';' {
-						return "", "", true, fmt.Errorf("unexpected character %q after quoted collection name", r)
+						return "", "", true, &inspectCollectionError{
+							offset: i + 1,
+							msg:    fmt.Sprintf("unexpected character %q after quoted collection name", r),
+						}
 					}
 				}
 				return val, rem, true, nil
@@ -569,24 +819,38 @@ func parseCollectionIdent(s string) (name string, rest string, quoted bool, err 
 			sb.WriteByte(s[i])
 			i++
 		}
-		return "", "", true, fmt.Errorf("unterminated quoted collection name")
+		return "", "", true, &inspectCollectionError{offset: lead, msg: "unterminated quoted collection name"}
 	}
 
-	i := 0
+	i := lead
 	for i < len(s) {
 		r, size := utf8.DecodeRuneInString(s[i:])
 		if unicode.IsSpace(r) || r == ';' {
 			break
 		}
 		if !(r == '_' || r == '-' || r == '.' || r == '$' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
-			return "", "", false, fmt.Errorf("invalid character %q in collection name", r)
+			return "", "", false, &inspectCollectionError{
+				offset: i,
+				msg:    fmt.Sprintf("invalid character %q in collection name", r),
+			}
 		}
 		i += size
 	}
-	if i == 0 {
-		return "", s, false, nil
+	if i == lead {
+		return "", s[lead:], false, nil
 	}
-	return s[:i], s[i:], false, nil
+	return s[lead:i], s[i:], false, nil
+}
+
+// parseCollectionIdent parses an unquoted, backtick-quoted, or double-quoted
+// collection identifier at the start of s and returns the unescaped name and
+// the remaining unparsed suffix.
+func parseCollectionIdent(s string) (name string, rest string, quoted bool, err error) {
+	name, rest, quoted, cerr := parseCollectionIdentAt(s)
+	if cerr != nil {
+		return "", "", quoted, errors.New(cerr.msg)
+	}
+	return name, rest, quoted, nil
 }
 
 // renderStaticTable outputs a complete in-memory result set (such as DESCRIBE or
