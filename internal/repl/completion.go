@@ -602,7 +602,7 @@ func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
 
 var metaCommands = []string{
 	"\\format", "\\sql", "\\timing", "\\limit", "\\out", "\\o", "\\pset",
-	"\\watch", "\\connect", "\\history", "\\e", "\\?", "\\d",
+	"\\watch", "\\connect", "\\history", "\\hints", "\\e", "\\?", "\\d",
 }
 
 var helpTopicsWithoutShell = []string{

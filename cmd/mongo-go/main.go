@@ -13,6 +13,7 @@ import (
 	"github.com/wgzhao/mongo-go/internal/completion"
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/engine"
+	"github.com/wgzhao/mongo-go/internal/hints"
 	"github.com/wgzhao/mongo-go/internal/output"
 	"github.com/wgzhao/mongo-go/internal/repl"
 )
@@ -257,7 +258,7 @@ REPL Tab completion (interactive TTY prompt only):
   Trigger        Press Tab at the interactive REPL prompt (REPL Tab completion). Disabled for non-TTY stdin,
                  pipes, scripts, --eval, --shell init scripts, the pager, and \watch
                  loops; completion never performs database writes (works under --readonly).
-  Coverage       Meta-command names at line start (\connect, \watch, \history, \pset,
+  Coverage       Meta-command names at line start (\connect, \watch, \history, \hints, \pset,
                  \format, \out, \limit, \timing, \?, \d, \o, \sql) and known args
                  (\format table/json/csv/tsv/markdown/vertical, \pset pager
                  on/off/always/default, \history clear, \timing on/off, \limit). SQL
@@ -388,11 +389,25 @@ Known boundaries:
   * findOneAnd* with an empty filter prompts; $merge does not prompt; $out does.
   * --readonly is a client-side guard and does not replace server-side read-only users.
 
+First-run hints (\hints):
+  First interactive REPL startup shows a short "Next steps" guide once after the
+  banner and before the prompt (plain text, no ANSI colors, no credentials/host
+  details, never written to history). It is remembered per user in
+  os.UserConfigDir()/mongo-go/seen-hints (directory 0700, file 0600); later starts
+  stay quiet. --nodb startup shows the guide with \connect <uri>. --quiet, non-TTY
+  stdin/pipes, scripts, --eval, --shell init scripts, and completion subcommands
+  never show it or consume the first-run state; --shell that enters the interactive
+  REPL counts as a normal startup. If the state file cannot be written, the guide
+  is still shown once without error and startup continues. \hints re-displays the
+  guide on demand and works while \out is active (the guide never goes to the
+  export file, is never paged, and never repeats on \connect/use/\watch/pager).
+
 Interactive help:
   help() / help("<topic>")     Show overview or topic help
   Topics: sql, find, format, crud, index, describe, cluster, connect, shell, pset, watch
   Shell history: \history [n] (default 20), \history clear; --no-history disables persistence
-  External editor: \e (interactive REPL only; $VISUAL/$EDITOR/default; 0600 temp file; 1 MiB read limit)`)
+  External editor: \e (interactive REPL only; $VISUAL/$EDITOR/default; 0600 temp file; 1 MiB read limit)
+  First-run hints: \hints (show the "Next steps" guide again; auto-shown once on first interactive startup)`)
 		return 0
 	}
 
@@ -451,7 +466,20 @@ Interactive help:
 			Stderr:    os.Stderr,
 		})
 	}
-	return runSessionIO(session, eng, opts, os.Stdin, os.Stderr, stdinTTY, useColor, printBanner, runREPL)
+	return runSessionIOWithHints(session, eng, opts, os.Stdin, os.Stderr, stdinTTY, useColor, printBanner, runREPL, startupHints{
+		Enabled:   true,
+		StatePath: hints.DefaultStatePath(),
+		Out:       os.Stdout,
+	})
+}
+
+// startupHints configures the one-time first-run REPL hints printed after the
+// banner and before the prompt. The zero value disables automatic hints (used
+// by tests that call runSessionIO directly). Out defaults to os.Stdout.
+type startupHints struct {
+	Enabled   bool
+	StatePath string
+	Out       io.Writer
 }
 
 // resolveRunMode determines whether the initial script/eval phase is
@@ -477,6 +505,24 @@ func runSessionIO(
 	useColor bool,
 	printBanner func(),
 	runREPL func(*client.Session, *engine.Engine, bool) error,
+) int {
+	return runSessionIOWithHints(session, eng, opts, stdin, stderr, stdinIsTTY, useColor, printBanner, runREPL, startupHints{})
+}
+
+// runSessionIOWithHints is runSessionIO with configurable first-run hints
+// state/output so tests can inject a temporary state path without touching the
+// real user config directory.
+func runSessionIOWithHints(
+	session *client.Session,
+	eng *engine.Engine,
+	opts *config.Options,
+	stdin io.Reader,
+	stderr io.Writer,
+	stdinIsTTY bool,
+	useColor bool,
+	printBanner func(),
+	runREPL func(*client.Session, *engine.Engine, bool) error,
+	startup startupHints,
 ) int {
 	nonInteractive, enterREPL := resolveRunMode(opts, stdinIsTTY)
 	hasInit := len(opts.Eval) > 0 || len(opts.Files) > 0
@@ -542,6 +588,13 @@ func runSessionIO(
 	eng.ResetPreviousQueryForREPL()
 	if printBanner != nil {
 		printBanner()
+	}
+	if startup.Enabled && !opts.Quiet && hints.Claim(startup.StatePath) {
+		hintOut := startup.Out
+		if hintOut == nil {
+			hintOut = os.Stdout
+		}
+		fmt.Fprint(hintOut, engine.HintsText(session != nil && session.Connected()))
 	}
 	// Only the interactive REPL session may prompt for destructive confirmation.
 	eng.SetREPL(true)
