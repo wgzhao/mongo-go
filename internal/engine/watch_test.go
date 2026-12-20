@@ -32,6 +32,7 @@ func TestParseWatchArgs(t *testing.T) {
 		{"interval_and_count", []string{"2", "5"}, true, 2 * time.Second, 2, 5, true},
 		{"decimal_and_count", []string{"1.5", "3"}, false, 1500 * time.Millisecond, 1.5, 3, true},
 		{"non_interactive_with_count", []string{"0.01", "1"}, false, 10 * time.Millisecond, 0.01, 1, true},
+		{"minimum_one_nanosecond", []string{"0.000000001"}, true, time.Nanosecond, 1e-9, 0, false},
 	}
 	for _, tc := range valid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -58,6 +59,8 @@ func TestParseWatchArgs(t *testing.T) {
 		{"non_numeric_interval", []string{"abc", "1"}, true, []string{"invalid \\watch interval", "number of seconds"}},
 		{"nan_interval", []string{"NaN", "1"}, true, []string{"invalid \\watch interval"}},
 		{"inf_interval", []string{"Inf", "1"}, true, []string{"invalid \\watch interval"}},
+		{"too_small_interval", []string{"1e-12", "1"}, true, []string{"invalid \\watch interval", "too small", "1ns"}},
+		{"sub_nanosecond_interval", []string{"0.0000000001"}, true, []string{"invalid \\watch interval", "too small"}},
 		{"zero_count", []string{"1", "0"}, true, []string{"invalid \\watch count", "positive integer"}},
 		{"negative_count", []string{"1", "-2"}, true, []string{"invalid \\watch count", "positive integer"}},
 		{"decimal_count", []string{"1", "2.5"}, true, []string{"invalid \\watch count", "positive integer"}},
@@ -671,4 +674,66 @@ func TestWatchFormatLimitEachRoundAndTiming(t *testing.T) {
 			t.Fatalf("Time lines = %d, want 2 per-round timing output:\n%s", n, out.String())
 		}
 	})
+}
+
+func TestWatchStdoutRedirectTreatedAsNonTTY(t *testing.T) {
+	t.Run("explicit_stdout_not_tty", func(t *testing.T) {
+		eng, out, _ := newInspectTestEngine(t)
+		fastWatchWait(eng)
+		eng.SetInteractive(true)
+		eng.SetStdoutTTY(false)
+
+		if _, err := eng.Eval(`EXPLAIN SELECT name FROM users`); err != nil {
+			t.Fatalf("EXPLAIN: %v", err)
+		}
+		if _, err := eng.Eval(`\watch 0.01`); err == nil || !strings.Contains(err.Error(), "explicit count") {
+			t.Fatalf("stdin TTY + redirected stdout must require explicit count, error=%v", err)
+		}
+		out.Reset()
+		if _, err := eng.Eval(`\watch 0.01 2`); err != nil {
+			t.Fatalf("\\watch with count: %v", err)
+		}
+		got := out.String()
+		if strings.Contains(got, "\x1b[") {
+			t.Fatalf("stdin TTY + redirected stdout must not emit clear-screen escapes: %q", got)
+		}
+		if strings.Count(got, "[watch] interval=0.01s |") != 2 {
+			t.Fatalf("expected two non-TTY headers: %q", got)
+		}
+	})
+
+	t.Run("pager_stdout_not_tty", func(t *testing.T) {
+		eng, _, out, _ := newPagerTestEngine(t, map[string]string{"PAGER": "less -S"}, false)
+		fastWatchWait(eng)
+		eng.SetInteractive(true)
+
+		if _, err := eng.Eval(`EXPLAIN SELECT name FROM users`); err != nil {
+			t.Fatalf("EXPLAIN: %v", err)
+		}
+		if _, err := eng.Eval(`\watch 0.01`); err == nil || !strings.Contains(err.Error(), "explicit count") {
+			t.Fatalf("configured non-TTY stdout pager must require explicit count, error=%v", err)
+		}
+		out.Reset()
+		if _, err := eng.Eval(`\watch 0.01 1`); err != nil {
+			t.Fatalf("\\watch with count: %v", err)
+		}
+		got := out.String()
+		if strings.Contains(got, "\x1b[") {
+			t.Fatalf("configured non-TTY stdout must not emit clear-screen escapes: %q", got)
+		}
+		if !strings.Contains(got, "[watch] interval=0.01s |") {
+			t.Fatalf("missing header: %q", got)
+		}
+	})
+}
+
+func TestWatchRejectsFunctionInJSFilter(t *testing.T) {
+	eng, out, _ := newInspectTestEngine(t)
+	_, err := eng.Eval(`db.users.find({ _id: function() {} })`)
+	if err == nil || !strings.Contains(err.Error(), "function") {
+		t.Fatalf("function filter error = %v, want explicit function error", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("function filter must not print results, got %q", out.String())
+	}
 }

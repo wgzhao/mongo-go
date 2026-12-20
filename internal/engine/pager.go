@@ -15,6 +15,7 @@ func (e *Engine) SetPager(p *output.Pager) {
 		p = output.NewPager(nil, false)
 	}
 	e.pager = p
+	e.pagerConfigured = true
 }
 
 // Pager returns the engine's configured pager (never nil after New).

@@ -253,7 +253,7 @@ func TestIntegrationWatchJSQueryAndReevaluation(t *testing.T) {
 			t.Fatalf("setup: %v", err)
 		}
 		eng.watchWait = func(ctx context.Context, d time.Duration) bool {
-			_, _ = eng.vm.RunString(`badId = function(){}`)
+			_, _ = eng.vm.RunString(`badId = { $invalidOp: 1 }`)
 			return ctx.Err() == nil
 		}
 		buf.Reset()

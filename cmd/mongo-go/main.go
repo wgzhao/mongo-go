@@ -129,7 +129,7 @@ Pager (PAGER / \pset pager):
 Watch (\watch [interval] [count]):
   \watch [interval] [count]
                Re-run the previous read-only query every interval seconds (default 2;
-               decimals such as 0.5 are accepted, interval must be > 0; count is a
+               decimals such as 0.5 are accepted, interval must be > 0 with at least a 1ns effective duration; count is a
                positive integer). Invalid interval/count values or extra arguments
                report an actionable error and return to the prompt; scripts/--eval
                exit non-zero. Only read-only queries are replayed: SQL SELECT,
@@ -144,9 +144,10 @@ Watch (\watch [interval] [count]):
                completes (no overlap). Ctrl-C during the wait or loop immediately
                interrupts and returns to the prompt without exiting the shell,
                preserving db, variables, \limit, \timing, and other state. In an
-               interactive TTY each round clears the screen and prints a header with
-               interval, timestamp, and query text; non-TTY output never clears the
-               screen and prints one header line plus results. Non-TTY entry points
+               interactive TTY (both stdin and stdout terminals) each round clears the
+               screen and prints a header with interval, timestamp, and query text;
+               non-TTY output, including redirected stdout, never clears the screen,
+               prints one header line plus results, and requires an explicit count. Non-TTY entry points
                (pipes, redirection, scripts, --eval, --shell init) must pass count
                explicitly or they error instead of hanging; with count they exit
                automatically. A query error in a round goes to stderr, ends the loop
@@ -249,12 +250,14 @@ Interactive help:
 	}
 	defer session.Close(context.Background())
 
-	useColor := shouldUseColor(opts.NoColor, isTerminal(os.Stdout), os.Getenv("NO_COLOR"))
+	stdoutTTY := isTerminal(os.Stdout)
+	useColor := shouldUseColor(opts.NoColor, stdoutTTY, os.Getenv("NO_COLOR"))
 	formatter := output.New(os.Stdout, opts.JSON, useColor)
 	eng := engine.New(session, formatter)
 	defer eng.Close()
 	eng.SetErrOut(os.Stderr)
-	eng.SetPager(output.NewPager(os.LookupEnv, isTerminal(os.Stdout)))
+	eng.SetPager(output.NewPager(os.LookupEnv, stdoutTTY))
+	eng.SetStdoutTTY(stdoutTTY)
 
 	printBanner := func() {
 		if opts.Quiet {

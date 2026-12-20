@@ -74,6 +74,9 @@ type Engine struct {
 	watchNow              func() time.Time
 	watchWait             func(context.Context, time.Duration) bool
 	watchRunQueryOverride func(context.Context, string) (bool, error)
+	stdoutTTY             bool
+	stdoutTTYSet          bool
+	pagerConfigured       bool
 
 	// Session-level write safety (WriteGuard). Policy is attached to the
 	// Engine, not to a single connection, so it persists across db switches

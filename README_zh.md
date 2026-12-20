@@ -315,7 +315,7 @@ PAGER='less -SR' mongo-go mydb
 
 ### 实时查询监控（`\watch [interval] [count]`）
 
-`\watch` 按固定间隔重放上一条只读查询，用于持续观察数据变化而无需重复输入。`interval` 单位为秒（默认 `2`，支持 `0.5` 等小数，必须大于 `0`）；`count` 为正整数。交互 TTY 下省略 `count` 会持续循环直到 Ctrl-C；而管道、重定向、脚本、`--eval`、`--shell` 初始化阶段**必须**显式给出 `count`，否则直接报错说明需要次数，避免无限循环挂住调用方。`0`、负数、非数字、`count` 为 0/负数/小数或多余参数会给出可操作错误并回到提示符（脚本/`--eval` 中非零退出）。
+`\watch` 按固定间隔重放上一条只读查询，用于持续观察数据变化而无需重复输入。`interval` 单位为秒（默认 `2`，支持 `0.5` 等小数，必须大于 `0`，且转换后的间隔至少为 `1ns`，避免近似 0 的间隔无等待刷屏）；`count` 为正整数。交互 TTY 下省略 `count` 会持续循环直到 Ctrl-C；而管道、重定向、脚本、`--eval`、`--shell` 初始化阶段**必须**显式给出 `count`，否则直接报错说明需要次数，避免无限循环挂住调用方。`0`、负数、非数字、`count` 为 0/负数/小数或多余参数会给出可操作错误并回到提示符（脚本/`--eval` 中非零退出）。
 
 ```sql
 SELECT name, active FROM users WHERE active = true;
@@ -325,7 +325,7 @@ SELECT name, active FROM users WHERE active = true;
 - **仅重放只读查询**：上一条语句必须是成功执行的只读查询：SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`（`countDocuments`、`count`、`estimatedDocumentCount`）或 `EXPLAIN`。刚启动、上一条是元命令（如 `\format`、`use`）或上一条是写操作/DDL 时明确报错、不进入循环。`INSERT`/`UPDATE`/`DELETE`、DDL 及包含 `$out`/`$merge` 的聚合管道一律拒绝，提示 `\watch 只重放只读查询`。
 - **重放查询文本本身**：每轮重新求值变量与当前库上下文；`\watch` 自身不覆盖“上一条查询”记录，因此连续输入 `\watch` 或修改间隔仍监控同一查询。
 - **时序与中断**：首轮立即执行，之后每轮在上一次执行**完成后**等待 `interval`，不会并发重叠。等待或循环期间按 Ctrl-C 立即中断并回到提示符，不退出 shell，`db`、变量、`\limit`、`\timing` 等状态保持不变。
-- **TTY 与非 TTY 输出**：交互 TTY 下每轮清屏并打印头部（间隔、UTC 时间戳、单行查询文本），避免把旧结果误当成新结果。非 TTY 不清屏，每轮输出一行相同的头部加结果；给出 `count` 时执行完自动返回。
+- **TTY 与非 TTY 输出**：交互 TTY（stdin 与 stdout 均为终端）下每轮清屏并打印头部（间隔、UTC 时间戳、单行查询文本），避免把旧结果误当成新结果。非 TTY（包括 stdout 被重定向）不清屏，每轮输出一行相同的头部加结果，并强制要求显式 `count`；给出 `count` 时执行完自动返回。
 - **错误处理**：任意一轮查询失败都会把错误输出到 stderr 并结束循环（非 TTY 场景以非零码退出），不会继续刷错误日志。
 - **格式与限制**：`\format`（`table`/`json`/`csv`/`tsv`/`markdown`/`vertical`）、`\limit`、`\timing` 每轮生效。`\format json` 模式下每轮结果前都有独立的一行 `[watch] ...` 头部，多轮输出由该头部行分隔，**不会**合并为一个 JSON 数组。
 - **`\out` 与分页器**：`\out` 激活期间拒绝 `\watch`，请先用 `\out` 关闭导出。TTY 下每轮按当前 `PAGER`/`\pset pager` 设置分页：在分页器里按 `q` 只跳过本轮显示、循环继续；Ctrl-C 退出循环。非 TTY 照既有规则禁用分页，`\pset pager off` 时直接输出。

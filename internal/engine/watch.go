@@ -80,8 +80,12 @@ func parseWatchArgs(args []string, interactive bool) (watchOptions, error) {
 		if v > float64(math.MaxInt64)/float64(time.Second) {
 			return opts, fmt.Errorf(`invalid \watch interval %q: value is too large`, args[0])
 		}
+		dur := time.Duration(v * float64(time.Second))
+		if dur < time.Nanosecond {
+			return opts, fmt.Errorf(`invalid \watch interval %q: interval is too small; minimum is 1ns (0.000000001s)`, args[0])
+		}
 		opts.intervalSeconds = v
-		opts.interval = time.Duration(v * float64(time.Second))
+		opts.interval = dur
 	}
 	if len(args) >= 2 {
 		raw := strings.TrimSpace(args[1])
@@ -99,7 +103,7 @@ func parseWatchArgs(args []string, interactive bool) (watchOptions, error) {
 }
 
 func (e *Engine) handleWatchCommand(args []string) error {
-	opts, err := parseWatchArgs(args, e.interactive)
+	opts, err := parseWatchArgs(args, e.watchOutputTTY())
 	if err != nil {
 		return err
 	}
@@ -172,6 +176,29 @@ func (e *Engine) InterruptWatch() bool {
 	return true
 }
 
+// SetStdoutTTY records whether stdout is a terminal. \watch clears the screen
+// and allows an implicit unlimited loop only when both stdin (interactive REPL)
+// and stdout are terminals; redirected stdout is treated as non-TTY.
+func (e *Engine) SetStdoutTTY(v bool) {
+	e.stdoutTTY = v
+	e.stdoutTTYSet = true
+}
+
+func (e *Engine) watchOutputTTY() bool {
+	if !e.interactive {
+		return false
+	}
+	if e.stdoutTTYSet {
+		return e.stdoutTTY
+	}
+	if e.pagerConfigured && e.pager != nil {
+		return e.pager.IsTTY()
+	}
+	// Backward-compatible fallback for callers that only set interactive mode
+	// without configuring a pager or explicit stdout TTY state.
+	return true
+}
+
 func (e *Engine) watchNowTime() time.Time {
 	if e.watchNow != nil {
 		return e.watchNow()
@@ -205,9 +232,9 @@ func formatWatchHeader(now time.Time, intervalSeconds float64, query string) str
 }
 
 func (e *Engine) runWatchRound(ctx context.Context, header, query string) error {
-	if e.interactive {
-		// Clear screen before each iteration in the interactive terminal so old
-		// results cannot be mistaken for fresh output.
+	if e.watchOutputTTY() {
+		// Clear screen before each iteration only when both input and output are
+		// terminals, so redirecting stdout never writes escape sequences to a file.
 		fmt.Fprint(e.baseOut, "\033[H\033[2J")
 	}
 	scope := e.beginPagerCapture()
