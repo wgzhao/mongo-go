@@ -2,6 +2,7 @@ package bsonconv
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/dop251/goja"
@@ -216,5 +217,38 @@ func TestJSToBSONCycleDetection(t *testing.T) {
 	}
 	if vValid.ToBoolean() {
 		t.Fatal("expected ObjectId.isValid(circular) == false")
+	}
+}
+
+func TestJSToBSONRejectsFunctionValues(t *testing.T) {
+	vm := goja.New()
+	RegisterHelpers(vm)
+
+	cases := []struct {
+		name string
+		expr string
+	}{
+		{"root_function", `(function() {})`},
+		{"root_arrow", `() => 1`},
+		{"object_field", `({ _id: function() {} })`},
+		{"nested_field", `({ filter: { _id: () => 1 } })`},
+		{"array_element", `[1, function() {}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			val, err := vm.RunString(tc.expr)
+			if err != nil {
+				t.Fatalf("RunString(%q): %v", tc.expr, err)
+			}
+			if _, err := JSToBSON(vm, val); err == nil || !strings.Contains(err.Error(), "function") {
+				t.Fatalf("JSToBSON(%q) error = %v, want explicit function error", tc.expr, err)
+			}
+			if tc.name == "object_field" {
+				doc, err := JSToDoc(vm, val)
+				if err == nil || doc != nil || !strings.Contains(err.Error(), "function") {
+					t.Fatalf("JSToDoc(%q) = (%v, %v), want function error without silent empty filter", tc.expr, doc, err)
+				}
+			}
+		})
 	}
 }

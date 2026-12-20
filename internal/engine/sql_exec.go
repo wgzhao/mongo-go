@@ -394,21 +394,21 @@ func (e *Engine) streamSQLCursor(sc *SQLCursor) error {
 	case "tsv":
 		return e.writeSQLStream(sc, output.NewTSVStreamWriter(e.out, sc.columns))
 	case "markdown":
-		if e.interactive && e.outFile == nil {
+		if e.interactive && e.outFile == nil && !e.watchReplaying {
 			e.closeActiveCursors()
 			e.lastSQLCursor = sc
 			return e.printSQLCursorPage(sc)
 		}
 		return e.writeSQLStream(sc, output.NewMarkdownStreamWriter(e.out, sc.columns))
 	case "vertical":
-		if e.interactive && e.outFile == nil {
+		if e.interactive && e.outFile == nil && !e.watchReplaying {
 			e.closeActiveCursors()
 			e.lastSQLCursor = sc
 			return e.printSQLCursorPage(sc)
 		}
 		return e.writeSQLStream(sc, output.NewVerticalStreamWriter(e.out, sc.columns))
 	default:
-		if e.interactive && e.outFile == nil {
+		if e.interactive && e.outFile == nil && !e.watchReplaying {
 			e.closeActiveCursors()
 			e.lastSQLCursor = sc
 			return e.printSQLCursorPage(sc)

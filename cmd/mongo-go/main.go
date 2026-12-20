@@ -126,6 +126,41 @@ Pager (PAGER / \pset pager):
   pager with q preserves shell variables, current database, and session settings.
   Pager launch failures fall back to direct output without losing data.
 
+Watch (\watch [interval] [count]):
+  \watch [interval] [count]
+               Re-run the previous read-only query every interval seconds (default 2;
+               decimals such as 0.5 are accepted, interval must be > 0 with at least a 1ns effective duration; count is a
+               positive integer). Invalid interval/count values or extra arguments
+               report an actionable error and return to the prompt; scripts/--eval
+               exit non-zero. Only read-only queries are replayed: SQL SELECT,
+               find/findOne/aggregate/count, and EXPLAIN. INSERT/UPDATE/DELETE, DDL,
+               and $out/$merge are rejected with "\watch 只重放只读查询"; a fresh
+               shell, previous meta-command, or previous write/DDL also refuses to
+               start. The query text itself is replayed each round so variables and
+               the current database context are re-evaluated; \watch never
+               overwrites the previous-query record, so repeated \watch or changing
+               the interval keeps monitoring the same query. The first round runs
+               immediately; each later round waits interval after the previous one
+               completes (no overlap). Ctrl-C during the wait or loop immediately
+               interrupts and returns to the prompt without exiting the shell,
+               preserving db, variables, \limit, \timing, and other state. In an
+               interactive TTY (both stdin and stdout terminals) each round clears the
+               screen and prints a header with interval, timestamp, and query text;
+               non-TTY output, including redirected stdout, never clears the screen,
+               prints one header line plus results, and requires an explicit count. Non-TTY entry points
+               (pipes, redirection, scripts, --eval, --shell init) must pass count
+               explicitly or they error instead of hanging; with count they exit
+               automatically. A query error in a round goes to stderr, ends the loop
+               (non-TTY exits non-zero), and does not continue logging errors.
+               \format (table/json/csv/tsv/markdown/vertical), \limit, and \timing
+               apply on every round; in JSON mode rounds are separated by the [watch]
+               header line and are not merged into one JSON array. \watch is refused
+               while \out is active (close the export with \out first). TTY rounds
+               page according to PAGER/\pset pager: q in the pager skips only the
+               current round and continues, Ctrl-C exits the loop; non-TTY never
+               pages and \pset pager off prints directly.
+  \? [topic]   Alias for help / help("<topic>") (for example \? watch).
+
 Write safety (--readonly / --dry-run / --yes):
   --readonly   Block every write operation client-side (exit 3). This is a client-side
                allowlist guard, not a substitute for a server-side read-only DB user.
@@ -176,7 +211,7 @@ Known boundaries:
 
 Interactive help:
   help() / help("<topic>")     Show overview or topic help
-  Topics: sql, find, format, crud, index, describe, cluster, shell, pset`)
+  Topics: sql, find, format, crud, index, describe, cluster, shell, pset, watch`)
 		return 0
 	}
 
@@ -215,12 +250,14 @@ Interactive help:
 	}
 	defer session.Close(context.Background())
 
-	useColor := shouldUseColor(opts.NoColor, isTerminal(os.Stdout), os.Getenv("NO_COLOR"))
+	stdoutTTY := isTerminal(os.Stdout)
+	useColor := shouldUseColor(opts.NoColor, stdoutTTY, os.Getenv("NO_COLOR"))
 	formatter := output.New(os.Stdout, opts.JSON, useColor)
 	eng := engine.New(session, formatter)
 	defer eng.Close()
 	eng.SetErrOut(os.Stderr)
-	eng.SetPager(output.NewPager(os.LookupEnv, isTerminal(os.Stdout)))
+	eng.SetPager(output.NewPager(os.LookupEnv, stdoutTTY))
+	eng.SetStdoutTTY(stdoutTTY)
 
 	printBanner := func() {
 		if opts.Quiet {

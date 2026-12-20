@@ -62,6 +62,14 @@ func (e *Engine) handleShellCommandAt(line string, baseLine, baseCol int) (bool,
 		return true, e.handleOutCommand(strings.TrimSpace(clean[len(fields[0]):]))
 	case "\\pset":
 		return true, e.handlePsetCommand(strings.TrimSpace(clean[len(fields[0]):]))
+	case "\\watch":
+		return true, e.handleWatchCommand(fields[1:])
+	case "\\?":
+		topic := ""
+		if len(fields) >= 2 {
+			topic = fields[1]
+		}
+		return true, e.printHelpTopic(topic)
 	case "exit", "quit":
 		e.exitReq = true
 		if len(fields) >= 2 {
@@ -375,6 +383,7 @@ SQL Queries & DML:
   \limit [N|off]               Set default row cap for SQL SELECT without LIMIT (0/off = unlimited)
   \timing [on|off]             Toggle execution timing for queries and commands
   \out [file] / \o [file]      Redirect query output to a file (omit file to restore stdout)
+  \watch [interval] [count]    Re-run the previous read-only query every interval seconds (default 2; decimals like 0.5 allowed, minimum effective 1ns; count is a positive integer). Non-TTY/scripts/--eval/--shell init must pass count. Replays only SQL SELECT, find/findOne/aggregate/count, or EXPLAIN; writes, DDL, $out/$merge are rejected (\watch 只重放只读查询). First run is immediate, then waits interval after each run; Ctrl-C stops and returns to the prompt with db/variables/\limit/\timing preserved. TTY (stdin+stdout terminals) clears screen and prints a header each iteration; non-TTY (including redirected stdout) prints one header line plus results and requires count. \format/\limit/\timing apply every round; JSON rounds are separated by the [watch] header line (not merged into one array). Refused while \out is active. TTY rounds page via PAGER/\pset pager: q skips the current round and continues, Ctrl-C exits the loop; non-TTY/\pset pager off print directly.
   \pset / \pset pager          Show current pager status (view status)
   \pset pager on|off|always     Enable auto paging, disable paging, or always page
   \pset pager default           Restore initial PAGER-derived state (off if PAGER empty/off)
@@ -463,7 +472,8 @@ Line Editing Shortcuts (Readline):
 
 Topic Help:
   help("<topic>")              Focused help with examples (also: help <topic>)
-  Topics: cluster, crud, describe, find, format, index, pset, shell, sql
+  Topics: cluster, crud, describe, find, format, index, pset, shell, sql, watch
+  \? [topic]                   Alias for help / help("<topic>")
 `)
 }
 

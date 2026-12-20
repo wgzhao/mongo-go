@@ -111,7 +111,7 @@ EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}', { relaxed: false }); 
 
 ### 4. 其他已支持入口与辅助函数
 
-- Shell 命令：`show dbs/collections/indexes/users/roles/profile/log`、`use`、`it`、`cls`、`help`、`exit`/`quit`、`\format`、`\limit`、`\timing`、`\out`/`\o`、`\pset pager`、`DESCRIBE`/`DESC`/`\d`、`SHOW INDEXES`。
+- Shell 命令：`show dbs/collections/indexes/users/roles/profile/log`、`use`、`it`、`cls`、`help`、`\?`、`exit`/`quit`、`\format`、`\limit`、`\timing`、`\out`/`\o`、`\pset pager`、`\watch [interval] [count]`（按间隔重放上一条只读查询；非 TTY 需显式 `count`，`\out` 激活时拒绝）、`DESCRIBE`/`DESC`/`\d`、`SHOW INDEXES`。
 - BSON 辅助函数：`ObjectId`（含 `ObjectId.isValid`）、`ISODate`、`NumberInt`、`NumberLong`/`Long`、`NumberDecimal`/`Decimal128`、`UUID`、`BinData`、`Timestamp`、`EJSON`。
 - 本地辅助函数：`print`、`printjson`、`sleep`、`load("script.js")`、`pwd`、`ls`、`cat`、`version`。
 - `db.*`：`getName`、`getMongo`、`getSiblingDB`、`getCollection`、`getCollectionNames`、`getCollectionInfos`、`createCollection`、`createView`、`dropDatabase`、`runCommand`、`adminCommand`、`stats`、`version`、`serverStatus`、`hostInfo`、`hello`、`currentOp`、`killOp`、`getProfilingStatus`、`setProfilingLevel`、`getUsers`、`createUser`、`dropUser`。

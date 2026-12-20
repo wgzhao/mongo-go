@@ -270,6 +270,9 @@ func jsToBSON(vm *goja.Runtime, v goja.Value, visiting map[*goja.Object]bool) (a
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return nil, nil
 	}
+	if _, ok := goja.AssertFunction(v); ok {
+		return nil, fmt.Errorf("unsupported type function: cannot convert function value to BSON")
+	}
 
 	if obj, ok := v.(*goja.Object); ok {
 		// Check wrapped BSON marker first.

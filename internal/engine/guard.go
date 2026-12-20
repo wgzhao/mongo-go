@@ -934,6 +934,15 @@ func (e *Engine) readConfirmLine() string {
 // refusing with SecurityError, printing dry-run previews to stderr, or asking
 // for REPL confirmation. It returns GuardAllow when the caller may proceed.
 func (e *Engine) checkWrite(op WriteOp) (GuardDecision, error) {
+	if e.watchReplaying || e.queryProbe != nil {
+		category := e.guard.Check(op, SafetyPolicy{Yes: true}).Category
+		if e.queryProbe != nil && category != OpRead {
+			e.queryProbe.wrote = true
+		}
+		if e.watchReplaying && category != OpRead {
+			return GuardBlockedReadOnly, fmt.Errorf(`%s (\watch only replays read-only queries): %s`, watchReadOnlyMessage, op.Summary)
+		}
+	}
 	res := e.guard.Check(op, e.policy)
 	switch res.Decision {
 	case GuardAllow:

@@ -34,7 +34,7 @@ var (
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
 		"\\format table", "\\format json", "\\format csv", "\\format tsv", "\\format markdown", "\\format vertical",
-		"\\limit ", "\\timing", "\\out ", "\\pset ", "\\pset pager ", "\\sql", "\\d ",
+		"\\limit ", "\\timing", "\\out ", "\\pset ", "\\pset pager ", "\\sql", "\\d ", "\\watch ", "\\?",
 		"db.", "rs.", "sh.",
 	}
 	sqlTopCommands = []string{
@@ -406,9 +406,13 @@ func filterInputRune(r rune) (rune, bool) {
 	}
 }
 
-func startInterruptHandler(sigCh <-chan os.Signal, session *client.Session, errOut io.Writer) func() {
+func startInterruptHandler(sigCh <-chan os.Signal, session *client.Session, errOut io.Writer, engines ...*engine.Engine) func() {
 	done := make(chan struct{})
 	exited := make(chan struct{})
+	var eng *engine.Engine
+	if len(engines) > 0 {
+		eng = engines[0]
+	}
 	go func() {
 		defer close(exited)
 		for {
@@ -416,6 +420,9 @@ func startInterruptHandler(sigCh <-chan os.Signal, session *client.Session, errO
 			case <-done:
 				return
 			case <-sigCh:
+				if eng != nil {
+					eng.InterruptWatch()
+				}
 				if session.CancelActiveOp() {
 					fmt.Fprintln(errOut, "\nOperation cancelled.")
 				}
@@ -489,7 +496,7 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 	// Ctrl+C during an active database operation cancels only that operation.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
-	stopSig := startInterruptHandler(sigCh, session, os.Stderr)
+	stopSig := startInterruptHandler(sigCh, session, os.Stderr, eng)
 	defer func() {
 		signal.Stop(sigCh)
 		stopSig()

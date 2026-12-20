@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"io"
 
 	"github.com/wgzhao/mongo-go/internal/output"
@@ -14,6 +15,7 @@ func (e *Engine) SetPager(p *output.Pager) {
 		p = output.NewPager(nil, false)
 	}
 	e.pager = p
+	e.pagerConfigured = true
 }
 
 // Pager returns the engine's configured pager (never nil after New).
@@ -59,6 +61,10 @@ func (e *Engine) beginPagerCapture() pagerScope {
 }
 
 func (s *pagerScope) finish(e *Engine) {
+	s.finishContext(e, context.Background())
+}
+
+func (s *pagerScope) finishContext(e *Engine, ctx context.Context) {
 	if !s.active {
 		return
 	}
@@ -79,7 +85,7 @@ func (s *pagerScope) finish(e *Engine) {
 		return
 	}
 	if !outFileActive && e.pager != nil && e.pager.CanPage(e.interactive) {
-		_ = e.pager.Page(data, s.savedBaseOut, e.errWriter())
+		_ = e.pager.PageContext(ctx, data, s.savedBaseOut, e.errWriter())
 		return
 	}
 	_ = writeAllOutput(s.savedBaseOut, data)
