@@ -64,7 +64,7 @@ var (
 	}
 
 	mongoBuiltins = map[string]bool{
-		"db": true, "rs": true, "sh": true,
+		"db": true, "rs": true, "sh": true, "EJSON": true,
 		"ObjectId": true, "ISODate": true, "Date": true,
 		"NumberLong": true, "NumberInt": true, "NumberDecimal": true, "Decimal128": true,
 		"Long": true, "Int32": true, "Double": true,

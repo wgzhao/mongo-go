@@ -13,6 +13,8 @@ import (
 	"github.com/wgzhao/mongo-go/internal/sql"
 )
 
+const MongoshCompatDocPath = "docs/mongosh-compat.md"
+
 var (
 	collectionMethods = []string{
 		"find", "findOne", "insertOne", "insertMany", "insert", "save",
@@ -27,7 +29,7 @@ var (
 		"getName", "getFullName",
 	}
 	dbMethods = []string{
-		"getName", "toString", "getSiblingDB", "getCollection", "getCollectionNames",
+		"getName", "toString", "getMongo", "getSiblingDB", "getCollection", "getCollectionNames",
 		"getCollectionInfos", "createCollection", "createView", "dropDatabase",
 		"runCommand", "adminCommand", "stats", "version",
 		"serverStatus", "hostInfo", "hello", "currentOp", "killOp",
@@ -43,7 +45,6 @@ var (
 
 	unsupportedMethods = map[string]string{
 		"watch":             "change streams are not available; use db.runCommand({...}) or poll a collection instead",
-		"getMongo":          "getMongo() is not available; use db.runCommand(...) for raw commands and db/rs/sh helpers instead",
 		"startSession":      "sessions and transactions are not available; each operation runs directly; use db.runCommand(...) instead",
 		"startTransaction":  "transactions are not available; use db.runCommand(...) instead",
 		"commitTransaction": "transactions are not available; use db.runCommand(...) instead",
@@ -54,9 +55,65 @@ var (
 		"GridFS":            "GridFS is not available; use the fs.files and fs.chunks collections or db.runCommand(...) instead",
 	}
 
-	unsupportedGlobals = map[string]bool{
-		"startSession": true, "Mongo": true, "GridFSBucket": true, "GridFS": true,
-		"GridFSFile": true, "connect": true, "startTransaction": true,
+	// Receiver-scoped hints prevent generic method names such as add/remove on
+	// collections, cursors, db, or Mongo handles from being reported as replica
+	// set administration.
+	unsupportedReceiverMethods = map[string]map[string]string{
+		"rs": {
+			"initiate":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"reconfig":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"add":         "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"remove":      "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"addArb":      "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"stepDown":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"freeze":      "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"unfreeze":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"syncFrom":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"secondaryOk": "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+		},
+		"sh": {
+			"addShard":        "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"removeShard":     "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"enableSharding":  "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"shardCollection": "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"split":           "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"splitAt":         "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"moveChunk":       "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"balancerStart":   "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"balancerStop":    "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"getShardMap":     "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+		},
+	}
+
+	unsupportedGlobals = map[string]string{
+		"startSession":     "sessions and transactions are not available; each operation runs directly; use db.runCommand(...) instead",
+		"startTransaction": "transactions are not available; use db.runCommand(...) instead",
+		"Mongo":            "the embedded Node.js driver Mongo constructor is not available; connect with a CLI URI/--host or use db.getMongo()",
+		"MongoConnection":  "the embedded Node.js driver Mongo constructor is not available; connect with a CLI URI/--host or use db.getMongo()",
+		"GridFSBucket":     "GridFS is not available; use the fs.files and fs.chunks collections or db.runCommand(...) instead",
+		"GridFS":           "GridFS is not available; use the fs.files and fs.chunks collections or db.runCommand(...) instead",
+		"GridFSFile":       "GridFS is not available; use the fs.files and fs.chunks collections or db.runCommand(...) instead",
+		"connect":          "interactive connect() is not available; pass a connection URI or --host/--port when starting mongo-go",
+		"require":          "Node.js require() is not available in mongo-go; use load(\"script.js\") for local scripts or built-in helpers",
+		"process":          "the Node.js process object is not available in mongo-go; pass configuration with CLI flags or environment variables",
+		"Buffer":           "Node.js Buffer is not available in mongo-go; use BinData(subtype, base64) or UUID(hex) instead",
+		"fs":               "the Node.js fs module is not available in mongo-go; use ls()/cat()/load() for local files",
+		"setTimeout":       "Node.js timers are not available in mongo-go; use sleep(ms) for synchronous delays",
+		"setInterval":      "Node.js timers are not available in mongo-go; use a loop with sleep(ms) instead",
+		"clearTimeout":     "Node.js timers are not available in mongo-go; use sleep(ms) for synchronous delays",
+		"clearInterval":    "Node.js timers are not available in mongo-go; use a loop with sleep(ms) instead",
+		"printjsononeline": "printjsononeline() is not available in mongo-go; use print(EJSON.stringify(value)) instead",
+		"Int32":            "Int32() is not available in mongo-go; use NumberInt(n) instead",
+		"Double":           "Double() is not available in mongo-go; use a plain JavaScript number instead",
+		"DBRef":            "DBRef is not available in mongo-go; store a plain { \"$ref\": ..., \"$id\": ... } document instead",
+		"Code":             "Code is not available in mongo-go; store the function source as a string instead",
+		"MinKey":           "MinKey is not available in mongo-go; compare with field boundaries or use db.runCommand(...) instead",
+		"MaxKey":           "MaxKey is not available in mongo-go; compare with field boundaries or use db.runCommand(...) instead",
+		"HexData":          "HexData() is not available in mongo-go; use BinData(subtype, base64) instead",
+		"MD5":              "MD5() is not available in mongo-go; compute hashes outside the shell and pass the value in",
+		"BSONRegExp":       "BSONRegExp is not available in mongo-go; use a JavaScript RegExp literal /pattern/flags instead",
+		"BSONSymbol":       "BSONSymbol is not available in mongo-go; use a plain string instead",
+		"BSON":             "the BSON namespace is not available in mongo-go; use the built-in BSON helpers and EJSON",
 	}
 
 	noMemberRe   = regexp.MustCompile(`has no member '([^']+)'`)
@@ -93,15 +150,21 @@ func enrichJSError(err error, source string) error {
 		return nil
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "TypeError:") && !strings.Contains(msg, "ReferenceError:") {
-		return err
-	}
 	valueMsg := msg
 	var ex *goja.Exception
 	if errors.As(err, &ex) {
 		if v := ex.Value(); v != nil {
 			valueMsg = v.String()
 		}
+	}
+	// Native Goja errors from mongoDynamic/EJSON helpers carry a Go stack
+	// suffix; report the clean message that JS code sees instead.
+	if strings.HasPrefix(valueMsg, "TypeError: Mongo.") || strings.HasPrefix(valueMsg, "TypeError: EJSON.") ||
+		strings.Contains(msg, "internal/engine.(*mongoDynamic)") || strings.Contains(msg, "internal/bsonconv.") {
+		return errors.New(strings.TrimPrefix(valueMsg, "GoError: "))
+	}
+	if !strings.Contains(msg, "TypeError:") && !strings.Contains(msg, "ReferenceError:") {
+		return err
 	}
 
 	// Only rewrite missing-method / non-callable / undefined-global errors;
@@ -112,7 +175,7 @@ func enrichJSError(err error, source string) error {
 
 	// ReferenceError for unsupported globals (e.g. startSession()).
 	if m := notDefinedRe.FindStringSubmatch(valueMsg); m != nil {
-		if unsupportedGlobals[m[1]] {
+		if _, ok := unsupportedGlobals[m[1]]; ok {
 			return errors.New(formatUnsupported("", m[1]))
 		}
 		return err
@@ -148,7 +211,7 @@ func enrichJSError(err error, source string) error {
 		display = expr + "." + callMethod
 	}
 
-	if hint, ok := unsupportedMethods[member]; ok {
+	if hint, ok := lookupUnsupportedMethod(kind, member); ok {
 		return errors.New(formatUnsupportedDisplay(display, hint))
 	}
 
@@ -181,11 +244,26 @@ func enrichJSError(err error, source string) error {
 	return fmt.Errorf("TypeError: %s is not a function. Use db.runCommand(...) for raw commands.", display)
 }
 
+func lookupUnsupportedMethod(kind, member string) (string, bool) {
+	if hint, ok := unsupportedMethods[member]; ok {
+		return hint, true
+	}
+	if receiverHints, ok := unsupportedReceiverMethods[kind]; ok {
+		if hint, ok := receiverHints[member]; ok {
+			return hint, true
+		}
+	}
+	return "", false
+}
+
 func formatUnsupported(display, method string) string {
 	if display == "" {
 		display = method
 	}
 	hint := unsupportedMethods[method]
+	if hint == "" {
+		hint = unsupportedGlobals[method]
+	}
 	if hint == "" {
 		hint = "use db.runCommand(...) instead"
 	}
@@ -193,7 +271,7 @@ func formatUnsupported(display, method string) string {
 }
 
 func formatUnsupportedDisplay(display, hint string) string {
-	return fmt.Sprintf("TypeError: %s is not supported yet (暂不支持); %s", display, hint)
+	return fmt.Sprintf("TypeError: %s is not supported yet (暂不支持); %s; see %s for supported alternatives", display, hint, MongoshCompatDocPath)
 }
 
 func suggestMethod(got string, candidates []string) string {

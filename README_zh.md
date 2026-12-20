@@ -42,7 +42,8 @@
 - **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE` 及 `EXPLAIN`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
   - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`。
-  - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
+  - BSON 构造函数：`ObjectId()`（同时支持 `new ObjectId()` 与静态 `ObjectId.isValid()`）、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
+  - `mongosh` 兼容辅助 API：`ObjectId.isValid(value)` 严格按 bson 语义判断且永不抛异常；`db.getMongo()` 提供 `getDB(name)` 与 `getDBNames()`；`EJSON.stringify` / `EJSON.parse` 支持 `ObjectId`、`Date`、`Decimal128`、`Long` 等驱动常用类型的 relaxed/canonical 往返。完整支持清单、不支持入口与替代写法见 [mongosh 兼容性差异说明](docs/mongosh-compat.md)。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **交互式分页器（`PAGER` / `\pset pager`）**：REPL 中的长输出或宽表通过 `PAGER`（默认 `less -SR`，支持带参数如 `less -S`）或 `\pset pager on|off|always|default|<命令>` 分页展示。仅在 TTY 交互模式下默认启用；管道/重定向/脚本/`--eval`/`-f`/非交互 stdin 自动禁用；不影响 `\out` 文件导出（纯数据）；pager 启动失败或异常退出会回退直出不丢数据；用 `q` 退出 pager 后会话状态保持。
@@ -381,13 +382,14 @@ Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 
 
 - `help()` 输出总览；`help("<topic>")`（不区分大小写，也支持 `help <topic>`）输出对应主题的简明说明与示例，支持 `sql`、`find`、`format`、`crud`、`index`、`describe`、`cluster`、`shell`、`pset`。未知主题在 stderr 输出 `Error: unknown help topic "<topic>"` 及稳定排序的可用主题列表（非交互退出码 `1`，REPL 回到提示符继续）。
 - SQL 词法/语法错误统一输出 `Error: SQL syntax error at line L, column C: ...`，附带 `near:` 片段与 `hint:` 修复建议（包含关键字拼写纠错，如 `FORM → FROM`）。`-f` 文件与 stdin 使用整个文件/流的绝对行列号（多语句切分后叠加每条语句起始偏移），`--eval` 与 REPL 从当前字符串/语句块的 `1:1` 起算。
-- 未知 JS 方法会给出拼写纠错候选（如 `Did you mean findOne?`）、对暂不支持的高频 `mongosh` API（change stream/watch、session/事务、GridFS）明确提示“暂不支持”及替代方案，或给出候选方法与 `db.runCommand(...)` 提示。`db.users.x = 1`、`typeof db.users.nonExistent` 等自定义属性保持正常 JS 语义。
+- 未知 JS 方法会给出拼写纠错候选（如 `Did you mean findOne?`）、对暂不支持的高频 `mongosh` API（change stream/watch、session/事务、GridFS、Node.js 运行时全局对象、`rs.*`/`sh.*` 管理操作）明确提示“暂不支持”及替代方案，或给出候选方法与 `db.runCommand(...)` 提示。调用已知不支持的 mongosh 专属入口时，统一在 stderr 输出一句可操作提示并指向 [docs/mongosh-compat.md](docs/mongosh-compat.md)，非交互脚本仍按非零退出码失败，stdout 保持纯数据。`db.users.x = 1`、`typeof db.users.nonExistent` 等自定义属性保持正常 JS 语义。
 
 ## 已知边界
 
 - **凭据脱敏**：单行 `db.auth("u","p")` 与 `db.auth("u","p","SCRAM-SHA-256")`（第三参为字符串机制）已脱敏，但第三参为对象的 `db.auth("u","p",{ mechanism: "SCRAM-SHA-256" })` 以及跨行拆分的 `.auth(` 调用尚未覆盖；请避免将这类调用写入持久历史，或改用环境变量传递凭据。
 - **独立 `desc` 标识符**：裸 `desc` 语句（或独占一行的 JS 变量 `desc`）会被解析为 `DESC` 查看命令并报缺少集合名的语法错误。查看集合请用 `DESCRIBE <coll>`，JS 变量请换名；`desc = 1`、`desc()`、`desc.x`、`var desc = 1`、`print(desc)`、`db.desc.find()` 等表达式仍按 JavaScript 执行。
 - **破坏性确认覆盖范围**：空过滤的 `findOneAndDelete` / `findOneAndUpdate` / `findOneAndReplace` 触发确认；`$merge` **不**触发确认（按普通写入处理）；聚合 `$out` **会**触发确认。`deleteOne`、`updateOne`、`replaceOne`（即使过滤为空）、`dropIndex(name)`、`renameCollection`、`createIndex` 都是普通写入，不触发确认。
+- **mongosh 兼容范围**：已支持 API、已知不支持特性（session/事务、change stream、GridFS、Node.js 运行时 API、分片/副本集管理辅助命令）及替代写法详见 [mongosh 兼容性差异说明](docs/mongosh-compat.md)。上述兼容 API 在 REPL、`--eval`、脚本文件、`--shell` 四种入口下行为一致。
 - **拒绝不回滚**：只有 `--dry-run` 保证全程零改动。被拒绝的操作本身不会产生改动，但同一脚本/会话中此前已执行的语句不会回滚。
 - **`--readonly` 只是客户端拦截**：它是会话级白名单保护（含 `explain`/`aggregate`/`mapReduce` 递归判定），不替代服务端只读 MongoDB 账号。`runCommand`/`adminCommand` 采用 fail-closed 只读白名单；`mapReduce` 仅文档形式 `out: {inline: <truthy>}` 且无其他键时为只读，字符串 `out`（包括代表集合名的 `"inline"`）一律按写处理。
 - **确认仅限 REPL**：只有交互式 REPL 才会弹出确认；`-f`、`--eval`、位置脚本、stdin 与管道始终按非 REPL 规则处理（破坏性操作需要 `--yes`），即使 stdin 是终端。非交互 JS 即使通过 `try/catch` 捕获 `SecurityError`，进程退出码仍为 `3`。
