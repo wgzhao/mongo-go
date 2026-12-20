@@ -35,6 +35,9 @@ func IsSQLQuery(input string) bool {
 	if isWithSQL(fields) {
 		return true
 	}
+	if isUnsupportedSQLStatement(fields) {
+		return true
+	}
 	if isVerb(fields[0]) {
 		// Guard against JS assignments/calls like `select = 1`, `select()`, `update = 2`.
 		if strings.ContainsAny(fields[0], "(=;") {
@@ -68,6 +71,53 @@ func IsSQLQuery(input string) bool {
 		if len(rest) >= 1 && (isVerb(rest[0]) || isWithSQL(rest)) {
 			return true
 		}
+	}
+	return false
+}
+
+// isUnsupportedSQLStatement recognizes clearly SQL-shaped DDL, stored-procedure,
+// and transaction statements so the SQL parser can report a positioned
+// "not supported" error with the support-matrix hint instead of falling through
+// to the JavaScript parser. JavaScript assignments/calls are not matched.
+func isUnsupportedSQLStatement(fields []string) bool {
+	if len(fields) == 0 {
+		return false
+	}
+	firstToken := strings.TrimRight(fields[0], ";")
+	first := strings.ToUpper(firstToken)
+	if strings.ContainsAny(firstToken, "(=") {
+		return false
+	}
+	if len(fields) >= 2 && (strings.HasPrefix(fields[1], "=") || strings.HasPrefix(fields[1], "(")) {
+		return false
+	}
+	switch first {
+	case "CALL", "EXEC", "EXECUTE":
+		return len(fields) >= 2
+	case "CREATE", "ALTER", "DROP":
+		if len(fields) < 2 {
+			return false
+		}
+		switch strings.ToUpper(fields[1]) {
+		case "TABLE", "DATABASE", "INDEX", "VIEW", "USER", "ROLE", "PROCEDURE", "FUNCTION",
+			"COLLECTION", "SCHEMA", "TRIGGER", "SEQUENCE", "TYPE", "OR", "UNIQUE":
+			return true
+		}
+		return false
+	case "TRUNCATE":
+		return len(fields) >= 2
+	case "GRANT", "REVOKE", "MERGE":
+		return len(fields) >= 2
+	case "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT":
+		if len(fields) == 1 {
+			return true
+		}
+		second := strings.ToUpper(fields[1])
+		switch second {
+		case "TRANSACTION", "WORK", "IMMEDIATE", "DEFERRED", "EXCLUSIVE", "TO", "TRAN":
+			return true
+		}
+		return false
 	}
 	return false
 }

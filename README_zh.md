@@ -161,7 +161,9 @@ rs0 [primary] shop> db.users.find({ name: "Alice" }).explain()
 
 ### 类 SQL 查询
 
-在 Shell 中（或通过 `--eval` / 管道）可直接执行 `SELECT` 与 `EXPLAIN SELECT`：
+在 Shell 中（或通过 `--eval` / 管道）可直接执行 `SELECT` 与 `EXPLAIN SELECT`。
+完整语法矩阵、`NULL`/缺失字段与 `_id` 语义、JOIN/子查询限制以及不支持语法的替代写法请见
+[SQL 支持矩阵](docs/sql-support.md)。
 
 ```sql
 -- 基础条件过滤、排序与分页（编译为 Find，默认以对齐表格展示）

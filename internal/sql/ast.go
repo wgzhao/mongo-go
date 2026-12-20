@@ -91,6 +91,7 @@ type TableRef struct {
 	Name     string
 	Alias    string
 	Subquery *SelectStmt // non-nil for derived tables: FROM/JOIN (SELECT ...) [AS] alias
+	Pos      int         // byte offset of the table name or opening parenthesis in the statement source
 }
 
 // EffectiveName returns the alias if present, otherwise the table name.
@@ -203,9 +204,10 @@ func (*ArithExpr) exprNode() {}
 
 // BinaryExpr represents a binary logical or comparison operation.
 type BinaryExpr struct {
-	Op    string // AND, OR, =, !=, <, <=, >, >=, LIKE, ILIKE, NOT LIKE, NOT ILIKE
-	Left  Expr
-	Right Expr
+	Op     string // AND, OR, =, !=, <, <=, >, >=, LIKE, ILIKE, NOT LIKE, NOT ILIKE
+	Left   Expr
+	Right  Expr
+	Escape string // optional single-character ESCAPE for LIKE/ILIKE (empty when omitted)
 }
 
 func (*BinaryExpr) exprNode() {}

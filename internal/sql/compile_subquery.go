@@ -61,7 +61,7 @@ func (c *compiler) checkCorrelatedRefs(outerAliases map[string]bool) error {
 			prefix := name[:dot]
 			if !c.baseAliases[prefix] && !c.unnestTableAliases[prefix] {
 				if _, isJoin := c.joinAliases[prefix]; !isJoin && outerAliases[prefix] {
-					return fmt.Errorf("correlated subquery referencing outer alias %q is not supported", prefix)
+					return fmt.Errorf("correlated subquery referencing outer alias %q is not supported; run two queries (fetch inner keys first, then filter with IN (...)) or use a JOIN; %s", prefix, SQLSupportMatrixHint)
 				}
 			}
 		}
@@ -223,7 +223,7 @@ func (c *compiler) hoistWhereSubqueries(e Expr, plan *Plan) error {
 			return fmt.Errorf("IN subquery: %w", err)
 		}
 		if sub.HasStar || len(sub.Columns) != 1 {
-			return fmt.Errorf("IN subquery must return exactly 1 column")
+			return fmt.Errorf("IN subquery must return exactly 1 column; select one column or run two queries and filter the keys in JS/IN (...); %s", SQLSupportMatrixHint)
 		}
 		lhsExpr, err := c.compileAggExpr(node.Expr, c.resolveField)
 		if err != nil {
@@ -233,6 +233,17 @@ func (c *compiler) hoistWhereSubqueries(e Expr, plan *Plan) error {
 		tmpField := fmt.Sprintf("__sub_%d", idx)
 		letVar := fmt.Sprintf("mgIn%d", idx)
 		lookupPipe := clonePipeline(sub.Pipeline)
+		subColRef := "$" + sub.Columns[0]
+		var matchCond any = bson.D{{Key: "$eq", Value: bson.A{subColRef, "$$" + letVar}}}
+		if node.Not {
+			// SQL NOT IN is UNKNOWN when the subquery returns any NULL (null or
+			// missing field). Pull in NULL rows too so a non-empty lookup makes
+			// NOT IN fail for every outer row.
+			matchCond = bson.D{{Key: "$or", Value: bson.A{
+				bson.D{{Key: "$eq", Value: bson.A{subColRef, "$$" + letVar}}},
+				bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$ifNull", Value: bson.A{subColRef, nil}}}, nil}}},
+			}}}
+		}
 		lookupPipe = append(lookupPipe,
 			bson.D{{
 				Key: "$match",
@@ -243,7 +254,7 @@ func (c *compiler) hoistWhereSubqueries(e Expr, plan *Plan) error {
 						Value: bson.A{
 							bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: "$$" + letVar}}, "missing"}}},
 							bson.D{{Key: "$ne", Value: bson.A{"$$" + letVar, nil}}},
-							bson.D{{Key: "$eq", Value: bson.A{"$" + sub.Columns[0], "$$" + letVar}}},
+							matchCond,
 						},
 					}},
 				}},

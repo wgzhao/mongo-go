@@ -235,11 +235,10 @@ func (c *compiler) compileAggExprWith(
 			if err != nil {
 				return nil, err
 			}
-			op := "$and"
 			if node.Op == "OR" {
-				op = "$or"
+				return sqlBoolOr(l, r), nil
 			}
-			return bson.D{{Key: op, Value: bson.A{l, r}}}, nil
+			return sqlBoolAnd(l, r), nil
 
 		case "=", "!=", "<", "<=", ">", ">=":
 			l, err := sub(node.Left)
@@ -250,22 +249,7 @@ func (c *compiler) compileAggExprWith(
 			if err != nil {
 				return nil, err
 			}
-			var op string
-			switch node.Op {
-			case "=":
-				op = "$eq"
-			case "!=":
-				op = "$ne"
-			case "<":
-				op = "$lt"
-			case "<=":
-				op = "$lte"
-			case ">":
-				op = "$gt"
-			case ">=":
-				op = "$gte"
-			}
-			return bson.D{{Key: op, Value: bson.A{l, r}}}, nil
+			return sqlCompareExpr(node.Op, l, r), nil
 
 		case "LIKE", "ILIKE", "NOT LIKE", "NOT ILIKE":
 			l, err := sub(node.Left)
@@ -280,18 +264,9 @@ func (c *compiler) compileAggExprWith(
 			if !ok {
 				return nil, fmt.Errorf("LIKE pattern must be a string literal")
 			}
-			regexDoc := bson.D{
-				{Key: "input", Value: l},
-				{Key: "regex", Value: sqlLikeToRegex(pat)},
-			}
-			if node.Op == "ILIKE" || node.Op == "NOT ILIKE" {
-				regexDoc = append(regexDoc, bson.E{Key: "options", Value: "i"})
-			}
-			matchExpr := bson.D{{Key: "$regexMatch", Value: regexDoc}}
-			if node.Op == "NOT LIKE" || node.Op == "NOT ILIKE" {
-				return bson.D{{Key: "$not", Value: bson.A{matchExpr}}}, nil
-			}
-			return matchExpr, nil
+			ci := node.Op == "ILIKE" || node.Op == "NOT ILIKE"
+			negated := node.Op == "NOT LIKE" || node.Op == "NOT ILIKE"
+			return sqlLikeExpr(l, pat, node.Escape, ci, negated)
 		}
 
 	case *UnaryExpr:
@@ -300,13 +275,13 @@ func (c *compiler) compileAggExprWith(
 			if err != nil {
 				return nil, err
 			}
-			return bson.D{{Key: "$not", Value: bson.A{inner}}}, nil
+			return sqlBoolNot(inner), nil
 		}
 
 	case *InSubqueryExpr:
 		tmpField, ok := c.subqueryLookup[node]
 		if !ok {
-			return nil, fmt.Errorf("IN (SELECT ...) subquery is only supported in SELECT WHERE clauses (not UPDATE/DELETE or HAVING)")
+			return nil, fmt.Errorf("IN (SELECT ...) subquery is only supported in SELECT WHERE clauses (not UPDATE/DELETE or HAVING); run two queries (fetch keys first, then filter with IN (...)) or use a JOIN; %s", SQLSupportMatrixHint)
 		}
 		if !node.Not {
 			return bson.D{{Key: "$gt", Value: bson.A{bson.D{{Key: "$size", Value: "$" + tmpField}}, int32(0)}}}, nil
@@ -329,7 +304,7 @@ func (c *compiler) compileAggExprWith(
 		if err != nil {
 			return nil, err
 		}
-		vals := make(bson.A, 0, len(node.Values))
+		vals := make([]any, 0, len(node.Values))
 		for _, ve := range node.Values {
 			v, err := sub(ve)
 			if err != nil {
@@ -337,11 +312,7 @@ func (c *compiler) compileAggExprWith(
 			}
 			vals = append(vals, v)
 		}
-		inExpr := bson.D{{Key: "$in", Value: bson.A{lhs, vals}}}
-		if node.Not {
-			return bson.D{{Key: "$not", Value: bson.A{inExpr}}}, nil
-		}
-		return inExpr, nil
+		return sqlInExpr(lhs, vals, node.Not), nil
 
 	case *BetweenExpr:
 		lhs, err := sub(node.Expr)
@@ -356,23 +327,14 @@ func (c *compiler) compileAggExprWith(
 		if err != nil {
 			return nil, err
 		}
-		if node.Not {
-			return bson.D{{Key: "$or", Value: bson.A{
-				bson.D{{Key: "$lt", Value: bson.A{lhs, lo}}},
-				bson.D{{Key: "$gt", Value: bson.A{lhs, hi}}},
-			}}}, nil
-		}
-		return bson.D{{Key: "$and", Value: bson.A{
-			bson.D{{Key: "$gte", Value: bson.A{lhs, lo}}},
-			bson.D{{Key: "$lte", Value: bson.A{lhs, hi}}},
-		}}}, nil
+		return sqlBetweenExpr(lhs, lo, hi, node.Not), nil
 
 	case *IsNullExpr:
 		lhs, err := sub(node.Expr)
 		if err != nil {
 			return nil, err
 		}
-		coalesced := bson.D{{Key: "$ifNull", Value: bson.A{lhs, nil}}}
+		coalesced := sqlNormalize(lhs)
 		if node.Not {
 			return bson.D{{Key: "$ne", Value: bson.A{coalesced, nil}}}, nil
 		}
@@ -404,12 +366,14 @@ func (c *compiler) compileCaseExpr(node *CaseExpr, sub func(Expr) (any, error)) 
 			if werr != nil {
 				return nil, werr
 			}
-			branchCond = bson.D{{Key: "$eq", Value: bson.A{opVal, wVal}}}
+			// Simple CASE uses SQL equality, so NULL never matches NULL.
+			branchCond = sqlTruthExpr(sqlCompareExpr("=", opVal, wVal))
 		} else {
-			branchCond, err = sub(w.Cond)
-			if err != nil {
-				return nil, err
+			rawCond, cerr := sub(w.Cond)
+			if cerr != nil {
+				return nil, cerr
 			}
+			branchCond = sqlTruthExpr(rawCond)
 		}
 		thenVal, err := sub(w.Then)
 		if err != nil {
@@ -926,6 +890,184 @@ func (c *compiler) compileScalarFunc(fn *FuncExpr, sub func(Expr) (any, error)) 
 		return bson.D{{Key: "$round", Value: args}}, nil
 
 	default:
-		return nil, fmt.Errorf("unsupported function %q", fn.Name)
+		return nil, fmt.Errorf("unsupported function %q; %s", fn.Name, SQLSupportMatrixHint)
 	}
+}
+
+// sqlNormalize turns a missing field (or NULL) into a BSON null so SQL
+// three-valued logic can test for NULL uniformly.
+func sqlNormalize(e any) any {
+	return bson.D{{Key: "$ifNull", Value: bson.A{e, nil}}}
+}
+
+func sqlEqNull(expr any) any {
+	return bson.D{{Key: "$eq", Value: bson.A{expr, nil}}}
+}
+
+// sqlTruthExpr converts a 3-valued expression into a boolean that is true only
+// when the expression is SQL TRUE (NULL/UNKNOWN is false).
+func sqlTruthExpr(e any) any {
+	return bson.D{{Key: "$eq", Value: bson.A{sqlNormalize(e), true}}}
+}
+
+// sqlLet binds named variables once so nested 3-valued expressions stay compact
+// instead of duplicating their subexpressions on every reference.
+func sqlLet(vars bson.D, in any) any {
+	return bson.D{{Key: "$let", Value: bson.D{
+		{Key: "vars", Value: vars},
+		{Key: "in", Value: in},
+	}}}
+}
+
+func sqlBoolNot(e any) any {
+	return sqlLet(bson.D{{Key: "e", Value: sqlNormalize(e)}}, bson.D{{Key: "$cond", Value: bson.A{
+		sqlEqNull("$$e"),
+		nil,
+		bson.D{{Key: "$not", Value: bson.A{"$$e"}}},
+	}}})
+}
+
+func sqlBoolAnd(a, b any) any {
+	return sqlLet(bson.D{
+		{Key: "a", Value: sqlNormalize(a)},
+		{Key: "b", Value: sqlNormalize(b)},
+	}, bson.D{{Key: "$cond", Value: bson.A{
+		bson.D{{Key: "$eq", Value: bson.A{"$$a", false}}},
+		false,
+		bson.D{{Key: "$cond", Value: bson.A{
+			bson.D{{Key: "$eq", Value: bson.A{"$$b", false}}},
+			false,
+			bson.D{{Key: "$cond", Value: bson.A{
+				bson.D{{Key: "$or", Value: bson.A{sqlEqNull("$$a"), sqlEqNull("$$b")}}},
+				nil,
+				true,
+			}}},
+		}}},
+	}}})
+}
+
+func sqlBoolOr(a, b any) any {
+	return sqlLet(bson.D{
+		{Key: "a", Value: sqlNormalize(a)},
+		{Key: "b", Value: sqlNormalize(b)},
+	}, bson.D{{Key: "$cond", Value: bson.A{
+		bson.D{{Key: "$eq", Value: bson.A{"$$a", true}}},
+		true,
+		bson.D{{Key: "$cond", Value: bson.A{
+			bson.D{{Key: "$eq", Value: bson.A{"$$b", true}}},
+			true,
+			bson.D{{Key: "$cond", Value: bson.A{
+				bson.D{{Key: "$or", Value: bson.A{sqlEqNull("$$a"), sqlEqNull("$$b")}}},
+				nil,
+				false,
+			}}},
+		}}},
+	}}})
+}
+
+func sqlCompareExpr(op string, l, r any) any {
+	var mongoOp string
+	switch op {
+	case "=":
+		mongoOp = "$eq"
+	case "!=":
+		mongoOp = "$ne"
+	case "<":
+		mongoOp = "$lt"
+	case "<=":
+		mongoOp = "$lte"
+	case ">":
+		mongoOp = "$gt"
+	case ">=":
+		mongoOp = "$gte"
+	default:
+		return nil
+	}
+	return sqlLet(bson.D{
+		{Key: "l", Value: sqlNormalize(l)},
+		{Key: "r", Value: sqlNormalize(r)},
+	}, bson.D{{Key: "$cond", Value: bson.A{
+		bson.D{{Key: "$or", Value: bson.A{sqlEqNull("$$l"), sqlEqNull("$$r")}}},
+		nil,
+		bson.D{{Key: mongoOp, Value: bson.A{"$$l", "$$r"}}},
+	}}})
+}
+
+func sqlLikeExpr(input any, pattern, escape string, caseInsensitive, negated bool) (any, error) {
+	regexPat, err := sqlLikeToRegexWithEscape(pattern, escape)
+	if err != nil {
+		return nil, err
+	}
+	regexDoc := bson.D{
+		{Key: "input", Value: "$$v"},
+		{Key: "regex", Value: regexPat},
+	}
+	if caseInsensitive {
+		regexDoc = append(regexDoc, bson.E{Key: "options", Value: "i"})
+	}
+	match := bson.D{{Key: "$regexMatch", Value: regexDoc}}
+	res := any(sqlLet(bson.D{{Key: "v", Value: sqlNormalize(input)}}, bson.D{{Key: "$cond", Value: bson.A{
+		sqlEqNull("$$v"),
+		nil,
+		bson.D{{Key: "$cond", Value: bson.A{
+			bson.D{{Key: "$eq", Value: bson.A{bson.D{{Key: "$type", Value: "$$v"}}, "string"}}},
+			match,
+			nil,
+		}}},
+	}}}))
+	if negated {
+		res = sqlBoolNot(res)
+	}
+	return res, nil
+}
+
+func sqlInExpr(lhs any, vals []any, not bool) any {
+	arr := make(bson.A, 0, len(vals))
+	for _, v := range vals {
+		arr = append(arr, sqlNormalize(v))
+	}
+	eqMap := bson.D{{Key: "$map", Value: bson.D{
+		{Key: "input", Value: "$$vals"},
+		{Key: "as", Value: "v"},
+		{Key: "in", Value: bson.D{{Key: "$and", Value: bson.A{
+			bson.D{{Key: "$ne", Value: bson.A{"$$v", nil}}},
+			bson.D{{Key: "$eq", Value: bson.A{"$$l", "$$v"}}},
+		}}}},
+	}}}
+	nullMap := bson.D{{Key: "$map", Value: bson.D{
+		{Key: "input", Value: "$$vals"},
+		{Key: "as", Value: "v"},
+		{Key: "in", Value: sqlEqNull("$$v")},
+	}}}
+	inner := bson.D{{Key: "$cond", Value: bson.A{
+		sqlEqNull("$$l"),
+		nil,
+		bson.D{{Key: "$cond", Value: bson.A{
+			"$$eq",
+			!not,
+			bson.D{{Key: "$cond", Value: bson.A{
+				"$$hasNull",
+				nil,
+				not,
+			}}},
+		}}},
+	}}}
+	return sqlLet(bson.D{
+		{Key: "l", Value: sqlNormalize(lhs)},
+		{Key: "vals", Value: arr},
+	}, sqlLet(bson.D{
+		{Key: "eq", Value: bson.D{{Key: "$anyElementTrue", Value: eqMap}}},
+		{Key: "hasNull", Value: bson.D{{Key: "$anyElementTrue", Value: nullMap}}},
+	}, inner))
+}
+
+func sqlBetweenExpr(lhs, low, high any, not bool) any {
+	base := sqlBoolAnd(
+		sqlCompareExpr(">=", lhs, low),
+		sqlCompareExpr("<=", lhs, high),
+	)
+	if not {
+		return sqlBoolNot(base)
+	}
+	return base
 }

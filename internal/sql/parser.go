@@ -65,6 +65,17 @@ func ParseStmtAt(input string, baseLine, baseCol int) (Statement, error) {
 		stmt = s
 	default:
 		tok := p.cur()
+		if tok.kind == tokIdent {
+			upper := strings.ToUpper(tok.lit)
+			switch upper {
+			case "CALL", "EXEC", "EXECUTE":
+				return nil, p.errAt(tok, "stored procedures are not supported", SQLSupportMatrixHint)
+			case "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "MERGE", "REPLACE":
+				return nil, p.errAt(tok, fmt.Sprintf("%s statements are not supported by the SQL subset", upper), SQLSupportMatrixHint)
+			case "BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT":
+				return nil, p.errAt(tok, "transaction control statements are not supported", SQLSupportMatrixHint)
+			}
+		}
 		reason := fmt.Sprintf("expected SELECT, INSERT, UPDATE, or DELETE, got %s", formatTokenForErr(tok))
 		hint := "start the statement with SELECT, INSERT, UPDATE, DELETE, or WITH"
 		if explain && analyze {
@@ -96,7 +107,16 @@ func ParseStmtAt(input string, baseLine, baseCol int) (Statement, error) {
 		p.advance()
 	}
 	if p.cur().kind != tokEOF {
-		return nil, newUnexpectedTokenError(p.src, p.cur(), p.baseLine, p.baseCol, sqlClauseSuggestions,
+		tok := p.cur()
+		if tok.kind == tokIdent {
+			switch strings.ToUpper(tok.lit) {
+			case "UNION", "INTERSECT", "EXCEPT", "MINUS":
+				return nil, p.errAt(tok, "set operations (UNION/INTERSECT/EXCEPT) are not supported", SQLSupportMatrixHint)
+			case "RETURNING":
+				return nil, p.errAt(tok, "RETURNING is not supported", SQLSupportMatrixHint)
+			}
+		}
+		return nil, newUnexpectedTokenError(p.src, tok, p.baseLine, p.baseCol, sqlClauseSuggestions,
 			"remove the extra token or add a clause keyword (WHERE, ORDER BY, LIMIT, ...)")
 	}
 	return stmt, nil
@@ -210,7 +230,8 @@ var reservedClauseKeywords = map[string]bool{
 	"ORDER": true, "LIMIT": true, "OFFSET": true,
 	"JOIN": true, "INNER": true, "LEFT": true, "RIGHT": true, "OUTER": true, "CROSS": true, "ON": true,
 	"UNNEST": true,
-	"AND":    true, "OR": true, "ASC": true, "DESC": true,
+	"FULL":   true, "UNION": true, "INTERSECT": true, "EXCEPT": true,
+	"AND": true, "OR": true, "ASC": true, "DESC": true,
 	"SET": true, "VALUES": true, "INTO": true,
 	"CASE": true, "WHEN": true, "THEN": true, "ELSE": true, "END": true,
 }
@@ -227,7 +248,7 @@ func (p *parser) parseWithSelectStmt(explain bool) (*SelectStmt, error) {
 		return nil, err
 	}
 	if p.matchKeyword("RECURSIVE") {
-		return nil, p.errMsg("WITH RECURSIVE CTEs are not supported", "remove RECURSIVE or rewrite the query with a non-recursive CTE/subquery")
+		return nil, p.errMsg("WITH RECURSIVE CTEs are not supported", "remove RECURSIVE or rewrite the query with a non-recursive CTE/subquery; "+SQLSupportMatrixHint)
 	}
 	var ctes []CTEDef
 	for {
@@ -288,6 +309,7 @@ func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
 	}
 	stmt.From = fromRef
 
+	hasTableJoin := false
 	for {
 		join, ok, err := p.parseJoinClause()
 		if err != nil {
@@ -296,7 +318,15 @@ func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
 		if !ok {
 			break
 		}
+		if join.Unnest == nil {
+			hasTableJoin = true
+		}
 		stmt.Joins = append(stmt.Joins, join)
+	}
+	if hasTableJoin && strings.Contains(stmt.From.Name, ".") {
+		return nil, p.errAt(token{kind: tokIdent, lit: stmt.From.Name, pos: stmt.From.Pos},
+			"cross-database or database-qualified JOIN is not supported",
+			"use unqualified collection names from the current database in JOIN queries; "+SQLSupportMatrixHint)
 	}
 
 	if p.matchKeyword("WHERE") {
@@ -379,6 +409,13 @@ func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
 			return nil, err
 		}
 		stmt.Offset = &off
+	}
+
+	if p.cur().kind == tokIdent {
+		switch strings.ToUpper(p.cur().lit) {
+		case "UNION", "INTERSECT", "EXCEPT", "MINUS":
+			return nil, p.errAt(p.cur(), "set operations (UNION/INTERSECT/EXCEPT) are not supported", SQLSupportMatrixHint)
+		}
 	}
 
 	return stmt, nil
@@ -671,6 +708,7 @@ func (p *parser) parseSelectList() ([]SelectItem, error) {
 func (p *parser) parseTableRef() (TableRef, error) {
 	var ref TableRef
 	if p.cur().kind == tokLParen {
+		ref.Pos = p.cur().pos
 		p.advance()
 		sub, err := p.parseQueryStmt(false)
 		if err != nil {
@@ -685,7 +723,11 @@ func (p *parser) parseTableRef() (TableRef, error) {
 		if p.cur().kind != tokIdent {
 			return TableRef{}, p.errMsg(fmt.Sprintf("expected collection name, got %s", p.got()), "specify a collection name after FROM/JOIN, or a parenthesized subquery")
 		}
+		ref.Pos = p.cur().pos
 		ref.Name = p.advance().lit
+		if p.cur().kind == tokLParen {
+			return TableRef{}, p.errAt(p.cur(), fmt.Sprintf("table-valued function %s(...) is not supported", ref.Name), SQLSupportMatrixHint)
+		}
 	}
 	if p.matchKeyword("AS") {
 		if p.cur().kind != tokIdent {
@@ -712,12 +754,16 @@ func (p *parser) parseJoinClause() (JoinClause, bool, error) {
 	var jt JoinType
 	allowUnnestON := true
 	switch {
+	case p.isKeyword("RIGHT") || p.isKeyword("FULL"):
+		tok := p.cur()
+		return JoinClause{}, false, p.errAt(tok, fmt.Sprintf("%s OUTER JOIN is not supported", strings.ToUpper(tok.lit)),
+			"rewrite with INNER JOIN or LEFT JOIN, or precompute the result in JS; "+SQLSupportMatrixHint)
 	case p.matchKeyword("CROSS"):
 		if err := p.expectKeyword("JOIN"); err != nil {
 			return JoinClause{}, false, err
 		}
 		if !p.isKeyword("UNNEST") {
-			return JoinClause{}, false, p.errMsg(fmt.Sprintf("CROSS JOIN currently only supports UNNEST(...), got %s", p.got()), "use INNER JOIN or LEFT JOIN ... ON, or CROSS JOIN UNNEST(<array>) AS <alias>")
+			return JoinClause{}, false, p.errMsg(fmt.Sprintf("CROSS JOIN currently only supports UNNEST(...), got %s", p.got()), "use INNER JOIN or LEFT JOIN ... ON, or CROSS JOIN UNNEST(<array>) AS <alias>; "+SQLSupportMatrixHint)
 		}
 		jt = JoinInner
 		allowUnnestON = false
@@ -750,21 +796,33 @@ func (p *parser) parseJoinClause() (JoinClause, bool, error) {
 	if err != nil {
 		return JoinClause{}, false, err
 	}
+	if tbl.Name != "" && strings.Contains(tbl.Name, ".") {
+		return JoinClause{}, false, p.errAt(token{kind: tokIdent, lit: tbl.Name, pos: tbl.Pos},
+			"cross-database or database-qualified JOIN is not supported",
+			"use unqualified collection names from the current database in JOIN queries; "+SQLSupportMatrixHint)
+	}
 	if err := p.expectKeyword("ON"); err != nil {
 		return JoinClause{}, false, err
 	}
 	if p.cur().kind != tokIdent {
-		return JoinClause{}, false, p.errMsg(fmt.Sprintf("expected field name in JOIN ON, got %s", p.got()), "use JOIN ... ON <left_field> = <right_field>")
+		return JoinClause{}, false, p.errAt(p.cur(), "JOIN ON only supports equality between two fields; non-equi JOIN is not supported",
+			"use JOIN ... ON <left_field> = <right_field>; "+SQLSupportMatrixHint)
 	}
 	left := p.advance().lit
 	if p.cur().kind != tokEq {
-		return JoinClause{}, false, p.errMsg(fmt.Sprintf("expected '=' in JOIN ON, got %s", p.got()), "use JOIN ... ON <left_field> = <right_field>")
+		return JoinClause{}, false, p.errAt(p.cur(), "JOIN ON only supports equality between two fields; non-equi JOIN is not supported",
+			"use JOIN ... ON <left_field> = <right_field>, or precompute the comparison in JS; "+SQLSupportMatrixHint)
 	}
 	p.advance()
 	if p.cur().kind != tokIdent {
-		return JoinClause{}, false, p.errMsg(fmt.Sprintf("expected field name in JOIN ON, got %s", p.got()), "use JOIN ... ON <left_field> = <right_field>")
+		return JoinClause{}, false, p.errAt(p.cur(), "JOIN ON only supports equality between two fields; non-equi JOIN is not supported",
+			"use JOIN ... ON <left_field> = <right_field>; "+SQLSupportMatrixHint)
 	}
 	right := p.advance().lit
+	if !isJoinOnTerminator(p.cur()) {
+		return JoinClause{}, false, p.errAt(p.cur(), "complex JOIN ON conditions are not supported; JOIN ON only supports a single equality condition",
+			"use one <left_field> = <right_field> condition and move other filters to WHERE; "+SQLSupportMatrixHint)
+	}
 
 	return JoinClause{
 		Type:       jt,
@@ -772,6 +830,20 @@ func (p *parser) parseJoinClause() (JoinClause, bool, error) {
 		LeftField:  left,
 		RightField: right,
 	}, true, nil
+}
+
+func isJoinOnTerminator(tok token) bool {
+	if tok.kind == tokEOF || tok.kind == tokSemicolon || tok.kind == tokComma || tok.kind == tokRParen {
+		return true
+	}
+	if tok.kind != tokIdent {
+		return false
+	}
+	switch strings.ToUpper(tok.lit) {
+	case "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "OUTER", "UNNEST", "UNION", "INTERSECT", "EXCEPT":
+		return true
+	}
+	return false
 }
 
 func (p *parser) parseUnnestClause(allowON bool) (*UnnestClause, error) {
@@ -930,6 +1002,38 @@ func (p *parser) parseNotExpr() (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		// Negating a directly negatable predicate is equivalent under SQL
+		// three-valued logic and lets the compiler use the indexed/null-safe
+		// path (for example NOT (x IN (SELECT ...)) -> x NOT IN (SELECT ...)).
+		switch node := inner.(type) {
+		case *InExpr:
+			node.Not = !node.Not
+			return node, nil
+		case *InSubqueryExpr:
+			node.Not = !node.Not
+			return node, nil
+		case *BetweenExpr:
+			node.Not = !node.Not
+			return node, nil
+		case *IsNullExpr:
+			node.Not = !node.Not
+			return node, nil
+		case *BinaryExpr:
+			switch node.Op {
+			case "LIKE":
+				node.Op = "NOT LIKE"
+				return node, nil
+			case "NOT LIKE":
+				node.Op = "LIKE"
+				return node, nil
+			case "ILIKE":
+				node.Op = "NOT ILIKE"
+				return node, nil
+			case "NOT ILIKE":
+				node.Op = "ILIKE"
+				return node, nil
+			}
+		}
 		return &UnaryExpr{Op: "NOT", Expr: inner}, nil
 	}
 	return p.parseComparisonExpr()
@@ -1066,14 +1170,22 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		escape, err := p.parseLikeEscape()
+		if err != nil {
+			return nil, err
+		}
 		op := "LIKE"
 		if negated {
 			op = "NOT LIKE"
 		}
-		return &BinaryExpr{Op: op, Left: left, Right: right}, nil
+		return &BinaryExpr{Op: op, Left: left, Right: right, Escape: escape}, nil
 
 	case p.matchKeyword("ILIKE"):
 		right, err := p.parseArithExpr()
+		if err != nil {
+			return nil, err
+		}
+		escape, err := p.parseLikeEscape()
 		if err != nil {
 			return nil, err
 		}
@@ -1081,9 +1193,23 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 		if negated {
 			op = "NOT ILIKE"
 		}
-		return &BinaryExpr{Op: op, Left: left, Right: right}, nil
+		return &BinaryExpr{Op: op, Left: left, Right: right, Escape: escape}, nil
 	}
 	return nil, newUnexpectedTokenError(p.src, p.cur(), p.baseLine, p.baseCol, sqlClauseSuggestions, "check the predicate syntax after the comparison")
+}
+
+func (p *parser) parseLikeEscape() (string, error) {
+	if !p.matchKeyword("ESCAPE") {
+		return "", nil
+	}
+	if p.cur().kind != tokString {
+		return "", p.errMsg(fmt.Sprintf("expected a single-character string after ESCAPE, got %s", p.got()), "use LIKE 'pattern' ESCAPE '!' (backslash itself must be written as a doubled backslash inside a SQL string)")
+	}
+	tok := p.advance()
+	if len([]rune(tok.lit)) != 1 {
+		return "", p.errAt(tok, "LIKE ESCAPE must be exactly one character", "provide a single-character escape string such as ESCAPE '!' or ESCAPE '\\\\'")
+	}
+	return tok.lit, nil
 }
 
 func (p *parser) parsePrimaryExpr() (Expr, error) {
@@ -1205,6 +1331,14 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 				return nil, p.errMsg(fmt.Sprintf("expected ')' in function call %s, got %s", fnName, p.got()), "add a closing ')' for the function call")
 			}
 			p.advance()
+			if p.isKeyword("OVER") {
+				return nil, p.errAt(p.cur(), fmt.Sprintf("window functions (%s(...) OVER ...) are not supported", fnName),
+					"compute the value per row with aggregate/group queries or JS; "+SQLSupportMatrixHint)
+			}
+			if p.isKeyword("FILTER") || p.isKeyword("WITHIN") {
+				return nil, p.errAt(p.cur(), fmt.Sprintf("aggregate modifier %s is not supported", strings.ToUpper(p.cur().lit)),
+					"move the condition into CASE WHEN inside the aggregate, or filter rows in WHERE; "+SQLSupportMatrixHint)
+			}
 			return fn, nil
 		}
 		p.advance()
