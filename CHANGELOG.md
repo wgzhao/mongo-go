@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Unified WriteGuard Write Protection (`internal/engine/guard.go`, `internal/engine/collection.go`, `internal/engine/db.go`, `internal/engine/sql_exec.go`, `internal/sql/`, `internal/config/`, `cmd/mongo-go/`)**:
+  - Single session-level decision point `WriteGuard.Check(op, SafetyPolicy)` classifying operations as `OpRead`, `OpWrite`, `OpDestructive`, or `OpUnknown`; policy survives `db.getSiblingDB(...)`, `use`, and reconnects.
+  - New CLI flags `--readonly`, `--dry-run`, and `-y` / `--yes` with strict priority `--readonly` > `--dry-run` > destructive confirmation > execute.
+  - Fail-closed `runCommand` / `adminCommand` read whitelist with recursive `explain` validation and recursive `aggregate` pipeline / `$unionWith` scanning for `$out` (destructive) and `$merge` (write); `mapReduce` is read-only only for the document form `out: {inline: <truthy>}` with no other keys; string `out` values (including `"inline"`, which targets a collection named `inline`) and falsy/empty/other forms fail closed as write.
+  - Complete JS method coverage: added `save()`, `initializeOrderedBulkOp()` / `initializeUnorderedBulkOp()` (`.insert`, `.find().remove()/removeOne()/update()/updateOne()/replaceOne()`, `.execute()`), `db.createView()`, and `coll.mapReduce()`; all writes routed through WriteGuard. Empty-filter `deleteMany`/`updateMany`/`remove`/`update`/`findOneAnd*`, destructive bulk ops, `drop`/`dropDatabase`/`dropIndexes`/`$out` are destructive and require REPL confirmation or non-REPL `--yes`.
+  - `--dry-run` previews writes on stderr (`[dry-run] NOT EXECUTED: ...` + `DRY-RUN: nothing executed`) while stdout keeps only read-query data; JS writes return `{acknowledged:false, dryRun:true}`; SQL DML previews include the compiled command and `(matched: N)` estimate (or `matched: unavailable (timeout)`).
+  - SQL `UPDATE`/`DELETE` without `WHERE` no longer hard-fail at compile time: they compile to an empty filter and are classified destructive together with tautological `WHERE` forms (`TRUE`, `1`, `1=1` and parenthesized/`AND` combinations); migration requires `--yes` outside the REPL (or confirmation inside the REPL).
+  - Interactive REPL confirmation prompt on stderr (`WARNING: ... Continue? [y/N]: `); only `y`/`yes` executes, anything else cancels with zero changes and returns to the prompt. Non-REPL runs (`-f`, `--eval`, positional scripts, stdin/pipes) refuse destructive operations without `--yes`.
+  - Complete exit-code contract: `0` success, `1` query/syntax/runtime/help/password errors, `2` CLI usage errors, `3` safety refusals, `4` `--dry-run` previewed at least one write.
+- **Credential Redaction (`internal/config/redact.go`)**: `.auth("user", "password", "SCRAM-SHA-256")` three-argument calls now also redact the password argument.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added

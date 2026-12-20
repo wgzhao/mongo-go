@@ -342,8 +342,10 @@ func TestIntegrationAggregationIndexesAndShellCommands(t *testing.T) {
 		}
 	}
 
-	// drop collection
+	// drop collection (destructive: requires --yes outside the REPL)
+	eng.SetSafetyPolicy(SafetyPolicy{Yes: true})
 	out = mustEval(t, eng, buf, `db.orders.drop()`)
+	eng.SetSafetyPolicy(SafetyPolicy{})
 	if strings.TrimSpace(out) != "true" {
 		t.Fatalf("expected drop()=true, got %q", strings.TrimSpace(out))
 	}
@@ -424,25 +426,28 @@ func TestIntegrationSQLDML(t *testing.T) {
 		t.Fatalf("unexpected updated row:\n%s", out)
 	}
 
-	// 3. UPDATE / DELETE without WHERE is blocked by default
-	if _, err := eng.Eval(`UPDATE dml_users SET age = 99`); err == nil {
-		t.Fatal("expected UPDATE without WHERE to fail")
+	// 3. UPDATE / DELETE without WHERE are WriteGuard destructive operations:
+	// rejected in non-REPL mode without --yes.
+	if _, err := eng.Eval(`UPDATE dml_users SET age = 99`); err == nil || !IsSecurityError(err) {
+		t.Fatalf("expected UPDATE without WHERE to be a security refusal, got: %v", err)
 	}
-	if _, err := eng.Eval(`DELETE FROM dml_users`); err == nil {
-		t.Fatal("expected DELETE without WHERE to fail")
+	if _, err := eng.Eval(`DELETE FROM dml_users`); err == nil || !IsSecurityError(err) {
+		t.Fatalf("expected DELETE without WHERE to be a security refusal, got: %v", err)
 	}
 
-	// 4. Targeted DELETE
+	// 4. Targeted DELETE (plain OpWrite, no --yes needed)
 	out = mustEval(t, eng, buf, `DELETE FROM dml_users WHERE age < 25`)
 	if !strings.Contains(out, "deletedCount: 1") {
 		t.Fatalf("expected deletedCount: 1, got:\n%s", out)
 	}
 
-	// 5. Explicit full-collection DELETE with WHERE 1 = 1
+	// 5. Full-collection DELETE with WHERE 1 = 1 is destructive and requires --yes.
+	eng.SetSafetyPolicy(SafetyPolicy{Yes: true})
 	out = mustEval(t, eng, buf, `DELETE FROM dml_users WHERE 1 = 1`)
 	if !strings.Contains(out, "deletedCount: 1") {
 		t.Fatalf("expected deletedCount: 1 on remaining row, got:\n%s", out)
 	}
+	eng.SetSafetyPolicy(SafetyPolicy{})
 
 	// 6. ObjectId _id auto-coercion with post-result warning vs explicit ObjectId()
 	oidHex := "6b0e8c12dfabe30baed00c78"
@@ -1052,6 +1057,8 @@ func TestIntegrationSQLStreamingPaginationAndMaxRows(t *testing.T) {
 	if !strings.Contains(out, "[ 4, 4 ]") {
 		t.Fatalf("expected aggregate cursor count() to preserve toArray() (got [ 4, 4 ]):\n%s", out)
 	}
+	// $out is destructive under WriteGuard; confirm with --yes for this test.
+	eng.SetSafetyPolicy(SafetyPolicy{Yes: true})
 	out = mustEval(t, eng, buf, `
 		db.stream_items.aggregate([{ $match: { _id: { $lte: 2 } } }, { $out: "stream_items_out" }]).count()
 	`)

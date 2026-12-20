@@ -66,7 +66,7 @@ var (
 	}
 	dbMethods = []string{
 		"getName()", "getSiblingDB(", "getCollection(", "getCollectionNames()",
-		"getCollectionInfos()", "createCollection(", "dropDatabase()",
+		"getCollectionInfos()", "createCollection(", "createView(", "dropDatabase()",
 		"runCommand(", "adminCommand(", "stats()", "version()",
 		"serverStatus()", "hostInfo()", "hello()", "currentOp()", "killOp()",
 		"getProfilingStatus()", "setProfilingLevel(", "getUsers()", "createUser(", "dropUser(",
@@ -74,11 +74,12 @@ var (
 	rsMethods   = []string{"status()", "conf()", "hello()", "isMaster()"}
 	shMethods   = []string{"status()", "getBalancerState()", "isBalancerRunning()"}
 	collMethods = []string{
-		"find(", "findOne(", "insertOne(", "insertMany(", "insert(",
+		"find(", "findOne(", "insertOne(", "insertMany(", "insert(", "save(",
 		"updateOne(", "updateMany(", "update(", "replaceOne(",
 		"deleteOne(", "deleteMany(", "remove(", "bulkWrite(",
+		"initializeOrderedBulkOp(", "initializeUnorderedBulkOp(",
 		"findOneAndUpdate(", "findOneAndReplace(", "findOneAndDelete(",
-		"countDocuments(", "count(", "estimatedDocumentCount()", "distinct(", "aggregate(",
+		"countDocuments(", "count(", "estimatedDocumentCount()", "distinct(", "aggregate(", "mapReduce(",
 		"createIndex(", "createIndexes(", "getIndexes()", "dropIndex(", "dropIndexes()",
 		"drop()", "stats()", "dataSize()", "storageSize()", "totalIndexSize()",
 		"totalSize()", "isCapped()", "validate()", "renameCollection(",

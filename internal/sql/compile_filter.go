@@ -62,6 +62,15 @@ func (c *compiler) compileHavingFilterWithHook(
 			if err != nil {
 				return nil, err
 			}
+			if len(l) == 0 && len(r) == 0 {
+				return bson.D{}, nil
+			}
+			if len(l) == 0 {
+				return r, nil
+			}
+			if len(r) == 0 {
+				return l, nil
+			}
 			return bson.D{{Key: "$and", Value: bson.A{l, r}}}, nil
 		case "OR":
 			l, err := c.compileHavingFilterWithHook(node.Left, resolve, aggBySig, hook)
@@ -71,6 +80,9 @@ func (c *compiler) compileHavingFilterWithHook(
 			r, err := c.compileHavingFilterWithHook(node.Right, resolve, aggBySig, hook)
 			if err != nil {
 				return nil, err
+			}
+			if len(l) == 0 || len(r) == 0 {
+				return bson.D{}, nil
 			}
 			return bson.D{{Key: "$or", Value: bson.A{l, r}}}, nil
 		case "=", "!=", "<", "<=", ">", ">=":
@@ -243,6 +255,12 @@ func (c *compiler) compileHavingFilterWithHook(
 				return bson.D{}, nil
 			}
 			return bson.D{{Key: "$expr", Value: false}}, nil
+		}
+		if n, ok := literalNumber(node); ok {
+			if n == 0 {
+				return bson.D{{Key: "$expr", Value: false}}, nil
+			}
+			return bson.D{}, nil
 		}
 	}
 

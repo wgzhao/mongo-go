@@ -15,11 +15,12 @@ import (
 
 var (
 	collectionMethods = []string{
-		"find", "findOne", "insertOne", "insertMany", "insert",
+		"find", "findOne", "insertOne", "insertMany", "insert", "save",
 		"updateOne", "updateMany", "update", "replaceOne",
 		"deleteOne", "deleteMany", "remove", "bulkWrite",
+		"initializeOrderedBulkOp", "initializeUnorderedBulkOp",
 		"findOneAndUpdate", "findOneAndReplace", "findOneAndDelete",
-		"countDocuments", "count", "estimatedDocumentCount", "distinct", "aggregate",
+		"countDocuments", "count", "estimatedDocumentCount", "distinct", "aggregate", "mapReduce",
 		"createIndex", "createIndexes", "getIndexes", "dropIndex", "dropIndexes",
 		"drop", "stats", "dataSize", "storageSize", "totalIndexSize",
 		"totalSize", "isCapped", "validate", "renameCollection",
@@ -27,7 +28,7 @@ var (
 	}
 	dbMethods = []string{
 		"getName", "toString", "getSiblingDB", "getCollection", "getCollectionNames",
-		"getCollectionInfos", "createCollection", "dropDatabase",
+		"getCollectionInfos", "createCollection", "createView", "dropDatabase",
 		"runCommand", "adminCommand", "stats", "version",
 		"serverStatus", "hostInfo", "hello", "currentOp", "killOp",
 		"getProfilingStatus", "setProfilingLevel", "getUsers", "createUser", "dropUser",
@@ -75,6 +76,9 @@ func sanitizeEngineError(err error) error {
 	msg := config.RedactText(err.Error())
 	if msg == err.Error() {
 		return err
+	}
+	if IsSecurityError(err) {
+		return &SecurityError{Msg: msg}
 	}
 	return errors.New(msg)
 }

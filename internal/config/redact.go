@@ -124,9 +124,10 @@ var (
 	// Match `<anything>.auth("user", "password")` / `.auth('user', 'password')`
 	// with optional whitespace, escaped quotes, and both single/double quotes.
 	// This covers db.auth(...), db.getSiblingDB("admin").auth(...), and
-	// connect("...").auth(...) while ignoring calls whose arguments are not two
-	// quoted string literals.
-	dbAuthCallRe = regexp.MustCompile(`(?i)\.auth\s*\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*,\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*\)`)
+	// connect("...").auth(...) while ignoring calls whose arguments are not
+	// quoted string literals. An optional third argument (auth mechanism such as
+	// "SCRAM-SHA-256") is also accepted and preserved unredacted.
+	dbAuthCallRe = regexp.MustCompile(`(?i)\.auth\s*\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*,\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*(?:,\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,()\s]+)\s*)?\)`)
 )
 
 // RedactText masks credentials in arbitrary free-form text (error messages,

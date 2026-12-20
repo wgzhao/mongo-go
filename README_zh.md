@@ -46,6 +46,7 @@
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
+- **统一写保护（`WriteGuard`）**：会话级唯一判定点将全部 JS/SQL/原始命令归类为只读、写入、破坏性、未知；支持 `--readonly`（拦截全部写入）、`--dry-run`（仅在 stderr 预览写入及 SQL `(matched: N)` 估算，不执行）与 `--yes` / `-y`（非交互模式确认破坏性操作）；交互式 REPL 对破坏性操作弹出确认。完整退出码 `0/1/2/3/4`。
 
 ## 安装
 
@@ -205,9 +206,12 @@ UPDATE users SET profile.city = 'Shenzhen', age = age + 1 WHERE name = 'Alice';
 SELECT * FROM users WHERE _id = ObjectId('656565656565656565656565');
 UPDATE users SET role = 'admin' WHERE _id = ObjectId('656565656565656565656565');
 
--- 安全保护：不带 WHERE 的 UPDATE / DELETE 默认拦截，全表操作需显式指定 WHERE 1 = 1
+-- SQL 写保护：不带 WHERE，或 WHERE 为固定恒真形式（TRUE、1、1=1 及其括号/AND 组合）的
+-- UPDATE/DELETE 会被 WriteGuard 判定为破坏性操作：非 REPL 场景需加 --yes 执行或
+-- --dry-run 预览；REPL 中会先确认（除非指定 --yes）。
 DELETE FROM users WHERE age < 18;
-EXPLAIN DELETE FROM users WHERE 1 = 1;
+DELETE FROM users;          -- 破坏性操作：需要 --yes（或 REPL 确认）
+EXPLAIN DELETE FROM users;
 
 -- 集合字段画像（DESCRIBE / DESC / \d）与索引查看（SHOW INDEXES）
 -- 默认采样 100 条（显式 LIMIT 合法范围 1-10000）。集合总数来自 MongoDB
@@ -289,8 +293,24 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--connect-timeout` | 初始连接与选主超时时间 | `10s` |
 | `--slow-query` | 慢查询告警阈值（如 `500ms`、`1s`，超出后输出耗时告警） | `0`（关闭） |
 | `--max-rows` | 无 `LIMIT` 的 SQL `SELECT` 默认最大返回行数（`0` 表示不限制，交互模式下配合 `\limit` 与 `it` 分页） | `1000`（交互模式）/ `0`（非交互模式） |
+| `--readonly` | 客户端拦截全部写操作（读查询仍执行），优先级高于 `--dry-run` 与 `--yes` | `false` |
+| `--dry-run` | 仅在 stderr 预览写操作而不执行，读查询正常运行 | `false` |
+| `-y, --yes` | 非交互模式下确认破坏性操作，并跳过 REPL 交互确认 | `false` |
 | `-v, --version` | 显示版本信息 | |
 | `-h, --help` | 显示帮助信息 | |
+
+## 写保护（`WriteGuard`）
+
+所有写保护统一由单一判定点 `WriteGuard.Check(op, policy)` 决定；策略挂在会话/引擎层，跨 `db.getSiblingDB(...)`、`use` 与重连持续生效：
+
+- **优先级**：`--readonly` > `--dry-run` > 破坏性确认（`--yes` / REPL）> 执行。
+- **`--readonly`**（仅为客户端保护，不替代服务端只读账号）：所有写入、破坏性操作与未知服务端命令均被拒绝，stderr 包含 `write blocked by --readonly`，退出码 `3`；`--yes` 与 `--dry-run` 均无效。只读查询正常执行。
+- **`--dry-run`**：只读查询正常执行；每条被拦截的写操作向 **stderr** 输出 `[dry-run] NOT EXECUTED: <操作摘要>` 及紧随其后的 `DRY-RUN: nothing executed`（stdout 永远只保留读查询数据）。JS 写方法返回 `{acknowledged:false, dryRun:true}`。SQL DML 预览包含编译后的命令与 `(matched: N)` 行数估算（沿用 `--timeout`，超时/失败输出 `matched: unavailable (timeout)`）。未知服务端命令在 `--dry-run` 下同样拒绝（退出码 `3`），`--yes` 不能绕过 `--dry-run`。
+- **破坏性确认**：仅交互式 REPL 会话弹出确认（stderr 输出 `WARNING: this will DELETE ALL DOCUMENTS in "<db>.<coll>". Continue? [y/N]: `，无时间戳）；仅 `y`/`yes`（不区分大小写）执行，其他输入/空输入/EOF 输出 `Cancelled: no changes were made.` 且零改动。非 REPL 场景（`-f`、`--eval`、位置脚本、stdin/管道）一律不弹确认：破坏性操作无 `--yes` 时直接拒绝并返回退出码 `3`。
+- **服务端命令只读白名单（fail closed）**：放行 `find`、`count`、`distinct`、`explain`（递归校验内部命令）、`aggregate`（递归扫描 pipeline 及 `$unionWith`，无 `$out`/`$merge`）、`mapReduce`（仅文档形式 `out:{inline:<truthy>}` 且不含其他键时为只读；字符串 `out`（含 `"inline"`）代表目标集合名，归 Write）、`listDatabases`、`listCollections`、`listIndexes`、`dbStats`、`collStats`、`dataSize`、`buildInfo`、`hello`、`isMaster`、`ping`、`serverStatus`、`hostInfo`、`replSetGetStatus`、`replSetGetConfig`、`currentOp`、`connectionStatus`、`getParameter`、`getLog`、`getCmdLineOpts`、`usersInfo`、`rolesInfo`、`getMore`、`killCursors` 等；已知写入命令归 Write；`drop`、`dropDatabase`、`dropIndexes`（全删）、含 `$out` 的 `aggregate` 归 Destructive；未知命令归 Unknown，在 `--readonly` 与 `--dry-run` 下拒绝。
+- **破坏性操作精确清单**：无参/`undefined`/`{}` 过滤的 `deleteMany`、`updateMany`、`remove`、`update(..., {multi:true})`；空过滤的 `findOneAndDelete`、`findOneAndUpdate`、`findOneAndReplace`；`bulkWrite` 及 `initializeOrderedBulkOp`/`initializeUnorderedBulkOp` `.execute()` 中含空过滤多文档 `deleteMany`/`updateMany`/`remove`/`update` 操作；`drop()`、`dropDatabase()`、`dropIndexes()` / `dropIndexes("*")`；聚合 `$out`（含 `$unionWith` 子管道）；SQL 无 `WHERE` 或恒真 `WHERE`（`TRUE`、`1`、`1=1` 及其括号/`AND` 组合）。普通写入（`insert*`、`save`、`updateOne`、`replaceOne`、`deleteOne`、带过滤的多文档写删、`$merge`、`createIndex(es)`、`dropIndex(name)`、`renameCollection`、`createView`、`createCollection`、`createUser`/`dropUser`、`setProfilingLevel`、`killOp`、SQL `INSERT`/UPSERT 与带过滤的 `UPDATE`/`DELETE`）不触发确认，但仍受 `--readonly`/`--dry-run` 约束。
+- **SQL 迁移说明**：旧版“无 `WHERE` 直接报错”的硬阻断已移除；无 `WHERE` 的 `UPDATE`/`DELETE` 编译为空 filter 并交由 WriteGuard 按破坏性处理，非交互脚本请加 `--yes`（或 REPL 中确认），亦可用 `--dry-run` 预览。`_id != null`、`a = a`、`1 OR 0` 等非恒真条件仍归普通写入。
+- **退出码规范**：`0` 成功（含 `--dry-run` 全程无写预览）；`1` 查询/语法/运行时/未知 help 主题/缺密码错误；`2` 命令行参数或用法错误；`3` 安全拒绝（`--readonly`、`--dry-run` 未知命令、非 REPL 破坏性操作缺 `--yes`）；`4` `--dry-run` 至少预览过一次写操作。REPL 内单条命令失败或取消不改变进程退出码。
 
 ## 认证、Profile 与凭据安全
 

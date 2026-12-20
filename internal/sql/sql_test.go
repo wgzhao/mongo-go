@@ -201,8 +201,6 @@ func TestParseErrors(t *testing.T) {
 		"SELECT * FROM users WHERE age >",
 		"SELECT * FROM users LIMIT -1",
 		"SELECT * FROM users GROUP BY dept",
-		"UPDATE users SET age = 1",
-		"DELETE FROM users",
 		"INSERT INTO users (a, b) VALUES (1)",
 		"UPDATE users SET a = b + 1 WHERE _id = 1",
 		"UPDATE users SET score = score * 2 WHERE _id = 1",
@@ -299,13 +297,17 @@ func TestCompileDMLAndSafetyGuards(t *testing.T) {
 		}
 	}
 
-	// DELETE without WHERE is blocked by default
+	// DELETE without WHERE compiles to an empty filter and is marked Destructive.
 	noWhereDel, err := ParseStmt(`DELETE FROM users`)
 	if err != nil {
 		t.Fatalf("ParseStmt delete failed: %v", err)
 	}
-	if _, err := CompileStmt(noWhereDel); err == nil || !strings.Contains(err.Error(), "WHERE 1 = 1") {
-		t.Fatalf("expected no-WHERE guard error, got: %v", err)
+	noWherePlan, err := CompileStmt(noWhereDel)
+	if err != nil {
+		t.Fatalf("CompileStmt delete without WHERE failed: %v", err)
+	}
+	if len(noWherePlan.Filter) != 0 || !noWherePlan.Destructive {
+		t.Fatalf("expected DELETE without WHERE to be empty+Destructive, got filter=%v destructive=%v", noWherePlan.Filter, noWherePlan.Destructive)
 	}
 
 	// DELETE with WHERE 1 = 1 compiles to empty filter {}
