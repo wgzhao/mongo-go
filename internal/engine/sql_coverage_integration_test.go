@@ -286,9 +286,9 @@ func TestIntegrationSQLCoverageConditionsNullsLikAndThreeValuedLogic(t *testing.
 			manualFilter: bson.D{{Key: "note", Value: bson.Regex{Pattern: `^a\.b.*$`}}},
 		},
 		{
-			sql:          `SELECT name FROM cov_users WHERE note LIKE '100!%' ESCAPE '!' ORDER BY _id`,
+			sql:          `SELECT name FROM cov_users WHERE note LIKE '100!%literal' ESCAPE '!' ORDER BY _id`,
 			wantNames:    []string{"Eve"},
-			manualFilter: bson.D{{Key: "note", Value: bson.Regex{Pattern: `^100%$`}}},
+			manualFilter: bson.D{{Key: "note", Value: bson.Regex{Pattern: `^100%literal$`}}},
 		},
 		{
 			sql:          `SELECT name FROM cov_users WHERE tag LIKE '100!%' ESCAPE '!' ORDER BY _id`,
