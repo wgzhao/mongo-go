@@ -125,11 +125,24 @@ func (d *dbDynamic) initMethods() {
 	})
 
 	d.methods["createCollection"] = vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		requireConn()
 		if len(call.Arguments) < 1 {
 			panic(vm.NewTypeError("createCollection requires a collection name"))
 		}
 		name := call.Arguments[0].String()
+		dec, gerr := e.checkWrite(WriteOp{
+			Kind:       OpKindJS,
+			Name:       "createCollection",
+			DB:         d.activeName(),
+			Collection: name,
+			Summary:    fmt.Sprintf("db.%s.createCollection(%q)", d.activeName(), name),
+		})
+		if gerr != nil {
+			panic(vm.NewGoError(gerr))
+		}
+		if dec != GuardAllow {
+			return e.guardSkipValue(dec)
+		}
+		requireConn()
 		ctx, cancel := e.session.OpContext()
 		defer cancel()
 		if err := e.session.SiblingDB(d.activeName()).CreateCollection(ctx, name); err != nil {
@@ -139,7 +152,60 @@ func (d *dbDynamic) initMethods() {
 		return bsonconv.BSONToJS(vm, bson.D{{Key: "ok", Value: 1}})
 	})
 
-	d.methods["dropDatabase"] = vm.ToValue(func() goja.Value {
+	d.methods["createView"] = vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		if len(call.Arguments) < 2 {
+			panic(vm.NewTypeError("createView requires (name, source [, pipeline])"))
+		}
+		name := call.Arguments[0].String()
+		source := call.Arguments[1].String()
+		pipeline := bson.A{}
+		if len(call.Arguments) >= 3 && nonNilArg(call, 2) {
+			raw, err := bsonconv.JSToBSON(vm, call.Arguments[2])
+			if err != nil {
+				panic(vm.NewTypeError("createView pipeline: %v", err))
+			}
+			arr, ok := raw.(bson.A)
+			if !ok {
+				panic(vm.NewTypeError("createView pipeline must be an array"))
+			}
+			pipeline = arr
+		}
+		dec, gerr := e.checkWrite(WriteOp{
+			Kind:       OpKindJS,
+			Name:       "createView",
+			DB:         d.activeName(),
+			Collection: name,
+			Summary:    fmt.Sprintf("db.%s.createView(%q, %q, %s)", d.activeName(), name, source, formatBSONSummary(pipeline)),
+		})
+		if gerr != nil {
+			panic(vm.NewGoError(gerr))
+		}
+		if dec != GuardAllow {
+			return e.guardSkipValue(dec)
+		}
+		requireConn()
+		ctx, cancel := e.session.OpContext()
+		defer cancel()
+		if err := e.session.SiblingDB(d.activeName()).CreateView(ctx, name, source, pipeline); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		e.invalidateCache()
+		return bsonconv.BSONToJS(vm, bson.D{{Key: "ok", Value: 1}})
+	})
+
+	d.methods["dropDatabase"] = vm.ToValue(func(call goja.FunctionCall) goja.Value {
+		dec, gerr := e.checkWrite(WriteOp{
+			Kind:    OpKindJS,
+			Name:    "dropDatabase",
+			DB:      d.activeName(),
+			Summary: fmt.Sprintf("db.%s.dropDatabase()", d.activeName()),
+		})
+		if gerr != nil {
+			panic(vm.NewGoError(gerr))
+		}
+		if dec != GuardAllow {
+			return e.guardSkipValue(dec)
+		}
 		requireConn()
 		ctx, cancel := e.session.OpContext()
 		defer cancel()
@@ -155,7 +221,6 @@ func (d *dbDynamic) initMethods() {
 	})
 
 	runCmd := func(targetDB string, call goja.FunctionCall) goja.Value {
-		requireConn()
 		if len(call.Arguments) < 1 {
 			panic(vm.NewTypeError("command document is required"))
 		}
@@ -169,6 +234,31 @@ func (d *dbDynamic) initMethods() {
 				panic(vm.NewTypeError("invalid command: %v", err))
 			}
 		}
+		cmdName := commandName(cmd)
+		collName := ""
+		if v, ok := commandField(cmd, cmdName); ok {
+			if s, ok := v.(string); ok {
+				switch cmdName {
+				case "drop", "dropIndexes", "collMod", "createIndexes", "insert", "update", "delete", "findAndModify", "aggregate", "mapReduce", "renameCollection", "create":
+					collName = s
+				}
+			}
+		}
+		dec, gerr := e.checkWrite(WriteOp{
+			Kind:       OpKindCommand,
+			Name:       cmdName,
+			DB:         targetDB,
+			Collection: collName,
+			Summary:    fmt.Sprintf("db.%s.runCommand(%s)", targetDB, formatBSONSummary(cmd)),
+			Command:    cmd,
+		})
+		if gerr != nil {
+			panic(vm.NewGoError(gerr))
+		}
+		if dec != GuardAllow {
+			return e.guardSkipValue(dec)
+		}
+		requireConn()
 		ctx, cancel := e.session.OpContext()
 		defer cancel()
 		var res bson.D
@@ -221,6 +311,18 @@ func (d *dbDynamic) initMethods() {
 		return res.Version
 	})
 	d.methods["killOp"] = vm.ToValue(func(opID int64) goja.Value {
+		dec, gerr := e.checkWrite(WriteOp{
+			Kind:    OpKindJS,
+			Name:    "killOp",
+			DB:      d.activeName(),
+			Summary: fmt.Sprintf("db.killOp(%d)", opID),
+		})
+		if gerr != nil {
+			panic(vm.NewGoError(gerr))
+		}
+		if dec != GuardAllow {
+			return e.guardSkipValue(dec)
+		}
 		requireConn()
 		ctx, cancel := e.session.OpContext()
 		defer cancel()
@@ -241,11 +343,24 @@ func (d *dbDynamic) initMethods() {
 		return bsonconv.BSONToJS(vm, res)
 	})
 	d.methods["setProfilingLevel"] = vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		requireConn()
 		if len(call.Arguments) < 1 {
 			panic(vm.NewTypeError("setProfilingLevel requires level (0, 1, or 2)"))
 		}
-		cmd := bson.D{{Key: "profile", Value: int32(call.Arguments[0].ToInteger())}}
+		level := int32(call.Arguments[0].ToInteger())
+		dec, gerr := e.checkWrite(WriteOp{
+			Kind:    OpKindJS,
+			Name:    "setProfilingLevel",
+			DB:      d.activeName(),
+			Summary: fmt.Sprintf("db.%s.setProfilingLevel(%d)", d.activeName(), level),
+		})
+		if gerr != nil {
+			panic(vm.NewGoError(gerr))
+		}
+		if dec != GuardAllow {
+			return e.guardSkipValue(dec)
+		}
+		requireConn()
+		cmd := bson.D{{Key: "profile", Value: level}}
 		if len(call.Arguments) >= 2 && !goja.IsUndefined(call.Arguments[1]) {
 			cmd = append(cmd, bson.E{Key: "slowms", Value: int32(call.Arguments[1].ToInteger())})
 		}
@@ -268,7 +383,6 @@ func (d *dbDynamic) initMethods() {
 		return bsonconv.BSONToJS(vm, res)
 	})
 	d.methods["createUser"] = vm.ToValue(func(call goja.FunctionCall) goja.Value {
-		requireConn()
 		if len(call.Arguments) < 1 {
 			panic(vm.NewTypeError("createUser requires a user document"))
 		}
@@ -276,6 +390,19 @@ func (d *dbDynamic) initMethods() {
 		if err != nil {
 			panic(vm.NewTypeError("createUser: %v", err))
 		}
+		dec, gerr := e.checkWrite(WriteOp{
+			Kind:    OpKindJS,
+			Name:    "createUser",
+			DB:      d.activeName(),
+			Summary: fmt.Sprintf("db.%s.createUser(%s)", d.activeName(), formatBSONSummary(userDoc)),
+		})
+		if gerr != nil {
+			panic(vm.NewGoError(gerr))
+		}
+		if dec != GuardAllow {
+			return e.guardSkipValue(dec)
+		}
+		requireConn()
 		var cmd bson.D
 		for _, kv := range userDoc {
 			if kv.Key == "user" {
@@ -293,6 +420,18 @@ func (d *dbDynamic) initMethods() {
 		return bsonconv.BSONToJS(vm, res)
 	})
 	d.methods["dropUser"] = vm.ToValue(func(username string) goja.Value {
+		dec, gerr := e.checkWrite(WriteOp{
+			Kind:    OpKindJS,
+			Name:    "dropUser",
+			DB:      d.activeName(),
+			Summary: fmt.Sprintf("db.%s.dropUser(%q)", d.activeName(), username),
+		})
+		if gerr != nil {
+			panic(vm.NewGoError(gerr))
+		}
+		if dec != GuardAllow {
+			return e.guardSkipValue(dec)
+		}
 		requireConn()
 		ctx, cancel := e.session.OpContext()
 		defer cancel()

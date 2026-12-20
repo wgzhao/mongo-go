@@ -61,6 +61,11 @@ type Options struct {
 	NoColor bool
 	Version bool
 	Help    bool
+
+	// Write safety (WriteGuard).
+	ReadOnly bool
+	DryRun   bool
+	Yes      bool
 }
 
 // normalizePasswordArgs disambiguates "-p <value>" / "--password <value>" from
@@ -137,6 +142,9 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	fs.DurationVar(&opts.ConnTimeout, "connect-timeout", opts.ConnTimeout, "Timeout for initial connection and server selection")
 	fs.DurationVar(&opts.SlowQuery, "slow-query", 0, "Warn when a query takes at least this duration (e.g. 500ms, 1s)")
 	fs.Int64Var(&opts.MaxRows, "max-rows", 0, "Default row cap for SQL SELECT without LIMIT (0 = unlimited; interactive default: 1000)")
+	fs.BoolVar(&opts.ReadOnly, "readonly", false, "Block all write operations (client-side guard; does not replace a server-side read-only account)")
+	fs.BoolVar(&opts.DryRun, "dry-run", false, "Preview write operations on stderr without executing them; read queries still run")
+	fs.BoolVarP(&opts.Yes, "yes", "y", false, "Confirm destructive operations in non-interactive mode and skip REPL confirmation prompts")
 	fs.BoolVarP(&opts.Version, "version", "v", false, "Show version information")
 	fs.BoolVarP(&opts.Help, "help", "h", false, "Show help message")
 

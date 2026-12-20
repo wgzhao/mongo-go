@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"os"
@@ -57,6 +58,17 @@ type Engine struct {
 	exitReq       bool
 	exitCode      int
 
+	// Session-level write safety (WriteGuard). Policy is attached to the
+	// Engine, not to a single connection, so it persists across db switches
+	// and reconnects.
+	guard           *WriteGuard
+	policy          SafetyPolicy
+	dryRunPreviewed bool
+	guardSkipped    bool
+	confirmInput    io.Reader
+	confirmBuf      *bufio.Reader
+	confirmMu       sync.Mutex
+
 	cacheMu       sync.Mutex
 	cachedDB      string
 	cachedColls   []string
@@ -79,6 +91,7 @@ func New(session *client.Session, formatter *output.Formatter) *Engine {
 		openCursors:  make(map[*ShellCursor]struct{}),
 		sqlFormat:    "table",
 		sqlPageSize:  defaultSQLPageSize,
+		guard:        NewWriteGuard(),
 	}
 	e.registerGlobals()
 	return e
@@ -420,10 +433,23 @@ func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (bool, erro
 		return e.exitReq, err
 	}
 
+	e.guardSkipped = false
 	val, err := e.vm.RunString(trimmed)
 	if err != nil {
+		e.guardSkipped = false
+		if orig := extractGoError(err); IsSecurityError(orig) {
+			return false, sanitizeEngineError(orig)
+		}
 		err = enrichJSError(err, trimmed)
 		return false, sanitizeEngineError(err)
+	}
+	if e.guardSkipped {
+		// A write was skipped by --dry-run or cancelled at the REPL prompt:
+		// keep the returned {acknowledged:false,...} object available to JS,
+		// but do not echo anything to stdout.
+		e.guardSkipped = false
+		printTiming()
+		return false, nil
 	}
 	if e.exitReq {
 		return true, nil
@@ -489,6 +515,9 @@ func (e *Engine) EvalFile(path string) error {
 	}
 	_, err = e.vm.RunString(content)
 	if err != nil {
+		if orig := extractGoError(err); IsSecurityError(orig) {
+			return sanitizeEngineError(orig)
+		}
 		err = enrichJSError(err, content)
 		return sanitizeEngineError(err)
 	}

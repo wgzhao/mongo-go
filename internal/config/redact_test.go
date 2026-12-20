@@ -94,6 +94,21 @@ func TestRedactCommandDBAuthSnapshots(t *testing.T) {
 			want: `.auth("u", "p", { mechanism: "SCRAM-SHA-256" })`,
 		},
 		{
+			name: "three_arg_mechanism_double_quotes",
+			in:   `db.auth("u","p@ss","SCRAM-SHA-256")`,
+			want: `db.auth("u","***","SCRAM-SHA-256")`,
+		},
+		{
+			name: "three_arg_mechanism_single_quotes",
+			in:   `db.getSiblingDB('admin').auth('root', 'Secret!', 'SCRAM-SHA-1')`,
+			want: `db.getSiblingDB('admin').auth('root', '***', 'SCRAM-SHA-1')`,
+		},
+		{
+			name: "three_arg_mechanism_spaces_preserved",
+			in:   `db.auth( "u" , "p" , "MONGODB-X509" )`,
+			want: `db.auth( "u" , "***" , "MONGODB-X509" )`,
+		},
+		{
 			name: "single_quotes",
 			in:   `db.auth('u','p@ss')`,
 			want: `db.auth('u','***')`,

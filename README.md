@@ -46,6 +46,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
   - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
 - **Interactive REPL**: Powered by `github.com/ergochat/readline` with real-time JS/SQL/shell syntax highlighting, persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
 - **Scripting, Profiles & Observability**: Supports `--eval`, `-f` / `--file`, positional `.js`/`.sql` scripts, stdin piping, `load("script.js")`, `--nodb` mode, saved connection profiles (`--profile`), `--connect-timeout`, `--slow-query` warnings, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
+- **Write Safety Guard (`WriteGuard`)**: A single session-level decision point classifies every JS/SQL/raw-command operation as read, write, destructive, or unknown. Use `--readonly` (block all writes), `--dry-run` (preview writes on stderr without executing, with SQL `(matched: N)` estimates), and `--yes` / `-y` for non-interactive destructive operations; the interactive REPL prompts before destructive operations. Full exit-code contract (`0/1/2/3/4`).
 
 ## Installation
 
@@ -205,9 +206,13 @@ UPDATE users SET profile.city = 'Shenzhen', age = age + 1 WHERE name = 'Alice';
 SELECT * FROM users WHERE _id = ObjectId('656565656565656565656565');
 UPDATE users SET role = 'admin' WHERE _id = ObjectId('656565656565656565656565');
 
--- Safety guard: UPDATE and DELETE without WHERE are blocked by default (use WHERE 1 = 1 to match all)
+-- SQL write safety: UPDATE/DELETE without WHERE, or with a tautological WHERE
+-- (TRUE, 1, 1=1 and their parenthesized/AND combinations), are classified as
+-- destructive by WriteGuard. Outside the REPL pass --yes to execute them or
+-- --dry-run to preview; in the REPL you are prompted unless --yes is set.
 DELETE FROM users WHERE age < 18;
-EXPLAIN DELETE FROM users WHERE 1 = 1;
+DELETE FROM users;          -- destructive: needs --yes (or REPL confirmation)
+EXPLAIN DELETE FROM users;
 
 -- Inspect collection schema (DESCRIBE / DESC / \d) & indexes (SHOW INDEXES)
 -- Default sample limit is 100 (allowed range: 1-10000). The document total comes from
@@ -294,8 +299,24 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--connect-timeout` | Timeout for initial connection and server selection | `10s` |
 | `--slow-query` | Warn when a query takes at least this duration (e.g. `500ms`, `1s`) | `0` (disabled) |
 | `--max-rows` | Default row cap for SQL `SELECT` without `LIMIT` (`0` = unlimited) | `1000` (interactive) / `0` (non-interactive) |
+| `--readonly` | Block all write operations client-side (reads still run); takes priority over `--dry-run` and `--yes` | `false` |
+| `--dry-run` | Preview write operations on stderr without executing them; read queries run normally | `false` |
+| `-y, --yes` | Confirm destructive operations in non-interactive runs and skip REPL confirmation prompts | `false` |
 | `-v, --version` | Show version information | |
 | `-h, --help` | Show help message | |
+
+## Write Safety (`WriteGuard`)
+
+All write protection is decided in one place (`WriteGuard.Check(op, policy)`) using a session-level policy that stays active across `db.getSiblingDB(...)`, `use`, and reconnects:
+
+- **Priority**: `--readonly` > `--dry-run` > destructive confirmation (`--yes` / REPL) > execute.
+- **`--readonly`** (client-side guard only — it is not a substitute for a server-side read-only database user): every write, destructive operation, and unknown server command is refused with `write blocked by --readonly` and exit code `3`; `--yes` and `--dry-run` have no effect. Reads still execute.
+- **`--dry-run`**: reads execute normally; each intercepted write prints `[dry-run] NOT EXECUTED: <op summary>` followed by `DRY-RUN: nothing executed` to **stderr** (stdout remains purely read-query data). JS write methods return `{acknowledged:false, dryRun:true}`. SQL DML previews include the compiled command and a `(matched: N)` count estimate (using `--timeout`; timeout/failure prints `matched: unavailable (timeout)`). Unknown server commands are refused under `--dry-run` (exit `3`). `--yes` does not bypass `--dry-run`.
+- **Destructive confirmation**: interactive REPL sessions prompt on stderr (`WARNING: this will DELETE ALL DOCUMENTS in "<db>.<coll>". Continue? [y/N]: `); only `y`/`yes` (case-insensitive) executes; anything else or EOF prints `Cancelled: no changes were made.` and performs zero changes. Non-REPL runs (`-f`, `--eval`, positional scripts, stdin/pipes) never prompt: destructive operations without `--yes` are refused with exit code `3`.
+- **Server command whitelist (fail closed)**: read-only commands (`find`, `count`, `distinct`, `explain` with recursive inner-command checks, `aggregate` with pipeline/`$unionWith` scanning for `$out`/`$merge`, inline `mapReduce`, `listDatabases`, `listCollections`, `listIndexes`, stats/info/ping/repl/currentOp/log/parameter/users/roles/getMore/killCursors, etc.) are allowed; known writes are `insert`/`update`/`delete`/`create`/`findAndModify`/`renameCollection`/`createIndexes`/`dropIndex`/`collMod`/user commands and more; `drop`, `dropDatabase`, `dropIndexes` (full), and `aggregate` with `$out` are destructive; anything unknown is refused under `--readonly` and `--dry-run`.
+- **Destructive operations**: `deleteMany` / `updateMany` / `remove` / `update(..., {multi:true})` with missing, `undefined`, or `{}` filters; `findOneAndDelete`, `findOneAndUpdate`, `findOneAndReplace` with missing/`undefined`/`{}` filters; `bulkWrite` and `initializeOrderedBulkOp`/`initializeUnorderedBulkOp` `.execute()` containing empty-filter multi-document `deleteMany`/`updateMany`/`remove`/`update` ops; `drop()`, `dropDatabase()`, `dropIndexes()` / `dropIndexes("*")`; aggregation `$out` (including inside `$unionWith`); and SQL `UPDATE`/`DELETE` without `WHERE` or with a tautological `WHERE` (`TRUE`, `1`, `1=1` and their parenthesized/`AND` combinations). Ordinary writes (`insert*`, `save`, `updateOne`, `replaceOne`, `deleteOne`, filtered multi writes, `$merge`, `createIndex(es)`, `dropIndex(name)`, `renameCollection`, `createView`, `createCollection`, `createUser`/`dropUser`, `setProfilingLevel`, `killOp`, SQL `INSERT`/upsert and filtered `UPDATE`/`DELETE`) do not prompt but are still blocked by `--readonly`/`--dry-run`.
+- **SQL migration note**: the old hard error for `UPDATE`/`DELETE` without `WHERE` has been removed. Such statements now compile to an empty filter and flow through WriteGuard as destructive: add `--yes` for non-interactive scripts (or confirm in the REPL), or use `--dry-run` to preview. Non-tautological predicates such as `_id != null`, `a = a`, or `1 OR 0` remain plain writes.
+- **Exit codes**: `0` success (including `--dry-run` with no write previews); `1` query/syntax/runtime/unknown help topic/missing password; `2` CLI usage or flag error; `3` safety refusal (`--readonly`, unknown command under `--dry-run`, destructive without `--yes`); `4` `--dry-run` previewed at least one write. REPL command failures or cancellations do not change the process exit code.
 
 ## Authentication, Profiles & Secrets
 

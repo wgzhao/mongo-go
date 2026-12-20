@@ -276,8 +276,9 @@ func TestSQLExplainAndFormatInNoDB(t *testing.T) {
 		t.Fatalf("unexpected EXPLAIN UPDATE output:\n%s", buf.String())
 	}
 
-	if _, err := eng.Eval(`DELETE FROM users`); err == nil || !strings.Contains(err.Error(), "WHERE 1 = 1") {
-		t.Fatalf("expected DELETE without WHERE to be rejected, got err=%v", err)
+	// No-WHERE DML is now a WriteGuard destructive operation (needs --yes in non-REPL).
+	if _, err := eng.Eval(`DELETE FROM users`); err == nil || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("expected DELETE without WHERE to require --yes, got err=%v", err)
 	}
 
 	// EvalFile executes multi-line .sql scripts through the SQL engine.

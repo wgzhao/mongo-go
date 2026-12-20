@@ -324,8 +324,8 @@ SQL Queries & DML:
   SELECT ... FROM <coll>       Run SQL query (WHERE, CASE WHEN, UNNEST, GROUP BY, HAVING, JOIN, ORDER BY, LIMIT)
   WITH cte AS (...) SELECT ... Common Table Expressions (CTEs) and subqueries (FROM/JOIN/IN)
   INSERT INTO <coll> (...)     Insert or upsert documents (VALUES (...), ON CONFLICT ... DO NOTHING/UPDATE)
-  UPDATE <coll> SET ... WHERE  Update documents ($set / $inc; WHERE required by default)
-  DELETE FROM <coll> WHERE ... Delete documents (WHERE required; use WHERE 1 = 1 for all)
+  UPDATE <coll> SET ... [WHERE] Update documents ($set / $inc; without WHERE is destructive)
+  DELETE FROM <coll> [WHERE]   Delete documents (without WHERE or with WHERE TRUE/1/1=1 is destructive)
   EXPLAIN <SQL>                Print the compiled MongoDB command / Aggregation Pipeline
   \format [table|json|csv|tsv|markdown|vertical]  Switch SQL output format (aliases: md, v)
   \limit [N|off]               Set default row cap for SQL SELECT without LIMIT (0/off = unlimited)
@@ -348,6 +348,13 @@ Common DB / Collection / Cluster Methods:
   db.<coll>.createIndex({...}) Create an index (getIndexes/dropIndex)
   rs.status() / rs.conf()      Replica set status and config
   sh.status()                  Sharded cluster status
+
+Write Safety:
+  --readonly                   Block all writes client-side (exit 3); reads still work
+  --dry-run                    Preview writes on stderr without executing (exit 4 if any previewed)
+  --yes / -y                   Confirm destructive ops in non-REPL runs; skip REPL prompts
+  REPL destructive prompts:    y/yes to proceed; anything else cancels with no changes
+  Priority: --readonly > --dry-run > confirmation (--yes / REPL) > execute
 
 Line Editing Shortcuts (Readline):
   Ctrl+A / Ctrl+E              Move cursor to start / end of line

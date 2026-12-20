@@ -384,13 +384,20 @@ func setNestedField(doc bson.D, path string, val any) bson.D {
 }
 
 func compileUpdate(stmt *UpdateStmt) (*Plan, error) {
-	if stmt.Where == nil {
-		return nil, fmt.Errorf("refusing to execute UPDATE without WHERE clause (add WHERE 1 = 1 to update all documents)")
-	}
 	c := &compiler{baseAliases: map[string]bool{stmt.Collection: true}}
-	filter, err := c.compileFilter(stmt.Where, c.resolveField)
-	if err != nil {
-		return nil, err
+	filter := bson.D{}
+	destructive := false
+	if stmt.Where == nil {
+		destructive = true
+	} else {
+		var err error
+		filter, err = c.compileFilter(stmt.Where, c.resolveField)
+		if err != nil {
+			return nil, err
+		}
+		if isTautologyWhere(stmt.Where) && len(filter) == 0 {
+			destructive = true
+		}
 	}
 
 	var setDoc, incDoc bson.D
@@ -432,12 +439,67 @@ func compileUpdate(stmt *UpdateStmt) (*Plan, error) {
 	}
 
 	return &Plan{
-		Kind:       PlanUpdate,
-		Collection: stmt.Collection,
-		Filter:     filter,
-		Update:     updateDoc,
-		Warnings:   c.warnings,
+		Kind:        PlanUpdate,
+		Collection:  stmt.Collection,
+		Filter:      filter,
+		Update:      updateDoc,
+		Warnings:    c.warnings,
+		Destructive: destructive,
 	}, nil
+}
+
+// isTautologyWhere recognizes the fixed always-true WHERE forms that make an
+// UPDATE/DELETE equivalent to an unfiltered whole-collection operation:
+// TRUE, 1, 1 = 1 (case/whitespace/outer parentheses ignored by the parser)
+// and AND combinations of those forms.
+func isTautologyWhere(expr Expr) bool {
+	switch n := expr.(type) {
+	case *LiteralExpr:
+		if b, ok := n.Value.(bool); ok {
+			return b
+		}
+		if v, ok := literalNumber(n); ok {
+			return v == 1
+		}
+	case *BinaryExpr:
+		switch n.Op {
+		case "AND":
+			return isTautologyWhere(n.Left) && isTautologyWhere(n.Right)
+		case "=":
+			l, okL := literalNumber(n.Left)
+			r, okR := literalNumber(n.Right)
+			return okL && okR && l == 1 && r == 1
+		}
+	}
+	return false
+}
+
+func literalNumber(expr Expr) (float64, bool) {
+	lit, ok := expr.(*LiteralExpr)
+	if !ok {
+		return 0, false
+	}
+	switch v := lit.Value.(type) {
+	case int:
+		return float64(v), true
+	case int8:
+		return float64(v), true
+	case int16:
+		return float64(v), true
+	case int32:
+		return float64(v), true
+	case int64:
+		return float64(v), true
+	case uint:
+		return float64(v), true
+	case uint64:
+		return float64(v), true
+	case float32:
+		return float64(v), true
+	case float64:
+		return v, true
+	}
+	return 0, false
 }
 
 func signedNumber(v any, negate bool) (any, error) {
@@ -458,18 +520,26 @@ func signedNumber(v any, negate bool) (any, error) {
 }
 
 func compileDelete(stmt *DeleteStmt) (*Plan, error) {
-	if stmt.Where == nil {
-		return nil, fmt.Errorf("refusing to execute DELETE without WHERE clause (add WHERE 1 = 1 to delete all documents)")
-	}
 	c := &compiler{baseAliases: map[string]bool{stmt.Collection: true}}
-	filter, err := c.compileFilter(stmt.Where, c.resolveField)
-	if err != nil {
-		return nil, err
+	filter := bson.D{}
+	destructive := false
+	if stmt.Where == nil {
+		destructive = true
+	} else {
+		var err error
+		filter, err = c.compileFilter(stmt.Where, c.resolveField)
+		if err != nil {
+			return nil, err
+		}
+		if isTautologyWhere(stmt.Where) && len(filter) == 0 {
+			destructive = true
+		}
 	}
 	return &Plan{
-		Kind:       PlanDelete,
-		Collection: stmt.Collection,
-		Filter:     filter,
-		Warnings:   c.warnings,
+		Kind:        PlanDelete,
+		Collection:  stmt.Collection,
+		Filter:      filter,
+		Warnings:    c.warnings,
+		Destructive: destructive,
 	}, nil
 }

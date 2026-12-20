@@ -68,10 +68,11 @@ func TestExplainSQL(t *testing.T) {
 			wantWarn:     true,
 		},
 		{
-			name:         "DELETE without WHERE safety guard",
+			name:         "DELETE without WHERE compiles to full-collection delete",
 			query:        "DELETE FROM users;",
-			wantOK:       false,
-			wantContains: "WHERE",
+			wantOK:       true,
+			wantKind:     "delete",
+			wantContains: "deleteMany({})",
 		},
 		{
 			name:         "parse error on invalid SQL",

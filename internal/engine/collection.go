@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/dop251/goja"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -35,17 +36,21 @@ func (e *Engine) newCollectionObject(dbName, collName string) *goja.Object {
 	_ = obj.Set("insertOne", w.insertOne)
 	_ = obj.Set("insertMany", w.insertMany)
 	_ = obj.Set("insert", w.insert)
+	_ = obj.Set("save", w.save)
 	_ = obj.Set("updateOne", w.updateOne)
 	_ = obj.Set("updateMany", w.updateMany)
 	_ = obj.Set("update", w.update)
 	_ = obj.Set("replaceOne", w.replaceOne)
 	_ = obj.Set("deleteOne", w.deleteOne)
 	_ = obj.Set("deleteMany", w.deleteMany)
-	_ = obj.Set("remove", w.deleteMany)
+	_ = obj.Set("remove", w.remove)
 	_ = obj.Set("findOneAndUpdate", w.findOneAndUpdate)
 	_ = obj.Set("findOneAndReplace", w.findOneAndReplace)
 	_ = obj.Set("findOneAndDelete", w.findOneAndDelete)
 	_ = obj.Set("bulkWrite", w.bulkWrite)
+	_ = obj.Set("initializeOrderedBulkOp", w.initializeOrderedBulkOp)
+	_ = obj.Set("initializeUnorderedBulkOp", w.initializeUnorderedBulkOp)
+	_ = obj.Set("mapReduce", w.mapReduce)
 	_ = obj.Set("countDocuments", w.countDocuments)
 	_ = obj.Set("count", w.countDocuments)
 	_ = obj.Set("estimatedDocumentCount", w.estimatedDocumentCount)
@@ -74,6 +79,124 @@ func (w *collectionWrapper) getColl() *mongo.Collection {
 		panic(w.eng.vm.NewGoError(fmt.Errorf("not connected to a MongoDB server (--nodb mode)")))
 	}
 	return w.eng.session.SiblingDB(w.dbName).Collection(w.collName)
+}
+
+func (w *collectionWrapper) resolvedDB() string {
+	if w.dbName != "" {
+		return w.dbName
+	}
+	if w.eng.session != nil {
+		return w.eng.session.CurrentDB()
+	}
+	return ""
+}
+
+func formatJSArgSummary(vm *goja.Runtime, a goja.Value) string {
+	if a == nil || goja.IsUndefined(a) {
+		return "undefined"
+	}
+	if obj, ok := a.(*goja.Object); ok && obj.ClassName() == "Function" {
+		s := strings.ReplaceAll(a.String(), "\n", " ")
+		if len(s) > 160 {
+			s = s[:160] + "..."
+		}
+		return s
+	}
+	if raw, err := bsonconv.JSToBSON(vm, a); err == nil {
+		return formatBSONSummary(raw)
+	}
+	s := strings.ReplaceAll(a.String(), "\n", " ")
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	return s
+}
+
+func formatJSCallArgs(vm *goja.Runtime, call goja.FunctionCall) string {
+	parts := make([]string, 0, len(call.Arguments))
+	for _, a := range call.Arguments {
+		parts = append(parts, formatJSArgSummary(vm, a))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (w *collectionWrapper) guardOp(method string, call goja.FunctionCall, configure func(*WriteOp)) (GuardDecision, error) {
+	op := WriteOp{
+		Kind:       OpKindJS,
+		Name:       method,
+		DB:         w.resolvedDB(),
+		Collection: w.collName,
+		Summary:    fmt.Sprintf("db.%s.%s.%s(%s)", w.resolvedDB(), w.collName, method, formatJSCallArgs(w.eng.vm, call)),
+	}
+	if configure != nil {
+		configure(&op)
+	}
+	return w.eng.checkWrite(op)
+}
+
+// optionalFilter extracts a filter argument for WriteGuard classification
+// without failing on missing/undefined/null values. Parse errors are deferred
+// to the method's own argument handling.
+func optionalFilter(vm *goja.Runtime, call goja.FunctionCall, idx int) (bson.D, bool) {
+	if idx >= len(call.Arguments) {
+		return bson.D{}, false
+	}
+	a := call.Arguments[idx]
+	if a == nil || goja.IsUndefined(a) || goja.IsNull(a) {
+		return bson.D{}, false
+	}
+	doc, err := bsonconv.JSToDoc(vm, a)
+	if err != nil {
+		return bson.D{{Key: "__invalid__", Value: true}}, true
+	}
+	return doc, true
+}
+
+// optionalFilterDoc converts a filter argument to bson.D, treating missing,
+// undefined, and null as an empty filter.
+func optionalFilterDoc(vm *goja.Runtime, call goja.FunctionCall, idx int, _ string) (bson.D, error) {
+	if idx >= len(call.Arguments) {
+		return bson.D{}, nil
+	}
+	a := call.Arguments[idx]
+	if a == nil || goja.IsUndefined(a) || goja.IsNull(a) {
+		return bson.D{}, nil
+	}
+	return bsonconv.JSToDoc(vm, a)
+}
+
+func (w *collectionWrapper) beginWrite(method string, call goja.FunctionCall, configure func(*WriteOp)) (bool, goja.Value) {
+	vm := w.eng.vm
+	dec, err := w.guardOp(method, call, configure)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if dec != GuardAllow {
+		return false, w.eng.guardSkipValue(dec)
+	}
+	return true, nil
+}
+
+func asBsonDoc(v any) (bson.D, bool) {
+	switch d := v.(type) {
+	case bson.D:
+		return d, true
+	case bson.M:
+		out := make(bson.D, 0, len(d))
+		for k, val := range d {
+			out = append(out, bson.E{Key: k, Value: val})
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func nonNilArg(call goja.FunctionCall, idx int) bool {
+	if idx >= len(call.Arguments) {
+		return false
+	}
+	a := call.Arguments[idx]
+	return a != nil && !goja.IsUndefined(a) && !goja.IsNull(a)
 }
 
 func (w *collectionWrapper) getName() string     { return w.collName }
@@ -138,10 +261,17 @@ func (w *collectionWrapper) findOne(call goja.FunctionCall) goja.Value {
 }
 
 func (w *collectionWrapper) insertOne(call goja.FunctionCall) goja.Value {
-	vm := w.eng.vm
 	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError("insertOne requires a document"))
+		panic(w.eng.vm.NewTypeError("insertOne requires a document"))
 	}
+	if ok, skip := w.beginWrite("insertOne", call, nil); !ok {
+		return skip
+	}
+	return w.insertOneExec(call)
+}
+
+func (w *collectionWrapper) insertOneExec(call goja.FunctionCall) goja.Value {
+	vm := w.eng.vm
 	coll := w.getColl()
 	doc, err := bsonconv.JSToDoc(vm, call.Arguments[0])
 	if err != nil {
@@ -160,10 +290,17 @@ func (w *collectionWrapper) insertOne(call goja.FunctionCall) goja.Value {
 }
 
 func (w *collectionWrapper) insertMany(call goja.FunctionCall) goja.Value {
-	vm := w.eng.vm
 	if len(call.Arguments) < 1 {
-		panic(vm.NewTypeError("insertMany requires an array of documents"))
+		panic(w.eng.vm.NewTypeError("insertMany requires an array of documents"))
 	}
+	if ok, skip := w.beginWrite("insertMany", call, nil); !ok {
+		return skip
+	}
+	return w.insertManyExec(call)
+}
+
+func (w *collectionWrapper) insertManyExec(call goja.FunctionCall) goja.Value {
+	vm := w.eng.vm
 	coll := w.getColl()
 	raw, err := bsonconv.JSToBSON(vm, call.Arguments[0])
 	if err != nil {
@@ -209,19 +346,63 @@ func (w *collectionWrapper) insert(call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) < 1 {
 		panic(w.eng.vm.NewTypeError("insert requires a document or array"))
 	}
-	if o, ok := call.Arguments[0].(*goja.Object); ok && o.ClassName() == "Array" {
-		return w.insertMany(call)
+	if ok, skip := w.beginWrite("insert", call, nil); !ok {
+		return skip
 	}
-	return w.insertOne(call)
+	if o, ok := call.Arguments[0].(*goja.Object); ok && o.ClassName() == "Array" {
+		return w.insertManyExec(call)
+	}
+	return w.insertOneExec(call)
+}
+
+// Legacy mongo shell save(doc): insert when _id is absent, otherwise upsert.
+func (w *collectionWrapper) save(call goja.FunctionCall) goja.Value {
+	vm := w.eng.vm
+	if len(call.Arguments) < 1 {
+		panic(vm.NewTypeError("save requires a document"))
+	}
+	if ok, skip := w.beginWrite("save", call, nil); !ok {
+		return skip
+	}
+	doc, err := bsonconv.JSToDoc(vm, call.Arguments[0])
+	if err != nil {
+		panic(vm.NewTypeError("save: %v", err))
+	}
+	coll := w.getColl()
+	ctx, cancel := w.eng.session.OpContext()
+	defer cancel()
+	idVal := docField(doc, "_id")
+	if idVal == nil {
+		res, err := coll.InsertOne(ctx, doc)
+		if err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return bsonconv.BSONToJS(vm, bson.D{
+			{Key: "acknowledged", Value: res.Acknowledged},
+			{Key: "insertedId", Value: res.InsertedID},
+		})
+	}
+	res, err := coll.ReplaceOne(ctx, bson.D{{Key: "_id", Value: idVal}}, doc, options.Replace().SetUpsert(true))
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	return bsonconv.BSONToJS(vm, updateResultDoc(res))
 }
 
 func (w *collectionWrapper) updateOne(call goja.FunctionCall) goja.Value {
-	vm := w.eng.vm
 	if len(call.Arguments) < 2 {
-		panic(vm.NewTypeError("updateOne requires (filter, update)"))
+		panic(w.eng.vm.NewTypeError("updateOne requires (filter, update)"))
 	}
+	if ok, skip := w.beginWrite("updateOne", call, nil); !ok {
+		return skip
+	}
+	return w.updateOneExec(call)
+}
+
+func (w *collectionWrapper) updateOneExec(call goja.FunctionCall) goja.Value {
+	vm := w.eng.vm
 	coll := w.getColl()
-	filter, err := bsonconv.JSToDoc(vm, call.Arguments[0])
+	filter, err := optionalFilterDoc(vm, call, 0, "updateOne")
 	if err != nil {
 		panic(vm.NewTypeError("updateOne filter: %v", err))
 	}
@@ -251,12 +432,22 @@ func (w *collectionWrapper) updateOne(call goja.FunctionCall) goja.Value {
 }
 
 func (w *collectionWrapper) updateMany(call goja.FunctionCall) goja.Value {
-	vm := w.eng.vm
 	if len(call.Arguments) < 2 {
-		panic(vm.NewTypeError("updateMany requires (filter, update)"))
+		panic(w.eng.vm.NewTypeError("updateMany requires (filter, update)"))
 	}
+	if ok, skip := w.beginWrite("updateMany", call, func(op *WriteOp) {
+		op.Filter, op.FilterProvided = optionalFilter(w.eng.vm, call, 0)
+		op.Multi = true
+	}); !ok {
+		return skip
+	}
+	return w.updateManyExec(call)
+}
+
+func (w *collectionWrapper) updateManyExec(call goja.FunctionCall) goja.Value {
+	vm := w.eng.vm
 	coll := w.getColl()
-	filter, err := bsonconv.JSToDoc(vm, call.Arguments[0])
+	filter, err := optionalFilterDoc(vm, call, 0, "updateMany")
 	if err != nil {
 		panic(vm.NewTypeError("updateMany filter: %v", err))
 	}
@@ -287,6 +478,9 @@ func (w *collectionWrapper) updateMany(call goja.FunctionCall) goja.Value {
 
 // Legacy alias: update(filter, update, { multi, upsert })
 func (w *collectionWrapper) update(call goja.FunctionCall) goja.Value {
+	if len(call.Arguments) < 2 {
+		panic(w.eng.vm.NewTypeError("update requires (filter, update)"))
+	}
 	multi := false
 	if len(call.Arguments) >= 3 {
 		if optDoc, err := bsonconv.JSToDoc(w.eng.vm, call.Arguments[2]); err == nil {
@@ -299,10 +493,16 @@ func (w *collectionWrapper) update(call goja.FunctionCall) goja.Value {
 			}
 		}
 	}
-	if multi {
-		return w.updateMany(call)
+	if ok, skip := w.beginWrite("update", call, func(op *WriteOp) {
+		op.Filter, op.FilterProvided = optionalFilter(w.eng.vm, call, 0)
+		op.Multi = multi
+	}); !ok {
+		return skip
 	}
-	return w.updateOne(call)
+	if multi {
+		return w.updateManyExec(call)
+	}
+	return w.updateOneExec(call)
 }
 
 func (w *collectionWrapper) replaceOne(call goja.FunctionCall) goja.Value {
@@ -310,8 +510,13 @@ func (w *collectionWrapper) replaceOne(call goja.FunctionCall) goja.Value {
 	if len(call.Arguments) < 2 {
 		panic(vm.NewTypeError("replaceOne requires (filter, replacement)"))
 	}
+	if ok, skip := w.beginWrite("replaceOne", call, func(op *WriteOp) {
+		op.Filter, op.FilterProvided = optionalFilter(vm, call, 0)
+	}); !ok {
+		return skip
+	}
 	coll := w.getColl()
-	filter, err := bsonconv.JSToDoc(vm, call.Arguments[0])
+	filter, err := optionalFilterDoc(vm, call, 0, "replaceOne")
 	if err != nil {
 		panic(vm.NewTypeError("replaceOne filter: %v", err))
 	}
@@ -342,11 +547,16 @@ func (w *collectionWrapper) replaceOne(call goja.FunctionCall) goja.Value {
 
 func (w *collectionWrapper) deleteOne(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
+	if ok, skip := w.beginWrite("deleteOne", call, func(op *WriteOp) {
+		op.Filter, op.FilterProvided = optionalFilter(vm, call, 0)
+	}); !ok {
+		return skip
+	}
 	coll := w.getColl()
 	filter := bson.D{}
 	if len(call.Arguments) >= 1 {
 		var err error
-		filter, err = bsonconv.JSToDoc(vm, call.Arguments[0])
+		filter, err = optionalFilterDoc(vm, call, 0, "deleteOne")
 		if err != nil {
 			panic(vm.NewTypeError("deleteOne filter: %v", err))
 		}
@@ -364,14 +574,34 @@ func (w *collectionWrapper) deleteOne(call goja.FunctionCall) goja.Value {
 }
 
 func (w *collectionWrapper) deleteMany(call goja.FunctionCall) goja.Value {
+	return w.deleteManyNamed(call, "deleteMany")
+}
+
+// Legacy mongo shell alias: remove(filter)
+func (w *collectionWrapper) remove(call goja.FunctionCall) goja.Value {
+	return w.deleteManyNamed(call, "remove")
+}
+
+func (w *collectionWrapper) deleteManyNamed(call goja.FunctionCall, method string) goja.Value {
+	vm := w.eng.vm
+	if ok, skip := w.beginWrite(method, call, func(op *WriteOp) {
+		op.Filter, op.FilterProvided = optionalFilter(vm, call, 0)
+		op.Multi = true
+	}); !ok {
+		return skip
+	}
+	return w.deleteManyExec(call, method)
+}
+
+func (w *collectionWrapper) deleteManyExec(call goja.FunctionCall, method string) goja.Value {
 	vm := w.eng.vm
 	coll := w.getColl()
 	filter := bson.D{}
 	if len(call.Arguments) >= 1 {
 		var err error
-		filter, err = bsonconv.JSToDoc(vm, call.Arguments[0])
+		filter, err = optionalFilterDoc(vm, call, 0, method)
 		if err != nil {
-			panic(vm.NewTypeError("deleteMany filter: %v", err))
+			panic(vm.NewTypeError("%s filter: %v", method, err))
 		}
 	}
 	ctx, cancel := w.eng.session.OpContext()
@@ -391,8 +621,13 @@ func (w *collectionWrapper) findOneAndUpdate(call goja.FunctionCall) goja.Value 
 	if len(call.Arguments) < 2 {
 		panic(vm.NewTypeError("findOneAndUpdate requires (filter, update)"))
 	}
+	if ok, skip := w.beginWrite("findOneAndUpdate", call, func(op *WriteOp) {
+		op.Filter, op.FilterProvided = optionalFilter(vm, call, 0)
+	}); !ok {
+		return skip
+	}
 	coll := w.getColl()
-	filter, err := bsonconv.JSToDoc(vm, call.Arguments[0])
+	filter, err := optionalFilterDoc(vm, call, 0, "findOneAndUpdate")
 	if err != nil {
 		panic(vm.NewTypeError("findOneAndUpdate filter: %v", err))
 	}
@@ -443,8 +678,13 @@ func (w *collectionWrapper) findOneAndReplace(call goja.FunctionCall) goja.Value
 	if len(call.Arguments) < 2 {
 		panic(vm.NewTypeError("findOneAndReplace requires (filter, replacement)"))
 	}
+	if ok, skip := w.beginWrite("findOneAndReplace", call, func(op *WriteOp) {
+		op.Filter, op.FilterProvided = optionalFilter(vm, call, 0)
+	}); !ok {
+		return skip
+	}
 	coll := w.getColl()
-	filter, err := bsonconv.JSToDoc(vm, call.Arguments[0])
+	filter, err := optionalFilterDoc(vm, call, 0, "findOneAndReplace")
 	if err != nil {
 		panic(vm.NewTypeError("findOneAndReplace filter: %v", err))
 	}
@@ -488,11 +728,16 @@ func (w *collectionWrapper) findOneAndReplace(call goja.FunctionCall) goja.Value
 
 func (w *collectionWrapper) findOneAndDelete(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
+	if ok, skip := w.beginWrite("findOneAndDelete", call, func(op *WriteOp) {
+		op.Filter, op.FilterProvided = optionalFilter(vm, call, 0)
+	}); !ok {
+		return skip
+	}
 	coll := w.getColl()
 	filter := bson.D{}
 	if len(call.Arguments) >= 1 {
 		var err error
-		filter, err = bsonconv.JSToDoc(vm, call.Arguments[0])
+		filter, err = optionalFilterDoc(vm, call, 0, "findOneAndDelete")
 		if err != nil {
 			panic(vm.NewTypeError("findOneAndDelete filter: %v", err))
 		}
@@ -510,12 +755,32 @@ func (w *collectionWrapper) findOneAndDelete(call goja.FunctionCall) goja.Value 
 	return bsonconv.BSONToJS(vm, doc)
 }
 
+func bulkWriteActions(vm *goja.Runtime, arr bson.A) []BulkAction {
+	actions := make([]BulkAction, 0, len(arr))
+	for _, item := range arr {
+		opDoc, ok := item.(bson.D)
+		if !ok || len(opDoc) == 0 {
+			continue
+		}
+		opName := opDoc[0].Key
+		spec, _ := asBsonDoc(opDoc[0].Value)
+		action := BulkAction{Name: opName}
+		if fv, exists := commandField(spec, "filter"); exists && fv != nil {
+			action.FilterProvided = true
+			if fd, ok := asBsonDoc(fv); ok {
+				action.Filter = fd
+			}
+		}
+		actions = append(actions, action)
+	}
+	return actions
+}
+
 func (w *collectionWrapper) bulkWrite(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError("bulkWrite requires an array of operations"))
 	}
-	coll := w.getColl()
 	raw, err := bsonconv.JSToBSON(vm, call.Arguments[0])
 	if err != nil {
 		panic(vm.NewTypeError("bulkWrite operations: %v", err))
@@ -524,6 +789,13 @@ func (w *collectionWrapper) bulkWrite(call goja.FunctionCall) goja.Value {
 	if !ok {
 		panic(vm.NewTypeError("bulkWrite operations must be an array"))
 	}
+	actions := bulkWriteActions(vm, arr)
+	if ok, skip := w.beginWrite("bulkWrite", call, func(op *WriteOp) {
+		op.BulkActions = actions
+	}); !ok {
+		return skip
+	}
+	coll := w.getColl()
 	models := make([]mongo.WriteModel, 0, len(arr))
 	for _, item := range arr {
 		opDoc, ok := item.(bson.D)
@@ -658,6 +930,11 @@ func (w *collectionWrapper) aggregate(call goja.FunctionCall) goja.Value {
 	if !ok {
 		panic(vm.NewTypeError("aggregate pipeline must be an array"))
 	}
+	if ok, skip := w.beginWrite("aggregate", call, func(op *WriteOp) {
+		op.Pipeline = pipeline
+	}); !ok {
+		return skip
+	}
 	return newAggCursor(w.eng, w.dbName, w.collName, pipeline).toJSObject(vm)
 }
 
@@ -665,6 +942,9 @@ func (w *collectionWrapper) createIndex(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError("createIndex requires a keys document"))
+	}
+	if ok, skip := w.beginWrite("createIndex", call, nil); !ok {
+		return skip
 	}
 	coll := w.getColl()
 	keys, err := bsonconv.JSToDoc(vm, call.Arguments[0])
@@ -690,6 +970,9 @@ func (w *collectionWrapper) createIndexes(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError("createIndexes requires an array of key documents"))
+	}
+	if ok, skip := w.beginWrite("createIndexes", call, nil); !ok {
+		return skip
 	}
 	coll := w.getColl()
 	raw, err := bsonconv.JSToBSON(vm, call.Arguments[0])
@@ -766,6 +1049,9 @@ func (w *collectionWrapper) dropIndex(call goja.FunctionCall) goja.Value {
 	if err != nil {
 		panic(vm.NewTypeError("%v", err))
 	}
+	if ok, skip := w.beginWrite("dropIndex", call, nil); !ok {
+		return skip
+	}
 	coll := w.getColl()
 	ctx, cancel := w.eng.session.OpContext()
 	defer cancel()
@@ -786,12 +1072,58 @@ func (w *collectionWrapper) dropIndex(call goja.FunctionCall) goja.Value {
 	return bsonconv.BSONToJS(vm, bson.D{{Key: "ok", Value: 1}})
 }
 
+// dropIndexes() or dropIndexes("*") drops all indexes (destructive);
+// dropIndexes("<name>") / dropIndexes({field: 1}) drops a single index (write).
 func (w *collectionWrapper) dropIndexes(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
+	dropAll := true
+	var indexName string
+	var keySpec bson.D
+	if nonNilArg(call, 0) {
+		arg := call.Arguments[0]
+		if s, ok := arg.Export().(string); ok {
+			if s == "*" {
+				dropAll = true
+			} else {
+				dropAll = false
+				indexName = s
+			}
+		} else {
+			name, spec, err := parseDropIndexArg(vm, arg)
+			if err != nil {
+				panic(vm.NewTypeError("%v", err))
+			}
+			dropAll = false
+			indexName = name
+			keySpec = spec
+		}
+	}
+	if ok, skip := w.beginWrite("dropIndexes", call, func(op *WriteOp) {
+		op.DropAll = dropAll
+	}); !ok {
+		return skip
+	}
 	coll := w.getColl()
 	ctx, cancel := w.eng.session.OpContext()
 	defer cancel()
-	if err := coll.Indexes().DropAll(ctx); err != nil {
+	if dropAll {
+		if err := coll.Indexes().DropAll(ctx); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return bsonconv.BSONToJS(vm, bson.D{{Key: "ok", Value: 1}})
+	}
+	if len(keySpec) > 0 {
+		var res bson.D
+		cmd := bson.D{
+			{Key: "dropIndexes", Value: w.collName},
+			{Key: "index", Value: keySpec},
+		}
+		if err := w.eng.session.SiblingDB(w.dbName).RunCommand(ctx, cmd).Decode(&res); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return bsonconv.BSONToJS(vm, res)
+	}
+	if err := coll.Indexes().DropOne(ctx, indexName); err != nil {
 		panic(vm.NewGoError(err))
 	}
 	return bsonconv.BSONToJS(vm, bson.D{{Key: "ok", Value: 1}})
@@ -799,6 +1131,9 @@ func (w *collectionWrapper) dropIndexes(call goja.FunctionCall) goja.Value {
 
 func (w *collectionWrapper) drop(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
+	if ok, skip := w.beginWrite("drop", call, nil); !ok {
+		return skip
+	}
 	coll := w.getColl()
 	ctx, cancel := w.eng.session.OpContext()
 	defer cancel()
@@ -970,6 +1305,9 @@ func (w *collectionWrapper) renameCollection(call goja.FunctionCall) goja.Value 
 	if len(call.Arguments) < 1 {
 		panic(vm.NewTypeError("renameCollection requires a target name"))
 	}
+	if ok, skip := w.beginWrite("renameCollection", call, nil); !ok {
+		return skip
+	}
 	_ = w.getColl()
 	target := call.Arguments[0].String()
 	dropTarget := false
@@ -989,6 +1327,264 @@ func (w *collectionWrapper) renameCollection(call goja.FunctionCall) goja.Value 
 	}
 	w.eng.invalidateCache()
 	return bsonconv.BSONToJS(vm, res)
+}
+
+func (w *collectionWrapper) mapReduce(call goja.FunctionCall) goja.Value {
+	vm := w.eng.vm
+	if len(call.Arguments) < 2 {
+		panic(vm.NewTypeError("mapReduce requires (map, reduce [, options])"))
+	}
+	mapFn := call.Arguments[0].String()
+	reduceFn := call.Arguments[1].String()
+	cmd := bson.D{
+		{Key: "mapReduce", Value: w.collName},
+		{Key: "map", Value: mapFn},
+		{Key: "reduce", Value: reduceFn},
+	}
+	hasOut := false
+	if len(call.Arguments) >= 3 && nonNilArg(call, 2) {
+		optDoc, err := bsonconv.JSToDoc(vm, call.Arguments[2])
+		if err != nil {
+			panic(vm.NewTypeError("mapReduce options: %v", err))
+		}
+		for _, kv := range optDoc {
+			if kv.Key == "out" {
+				hasOut = true
+			}
+			cmd = append(cmd, kv)
+		}
+	}
+	if !hasOut {
+		cmd = append(cmd, bson.E{Key: "out", Value: bson.D{{Key: "inline", Value: 1}}})
+	}
+	if ok, skip := w.beginWrite("mapReduce", call, func(op *WriteOp) {
+		op.Kind = OpKindCommand
+		op.Command = cmd
+	}); !ok {
+		return skip
+	}
+	if !w.eng.session.Connected() {
+		panic(vm.NewGoError(fmt.Errorf("not connected to a MongoDB server (--nodb mode)")))
+	}
+	ctx, cancel := w.eng.session.OpContext()
+	defer cancel()
+	var res bson.D
+	if err := w.eng.session.SiblingDB(w.resolvedDB()).RunCommand(ctx, cmd).Decode(&res); err != nil {
+		panic(vm.NewGoError(err))
+	}
+	return bsonconv.BSONToJS(vm, res)
+}
+
+// ---- initializeOrderedBulkOp / initializeUnorderedBulkOp ----
+
+type bulkBuilderOp struct {
+	kind           string // insertOne, updateOne, updateMany, replaceOne, deleteOne, deleteMany
+	filter         bson.D
+	filterProvided bool
+	update         any
+	replacement    any
+	doc            any
+	upsert         bool
+}
+
+type bulkBuilder struct {
+	w       *collectionWrapper
+	ordered bool
+	ops     []bulkBuilderOp
+	obj     *goja.Object
+}
+
+func (w *collectionWrapper) initializeOrderedBulkOp(call goja.FunctionCall) goja.Value {
+	return w.newBulkBuilder(true).toJSObject()
+}
+
+func (w *collectionWrapper) initializeUnorderedBulkOp(call goja.FunctionCall) goja.Value {
+	return w.newBulkBuilder(false).toJSObject()
+}
+
+func (w *collectionWrapper) newBulkBuilder(ordered bool) *bulkBuilder {
+	return &bulkBuilder{w: w, ordered: ordered}
+}
+
+func (b *bulkBuilder) toJSObject() goja.Value {
+	vm := b.w.eng.vm
+	obj := vm.NewObject()
+	b.obj = obj
+
+	_ = obj.Set("insert", func(call goja.FunctionCall) goja.Value {
+		if len(call.Arguments) < 1 {
+			panic(vm.NewTypeError("bulk insert requires a document"))
+		}
+		raw, err := bsonconv.JSToBSON(vm, call.Arguments[0])
+		if err != nil {
+			panic(vm.NewTypeError("bulk insert: %v", err))
+		}
+		b.ops = append(b.ops, bulkBuilderOp{kind: "insertOne", doc: raw})
+		return obj
+	})
+
+	_ = obj.Set("find", func(call goja.FunctionCall) goja.Value {
+		filter, err := optionalFilterDoc(vm, call, 0, "bulk find")
+		if err != nil {
+			panic(vm.NewTypeError("bulk find filter: %v", err))
+		}
+		provided := nonNilArg(call, 0)
+		finder := vm.NewObject()
+		_ = finder.Set("remove", func(goja.FunctionCall) goja.Value {
+			b.ops = append(b.ops, bulkBuilderOp{kind: "deleteMany", filter: filter, filterProvided: provided})
+			return obj
+		})
+		_ = finder.Set("removeOne", func(goja.FunctionCall) goja.Value {
+			b.ops = append(b.ops, bulkBuilderOp{kind: "deleteOne", filter: filter, filterProvided: provided})
+			return obj
+		})
+		_ = finder.Set("update", func(fc goja.FunctionCall) goja.Value {
+			if len(fc.Arguments) < 1 {
+				panic(vm.NewTypeError("bulk update requires an update document"))
+			}
+			upd, err := bsonconv.JSToBSON(vm, fc.Arguments[0])
+			if err != nil {
+				panic(vm.NewTypeError("bulk update: %v", err))
+			}
+			upsert := false
+			if len(fc.Arguments) >= 2 && nonNilArg(fc, 1) {
+				if od, err := bsonconv.JSToDoc(vm, fc.Arguments[1]); err == nil {
+					if uv, ok := commandField(od, "upsert"); ok {
+						if bv, ok := uv.(bool); ok {
+							upsert = bv
+						}
+					}
+				}
+			}
+			b.ops = append(b.ops, bulkBuilderOp{kind: "updateMany", filter: filter, filterProvided: provided, update: upd, upsert: upsert})
+			return obj
+		})
+		_ = finder.Set("updateOne", func(fc goja.FunctionCall) goja.Value {
+			if len(fc.Arguments) < 1 {
+				panic(vm.NewTypeError("bulk updateOne requires an update document"))
+			}
+			upd, err := bsonconv.JSToBSON(vm, fc.Arguments[0])
+			if err != nil {
+				panic(vm.NewTypeError("bulk updateOne: %v", err))
+			}
+			upsert := false
+			if len(fc.Arguments) >= 2 && nonNilArg(fc, 1) {
+				if od, err := bsonconv.JSToDoc(vm, fc.Arguments[1]); err == nil {
+					if uv, ok := commandField(od, "upsert"); ok {
+						if bv, ok := uv.(bool); ok {
+							upsert = bv
+						}
+					}
+				}
+			}
+			b.ops = append(b.ops, bulkBuilderOp{kind: "updateOne", filter: filter, filterProvided: provided, update: upd, upsert: upsert})
+			return obj
+		})
+		_ = finder.Set("replaceOne", func(fc goja.FunctionCall) goja.Value {
+			if len(fc.Arguments) < 1 {
+				panic(vm.NewTypeError("bulk replaceOne requires a replacement document"))
+			}
+			rep, err := bsonconv.JSToDoc(vm, fc.Arguments[0])
+			if err != nil {
+				panic(vm.NewTypeError("bulk replaceOne: %v", err))
+			}
+			upsert := false
+			if len(fc.Arguments) >= 2 && nonNilArg(fc, 1) {
+				if od, err := bsonconv.JSToDoc(vm, fc.Arguments[1]); err == nil {
+					if uv, ok := commandField(od, "upsert"); ok {
+						if bv, ok := uv.(bool); ok {
+							upsert = bv
+						}
+					}
+				}
+			}
+			b.ops = append(b.ops, bulkBuilderOp{kind: "replaceOne", filter: filter, filterProvided: provided, replacement: rep, upsert: upsert})
+			return obj
+		})
+		return finder
+	})
+
+	_ = obj.Set("execute", func(call goja.FunctionCall) goja.Value {
+		return b.execute(call)
+	})
+	return obj
+}
+
+func (b *bulkBuilder) execute(call goja.FunctionCall) goja.Value {
+	w := b.w
+	vm := w.eng.vm
+	methodName := "initializeUnorderedBulkOp"
+	if b.ordered {
+		methodName = "initializeOrderedBulkOp"
+	}
+	actions := make([]BulkAction, 0, len(b.ops))
+	for _, op := range b.ops {
+		actions = append(actions, BulkAction{Name: op.kind, Filter: op.filter, FilterProvided: op.filterProvided})
+	}
+	op := WriteOp{
+		Kind:        OpKindBulkExecute,
+		Name:        methodName + ".execute",
+		DB:          w.resolvedDB(),
+		Collection:  w.collName,
+		Summary:     fmt.Sprintf("db.%s.%s.%s().execute()", w.resolvedDB(), w.collName, methodName),
+		BulkActions: actions,
+	}
+	dec, err := w.eng.checkWrite(op)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	if dec != GuardAllow {
+		return w.eng.guardSkipValue(dec)
+	}
+	coll := w.getColl()
+	models := make([]mongo.WriteModel, 0, len(b.ops))
+	for _, o := range b.ops {
+		filter := o.filter
+		if filter == nil {
+			filter = bson.D{}
+		}
+		switch o.kind {
+		case "insertOne":
+			models = append(models, mongo.NewInsertOneModel().SetDocument(o.doc))
+		case "updateOne":
+			m := mongo.NewUpdateOneModel().SetFilter(filter).SetUpdate(o.update)
+			if o.upsert {
+				m.SetUpsert(true)
+			}
+			models = append(models, m)
+		case "updateMany":
+			m := mongo.NewUpdateManyModel().SetFilter(filter).SetUpdate(o.update)
+			if o.upsert {
+				m.SetUpsert(true)
+			}
+			models = append(models, m)
+		case "replaceOne":
+			m := mongo.NewReplaceOneModel().SetFilter(filter).SetReplacement(o.replacement)
+			if o.upsert {
+				m.SetUpsert(true)
+			}
+			models = append(models, m)
+		case "deleteOne":
+			models = append(models, mongo.NewDeleteOneModel().SetFilter(filter))
+		case "deleteMany":
+			models = append(models, mongo.NewDeleteManyModel().SetFilter(filter))
+		}
+	}
+	opts := options.BulkWrite().SetOrdered(b.ordered)
+	ctx, cancel := w.eng.session.OpContext()
+	defer cancel()
+	res, err := coll.BulkWrite(ctx, models, opts)
+	if err != nil {
+		panic(vm.NewGoError(err))
+	}
+	return bsonconv.BSONToJS(vm, bson.D{
+		{Key: "acknowledged", Value: res.Acknowledged},
+		{Key: "insertedCount", Value: countVal(res.InsertedCount)},
+		{Key: "matchedCount", Value: countVal(res.MatchedCount)},
+		{Key: "modifiedCount", Value: countVal(res.ModifiedCount)},
+		{Key: "deletedCount", Value: countVal(res.DeletedCount)},
+		{Key: "upsertedCount", Value: countVal(res.UpsertedCount)},
+	})
 }
 
 func applyIndexOpts(idxOpts *options.IndexOptionsBuilder, optDoc bson.D) {

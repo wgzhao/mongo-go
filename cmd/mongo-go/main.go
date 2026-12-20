@@ -46,6 +46,27 @@ Authentication & password priority:
 
 Profiles never store plaintext passwords. Use MONGO_GO_PASSWORD or -p when connecting.
 
+Write safety (--readonly / --dry-run / --yes):
+  --readonly   Block every write operation client-side (exit 3). This is a shell guard,
+               not a substitute for a server-side read-only database user.
+  --dry-run    Preview writes on stderr ("[dry-run] NOT EXECUTED: ..." and
+               "DRY-RUN: nothing executed") without executing them; read queries run.
+               JS write methods return {acknowledged:false, dryRun:true}.
+               Unknown server commands are refused under --dry-run (exit 3).
+  --yes, -y    Confirm destructive operations in non-interactive runs (-f/--eval/stdin);
+               in the REPL, destructive operations prompt unless --yes is set.
+  Priority: --readonly > --dry-run > destructive confirmation (--yes / REPL) > execute.
+  SQL UPDATE/DELETE without WHERE or with a tautological WHERE (TRUE, 1, 1=1 and
+  their AND combinations) are destructive: they need --yes outside the REPL, or
+  confirmation inside the REPL, or --dry-run to preview.
+
+Exit codes:
+  0  success (including --dry-run runs that previewed no writes)
+  1  query / syntax / runtime / unknown help topic / missing password error
+  2  command-line usage error (unknown flag, invalid flag value)
+  3  safety refusal (--readonly, unknown command under --dry-run, destructive without --yes)
+  4  --dry-run previewed at least one write operation
+
 Interactive help:
   help() / help("<topic>")     Show overview or topic help
   Topics: sql, find, format, crud, index, describe, cluster, shell`)
@@ -105,6 +126,11 @@ Interactive help:
 	formatter := output.New(os.Stdout, opts.JSON, useColor)
 	eng := engine.New(session, formatter)
 	defer eng.Close()
+	eng.SetSafetyPolicy(engine.SafetyPolicy{
+		ReadOnly: opts.ReadOnly,
+		DryRun:   opts.DryRun,
+		Yes:      opts.Yes,
+	})
 	eng.SetInteractive(!nonInteractive)
 	if opts.MaxRowsSet {
 		eng.SetMaxRows(opts.MaxRows)
@@ -125,18 +151,29 @@ Interactive help:
 		}
 	}
 	if len(opts.Eval) > 0 || len(opts.Files) > 0 {
-		return eng.ExitCode()
+		return eng.FinalExitCode()
 	}
 
 	if !isTerminal(os.Stdin) {
 		return evalStdin(os.Stdin, eng)
 	}
 
+	// Only the interactive REPL session may prompt for destructive confirmation.
+	eng.SetREPL(true)
 	if err := repl.Run(session, eng, useColor); err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", config.RedactText(err.Error()))
 		return 1
 	}
-	return eng.ExitCode()
+	return eng.FinalExitCode()
+}
+
+// exitCodeForError maps engine errors to the CLI exit-code contract:
+// WriteGuard safety refusals return 3, all other errors return 1.
+func exitCodeForError(err error) int {
+	if engine.IsSecurityError(err) {
+		return 3
+	}
+	return 1
 }
 
 func shouldUseColor(noColorFlag bool, stdoutIsTTY bool, noColorEnv string) bool {
@@ -168,10 +205,10 @@ func evalExprsTo(eng *engine.Engine, exprs []string, stderr io.Writer) (int, boo
 		exit, err := eng.Eval(expr)
 		if err != nil {
 			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
-			return 1, true
+			return exitCodeForError(err), true
 		}
 		if exit {
-			return eng.ExitCode(), true
+			return eng.FinalExitCode(), true
 		}
 	}
 	return 0, false
@@ -181,13 +218,13 @@ func evalFilesTo(eng *engine.Engine, files []string, stderr io.Writer) (int, boo
 	for _, path := range files {
 		if err := eng.EvalFile(path); err != nil {
 			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
-			return 1, true
+			return exitCodeForError(err), true
 		}
 		if eng.ExitRequested() {
-			return eng.ExitCode(), true
+			return eng.FinalExitCode(), true
 		}
 	}
-	return eng.ExitCode(), false
+	return eng.FinalExitCode(), false
 }
 
 func evalStdin(r io.Reader, eng *engine.Engine) int {
@@ -362,10 +399,10 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 		stmtLine = 0
 		if err != nil {
 			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
-			return 1
+			return exitCodeForError(err)
 		}
 		if exit {
-			return eng.ExitCode()
+			return eng.FinalExitCode()
 		}
 	}
 
@@ -378,14 +415,14 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 			exit, err := eng.EvalAt(stmt, stmtLine, 1)
 			if err != nil {
 				fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
-				return 1
+				return exitCodeForError(err)
 			}
 			if exit {
-				return eng.ExitCode()
+				return eng.FinalExitCode()
 			}
 		}
 	}
-	return eng.ExitCode()
+	return eng.FinalExitCode()
 }
 
 func handleProfileActions(opts *config.Options) (bool, int) {

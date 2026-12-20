@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -32,6 +33,16 @@ func (e *Engine) handleSQLAt(query string, baseLine, baseCol int) error {
 		fmt.Fprintln(e.out, plan.FormatExplain())
 		e.printPlanWarnings(plan.Warnings)
 		return nil
+	}
+
+	if isSQLWritePlan(plan) {
+		dec, gerr := e.checkSQLWritePlan(plan)
+		if gerr != nil {
+			return gerr
+		}
+		if dec != GuardAllow {
+			return nil
+		}
 	}
 
 	if !e.session.Connected() {
@@ -218,6 +229,62 @@ func (e *Engine) handleSQLAt(query string, baseLine, baseCol int) error {
 	}
 
 	return nil
+}
+
+func isSQLWritePlan(plan *sql.Plan) bool {
+	switch plan.Kind {
+	case sql.PlanInsert, sql.PlanUpsert, sql.PlanUpdate, sql.PlanDelete:
+		return true
+	}
+	return false
+}
+
+func (e *Engine) checkSQLWritePlan(plan *sql.Plan) (GuardDecision, error) {
+	label := strings.ToUpper(string(plan.Kind))
+	switch plan.Kind {
+	case sql.PlanInsert:
+		label = "INSERT"
+	case sql.PlanUpsert:
+		label = "UPSERT"
+	case sql.PlanUpdate:
+		label = "UPDATE"
+	case sql.PlanDelete:
+		label = "DELETE"
+	}
+	dbName := ""
+	if e.session != nil {
+		dbName = e.session.CurrentDB()
+	}
+	explain := strings.Join(strings.Fields(plan.FormatExplain()), " ")
+	summary := fmt.Sprintf("%s %s.%s: %s", label, dbName, plan.Collection, explain)
+
+	var matched func() string
+	if plan.Kind == sql.PlanUpdate || plan.Kind == sql.PlanDelete {
+		matched = func() string {
+			if !e.session.Connected() {
+				return "(matched: unavailable (timeout))"
+			}
+			ctx, cancel := e.session.OpContext()
+			defer cancel()
+			n, err := e.session.Database().Collection(plan.Collection).CountDocuments(ctx, plan.Filter)
+			if err != nil {
+				return "(matched: unavailable (timeout))"
+			}
+			return fmt.Sprintf("(matched: %d)", n)
+		}
+	}
+	op := WriteOp{
+		Kind:           OpKindSQL,
+		Name:           string(plan.Kind),
+		DB:             dbName,
+		Collection:     plan.Collection,
+		Summary:        summary,
+		Filter:         plan.Filter,
+		FilterProvided: true,
+		SQLDestructive: plan.Destructive,
+		DryRunMatched:  matched,
+	}
+	return e.checkWrite(op)
 }
 
 type upsertCollection interface {
