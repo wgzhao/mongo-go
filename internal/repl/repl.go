@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"unicode"
@@ -435,40 +434,70 @@ func startInterruptHandler(sigCh <-chan os.Signal, session *client.Session, errO
 	}
 }
 
-// HistoryPath returns the default persistent shell history file path
-// (~/.mongo_go_history), or "" when the home directory cannot be resolved.
-func HistoryPath() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	return filepath.Join(home, ".mongo_go_history")
+// RunOptions configures the interactive REPL. Zero values preserve the
+// default terminal, os.Stdin/Stdout/Stderr, and persistent history behavior.
+type RunOptions struct {
+	UseColor bool
+	// NoHistory disables loading and saving the persistent history file while
+	// keeping in-session (in-memory) history usable.
+	NoHistory bool
+	// HistoryPath overrides the default/MONGO_GO_HISTORY path when non-empty.
+	HistoryPath string
+	// HistoryLimit overrides the default 1000-entry limit when > 0.
+	HistoryLimit int
+
+	Stdin  io.Reader
+	Stdout io.Writer
+	Stderr io.Writer
+
+	// Optional terminal/test hooks. When nil, readline uses its defaults.
+	IsTerminal func() bool
+	MakeRaw    func() error
+	ExitRaw    func() error
 }
 
-// recordHistory redacts a command line before forwarding it to the history
-// writer. It is a separate helper so unit tests can inject a fake saver.
-func recordHistory(save func(string) error, line string) error {
-	return save(config.RedactCommand(line))
-}
-
+// Run starts the interactive REPL with default options.
 func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
-	histFile := HistoryPath()
-	if histFile != "" {
-		if _, cerr := config.CleanHistoryFile(histFile); cerr != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to clean history file: %s\n", config.RedactText(cerr.Error()))
-		}
-		// Ensure a newly created history file starts with restrictive permissions.
-		if f, oerr := os.OpenFile(histFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); oerr == nil {
-			_ = f.Close()
-		}
+	return RunWithOptions(session, eng, RunOptions{UseColor: useColor})
+}
+
+// RunWithOptions starts the interactive REPL. Persistent history is loaded only
+// here (interactive REPL entry), never for pipes, scripts, --eval, or --shell
+// init inputs. --no-history (NoHistory) skips loading and writing the file.
+func RunWithOptions(session *client.Session, eng *engine.Engine, opts RunOptions) error {
+	stdin := opts.Stdin
+	if stdin == nil {
+		stdin = os.Stdin
 	}
+	stdout := opts.Stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	stderr := opts.Stderr
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+
+	var store *HistoryStore
+	if opts.NoHistory {
+		store = NewHistoryStore("", opts.HistoryLimit, nil)
+	} else {
+		histFile := opts.HistoryPath
+		if histFile == "" {
+			histFile = HistoryPath()
+		}
+		store = NewHistoryStore(histFile, opts.HistoryLimit, func(msg string) {
+			fmt.Fprintln(stderr, msg)
+		})
+	}
+	eng.SetHistory(store)
 
 	var buf strings.Builder
 	var cachedHighlight atomicHighlightState
 
 	cfg := &readline.Config{
 		Prompt:                 session.Prompt(),
-		HistoryFile:            histFile,
+		HistoryFile:            "",
 		HistoryLimit:           1000,
 		HistorySearchFold:      true,
 		DisableAutoSaveHistory: true,
@@ -476,8 +505,23 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 		Undo:                   true,
 		InterruptPrompt:        "^C",
 		EOFPrompt:              "exit",
+		Stdin:                  stdin,
+		Stdout:                 stdout,
+		Stderr:                 stderr,
 	}
-	if useColor {
+	if opts.HistoryLimit > 0 {
+		cfg.HistoryLimit = opts.HistoryLimit
+	}
+	if opts.IsTerminal != nil {
+		cfg.FuncIsTerminal = opts.IsTerminal
+	}
+	if opts.MakeRaw != nil {
+		cfg.FuncMakeRaw = opts.MakeRaw
+	}
+	if opts.ExitRaw != nil {
+		cfg.FuncExitRaw = opts.ExitRaw
+	}
+	if opts.UseColor {
 		cfg.Painter = func(line []rune, _ int) []rune {
 			return highlightLine(line, cachedHighlight.Load())
 		}
@@ -493,10 +537,17 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 	}
 	defer rl.Close()
 
+	// Seed readline's in-memory history from the validated/redacted store so
+	// arrow-up and Ctrl+R work without readline touching the history file.
+	for _, entry := range store.Entries() {
+		_ = rl.SaveToHistory(entry)
+	}
+	store.SetResetHook(func() { rl.ResetHistory() })
+
 	// Ctrl+C during an active database operation cancels only that operation.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt)
-	stopSig := startInterruptHandler(sigCh, session, os.Stderr, eng)
+	stopSig := startInterruptHandler(sigCh, session, stderr, eng)
 	defer func() {
 		signal.Stop(sigCh)
 		stopSig()
@@ -522,8 +573,11 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 			return err
 		}
 
-		// Redact credentials before appending to persistent history.
-		_ = recordHistory(rl.SaveToHistory, line)
+		// Redact credentials before recording in memory/persistent history.
+		// Keep readline's in-memory history in sync only when the store
+		// actually recorded the line (so consecutive duplicates do not appear
+		// twice in up-arrow history).
+		_ = recordHistoryIfNew(store, rl.SaveToHistory, line)
 
 		if buf.Len() > 0 {
 			buf.WriteByte('\n')
@@ -532,7 +586,7 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 
 		code := buf.String()
 		if engine.IsIncomplete(code) {
-			if useColor {
+			if opts.UseColor {
 				cachedHighlight.Store(scanHighlightState(code))
 			}
 			continue
@@ -542,7 +596,7 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 
 		shouldExit, evalErr := eng.Eval(code)
 		if evalErr != nil {
-			fmt.Fprintf(os.Stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
 		}
 		if shouldExit {
 			return nil

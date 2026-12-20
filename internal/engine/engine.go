@@ -98,6 +98,7 @@ type Engine struct {
 
 	connectBase *config.Options
 	connector   Connector
+	history     HistoryProvider
 
 	cacheMu       sync.Mutex
 	cachedDB      string

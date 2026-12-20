@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **REPL History Persistence (`internal/repl/`, `internal/engine/`, `internal/config/`, `cmd/mongo-go/`)**:
+  - Interactive REPL history now persists to `~/.mongo-go_history` by default (override with `MONGO_GO_HISTORY=<path>`), changing the previous default `~/.mongo_go_history`; parent directories are created `0700` and the history file `0600`. On startup, if the new default file does not exist and the legacy `~/.mongo_go_history` exists, its entries are read, redacted, and migrated to the new path with the same 0600/1000-entry/consecutive-dedupe rules, and the legacy file is rewritten redacted (mode 0600) so no plaintext credentials remain; if the new path already exists it is never overwritten (the legacy file is only scrubbed of credentials). Only interactive REPL inputs are recorded: non-TTY stdin, pipes, `--eval`, `-f`/script files, positional scripts, and `--shell` init scripts are never written.
+  - Retains the latest `1000` entries (oldest dropped) and collapses consecutive duplicate commands. Appends use `O_APPEND` + `fsync` with a lock so concurrent `mongo-go` processes never truncate or corrupt the file and Ctrl-C/exit preserves existing history.
+  - Startup skips corrupt/oversized (>64 KiB) lines or degrades to empty history with a one-time warning; read/write failures (read-only directory, disk full, permission denied) warn once and continue with in-memory history.
+  - Added `\history [n]` (default 20, follows `\pset pager` and stays redacted) and `\history clear` (clears memory, readline history, and the file). `\watch` loops do not append duplicate entries; `\out` and other meta-commands are recorded normally; `\history` is listed in `\?` and `help("shell")`.
+  - Credential redaction (`***`) now also covers URI `?password=` query parameters, `--password`/`-p` values, and `MONGO_GO_PASSWORD`, alongside URI userinfo and single-line `db.auth(...)`; existing history is atomically scrubbed on startup. Added `--no-history` to disable both reading and writing the history file (in-memory session history remains) and included it in `--help` and outer completion flag candidates.
+  - Added unit/CLI tests covering `0600` file and `0700` directory permissions, cross-session persistence, consecutive dedupe, over-limit eviction, corrupt/large-line degradation with one warning, write failure resilience with one warning, credential redaction (including URI `?password=` and `-p`/`--password`), `--no-history`, non-TTY/script/eval non-recording, concurrent append integrity, `\history` output/pager/clear, and documentation/control-character checks. Updated `--help`, `help("shell")`, `\?`, English/Chinese READMEs, and CHANGELOG with path, legacy migration behavior, permissions, limit, disable method, and redaction policy.
+
 ## [0.8.0] - 2026-12-20
 
 ### Added

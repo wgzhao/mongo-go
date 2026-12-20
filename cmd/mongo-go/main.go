@@ -59,8 +59,42 @@ Profiles & secrets:
   profiles with plaintext passwords still load with a one-time stderr warning, and
   re-saving removes the secret. Credentials in URIs, db.auth(...) calls (single-line
   forms; see known boundaries), profile output, banners and errors are masked as ***.
-  ~/.mongo_go_history is atomically rewritten (mode 0600) with secrets redacted before
-  the first write, and commands are redacted before being saved.
+
+REPL History (persistent, default ~/.mongo-go_history):
+  Path & permissions  Interactive REPL input is saved to ~/.mongo-go_history by
+               default (override with MONGO_GO_HISTORY=<path>). A missing parent
+               directory is created with mode 0700; the history file is mode 0600.
+               Migration: when the default ~/.mongo-go_history does not exist but
+               the legacy ~/.mongo_go_history does, its entries are redacted and
+               migrated with the same 0600/limit/dedupe rules and the legacy file
+               is rewritten redacted (or removed) so no plaintext credentials remain;
+               if ~/.mongo-go_history already exists it is never overwritten (the
+               legacy file is only scrubbed of credentials).
+               Only interactive REPL inputs are recorded: non-TTY stdin, pipes,
+               --eval, -f/script files, positional scripts, and --shell init scripts
+               are never written to history; inputs typed after entering the REPL are.
+  Limit & writes     The most recent 1000 entries are retained (oldest dropped);
+               consecutive duplicate commands are stored once. Appends use O_APPEND
+               + fsync and are serialized with a lock so concurrent mongo-go
+               processes never truncate or corrupt each other; Ctrl-C/exit leaves
+               existing history intact. Startup skips corrupt/oversized lines (or
+               degrades to empty history) with a one-time warning; read/write failures
+               (read-only directory, disk full, permission denied) warn once and keep
+               the shell usable with in-memory history.
+  Commands           \history [n]  Show the last n entries (default 20); follows
+               \pset pager and prints redacted entries. \history clear empties both
+               memory and the history file and confirms. \history is listed in \?
+               and help("shell"). \watch loops do not append duplicates; \out and
+               other meta-commands are recorded normally.
+  Redaction          Credentials never reach disk in plaintext: MongoDB URI userinfo
+               and ?password= query parameters, single-line db.auth(...) calls,
+               --password/-p values, and MONGO_GO_PASSWORD are masked as *** before
+               saving (same redaction used by \connect and startup history cleanup);
+               existing history is atomically scrubbed on startup. \history output
+               stays redacted.
+  Disable            --no-history disables both loading and writing the history file
+               (session-only in-memory history remains). MONGO_GO_HISTORY pointing at
+               an unwritable path degrades with one warning and never blocks startup.
 
 Inspection (DESCRIBE / SHOW INDEXES):
   DESCRIBE <coll> [LIMIT n] / DESC <coll> [LIMIT n] / \d <coll> [n]
@@ -258,7 +292,8 @@ Known boundaries:
 
 Interactive help:
   help() / help("<topic>")     Show overview or topic help
-  Topics: sql, find, format, crud, index, describe, cluster, connect, shell, pset, watch`)
+  Topics: sql, find, format, crud, index, describe, cluster, connect, shell, pset, watch
+  Shell history: \history [n] (default 20), \history clear; --no-history disables persistence`)
 		return 0
 	}
 
@@ -273,14 +308,6 @@ Interactive help:
 
 	if handled, code := handleProfileActions(opts); handled {
 		return code
-	}
-
-	// Scrub legacy plaintext credentials from the persistent history file before
-	// any new commands are written.
-	if histPath := repl.HistoryPath(); histPath != "" {
-		if _, cerr := config.CleanHistoryFile(histPath); cerr != nil {
-			fmt.Fprintf(os.Stderr, "Warning: failed to clean history file: %s\n", config.RedactText(cerr.Error()))
-		}
 	}
 
 	if err := resolveAuth(opts, os.Getenv, promptPassword, isTerminal(os.Stdin)); err != nil {
@@ -328,7 +355,16 @@ Interactive help:
 		}
 		fmt.Println(`Type "help" for help, "exit" to quit.`)
 	}
-	return runSessionIO(session, eng, opts, os.Stdin, os.Stderr, stdinTTY, useColor, printBanner, repl.Run)
+	runREPL := func(s *client.Session, e *engine.Engine, useColor bool) error {
+		return repl.RunWithOptions(s, e, repl.RunOptions{
+			UseColor:  useColor,
+			NoHistory: opts.NoHistory,
+			Stdin:     os.Stdin,
+			Stdout:    os.Stdout,
+			Stderr:    os.Stderr,
+		})
+	}
+	return runSessionIO(session, eng, opts, os.Stdin, os.Stderr, stdinTTY, useColor, printBanner, runREPL)
 }
 
 // resolveRunMode determines whether the initial script/eval phase is

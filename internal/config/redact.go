@@ -52,20 +52,38 @@ func uriUserInfo(rawURI string) (schemeEnd, authorityEnd, userinfoEnd, colon, at
 // RedactURI masks passwords embedded in a MongoDB connection URI with ***.
 // It splits the authority at the LAST '@' and replaces everything after the
 // first ':' in the userinfo with *** without decoding percent-escapes.
-// URIs with a username but no password (or no userinfo at all) are unchanged.
+// It also masks a password= query parameter (for example ?password=secret).
+// URIs with a username but no password (or no userinfo at all) are unchanged
+// apart from query password parameters; the redaction is idempotent.
 func RedactURI(rawURI string) string {
 	if rawURI == "" {
 		return ""
 	}
-	schemeEnd, authorityEnd, userinfoEnd, colon, _, ok := uriUserInfo(rawURI)
-	if !ok || colon < 0 {
-		return rawURI
+	out := rawURI
+	if schemeEnd, authorityEnd, userinfoEnd, colon, _, ok := uriUserInfo(rawURI); ok && colon >= 0 {
+		authority := rawURI[schemeEnd:authorityEnd]
+		username := authority[:colon]
+		hostPart := authority[userinfoEnd+1:]
+		out = rawURI[:schemeEnd] + username + ":" + RedactedPassword + "@" + hostPart + rawURI[authorityEnd:]
 	}
-	authority := rawURI[schemeEnd:authorityEnd]
-	username := authority[:colon]
-	hostPart := authority[userinfoEnd+1:]
-	// Keep the original URI text; the redaction is idempotent.
-	return rawURI[:schemeEnd] + username + ":" + RedactedPassword + "@" + hostPart + rawURI[authorityEnd:]
+	return redactURIPasswordParams(out)
+}
+
+// uriQueryPasswordRe matches password query parameters in MongoDB URIs. The
+// value is masked until the next query/fragment delimiter or quote/whitespace.
+var uriQueryPasswordRe = regexp.MustCompile(`(?i)([?&]password=)[^&#\s"'<>` + "`" + `]*`)
+
+func redactURIPasswordParams(uri string) string {
+	if !strings.Contains(strings.ToLower(uri), "password=") {
+		return uri
+	}
+	return uriQueryPasswordRe.ReplaceAllStringFunc(uri, func(match string) string {
+		loc := uriQueryPasswordRe.FindStringSubmatchIndex(match)
+		if len(loc) < 4 {
+			return match
+		}
+		return match[:loc[3]] + RedactedPassword
+	})
 }
 
 // StripURIPassword removes any password from the URI userinfo while preserving
@@ -131,24 +149,75 @@ var (
 )
 
 // RedactText masks credentials in arbitrary free-form text (error messages,
-// driver errors, banners). Composite URIs and db.auth(...) calls are masked.
+// driver errors, banners). Composite URIs, db.auth(...) calls, and CLI password
+// arguments (--password/-p and MONGO_GO_PASSWORD) are masked.
 func RedactText(s string) string {
 	if s == "" {
 		return s
 	}
 	out := mongoURIInTextRe.ReplaceAllStringFunc(s, RedactURI)
-	return redactDBAuth(out)
+	out = redactDBAuth(out)
+	return redactPasswordArgs(out)
 }
 
 // RedactCommand masks credentials in a shell command before it is written to
-// history or displayed: MongoDB URI passwords and the second argument of
-// db.auth(...) (single or double quotes, with optional whitespace).
+// history or displayed: MongoDB URI passwords (userinfo and password= query
+// parameters), the second argument of db.auth(...) (single or double quotes,
+// with optional whitespace), and --password/-p/MONGO_GO_PASSWORD arguments.
 func RedactCommand(cmd string) string {
 	if cmd == "" {
 		return cmd
 	}
 	out := mongoURIInTextRe.ReplaceAllStringFunc(cmd, RedactURI)
-	return redactDBAuth(out)
+	out = redactDBAuth(out)
+	return redactPasswordArgs(out)
+}
+
+var (
+	mongoGoPasswordEnvRe = regexp.MustCompile(`(?i)(MONGO_GO_PASSWORD\s*=)(?:"[^"]*"|'[^']*'|\S+)`)
+	longPasswordEqRe     = regexp.MustCompile(`(?i)(--password=)(?:"[^"]*"|'[^']*'|\S+)`)
+	longPasswordArgRe    = regexp.MustCompile(`(?i)(--password\s+)(?:"[^"]*"|'[^']*'|\S+)`)
+	shortPasswordArgRe   = regexp.MustCompile(`(?:(^|[\s;]))(-p\s+)(?:"[^"]*"|'[^']*'|\S+)`)
+	shortPasswordAttach  = regexp.MustCompile(`(?:(^|[\s;]))(-p)([^\s;]+)`)
+)
+
+// redactPasswordArgs masks password-bearing CLI-style tokens that may appear
+// in REPL input or diagnostics. It preserves surrounding command text and is
+// idempotent (an existing *** mask stays ***).
+func redactPasswordArgs(s string) string {
+	if s == "" {
+		return s
+	}
+	if !strings.Contains(strings.ToLower(s), "password") && !strings.Contains(s, "-p") {
+		return s
+	}
+	s = mongoGoPasswordEnvRe.ReplaceAllString(s, "${1}"+RedactedPassword)
+	s = longPasswordEqRe.ReplaceAllString(s, "${1}"+RedactedPassword)
+	s = longPasswordArgRe.ReplaceAllString(s, "${1}"+RedactedPassword)
+	s = shortPasswordArgRe.ReplaceAllString(s, "${1}${2}"+RedactedPassword)
+	// Attached "-p<value>" only applies in CLI-style contexts so JS
+	// subtraction expressions such as "total -pageSize" or "a -p1" are not
+	// mistaken for password flags.
+	if looksLikeCLIInvocation(s) {
+		s = shortPasswordAttach.ReplaceAllString(s, "${1}${2}"+RedactedPassword)
+	}
+	return s
+}
+
+var cliInvocationRe = regexp.MustCompile(`(?:^|[\s;&|])(?:\S*/)?(?:mongo-go|mongosh|mongo)(?:[\s;&|]|$)|(?:^|[\s;&|])--[A-Za-z][A-Za-z0-9-]*`)
+
+func looksLikeCLIInvocation(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if strings.HasPrefix(t, "-") && len(t) > 1 {
+		c := t[1]
+		if c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return cliInvocationRe.MatchString(s)
 }
 
 func redactDBAuth(s string) string {
@@ -224,7 +293,7 @@ func CleanHistoryFile(path string) (changed bool, err error) {
 	}
 
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".mongo_go_history-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".mongo-go_history-*.tmp")
 	if err != nil {
 		return true, err
 	}

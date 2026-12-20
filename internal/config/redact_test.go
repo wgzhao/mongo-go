@@ -164,7 +164,7 @@ func TestRedactTextDriverError(t *testing.T) {
 
 func TestCleanHistoryFileAtomicRedaction(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, ".mongo_go_history")
+	path := filepath.Join(dir, ".mongo-go_history")
 	content := strings.Join([]string{
 		`db.users.find()`,
 		`connect("mongodb://alice:Secret123@db1:27017/shop")`,
@@ -263,5 +263,119 @@ func TestCleanHistoryFileNoSecretsAndMissingFile(t *testing.T) {
 	}
 	if string(got) != content {
 		t.Fatalf("clean history was modified: %q", got)
+	}
+}
+
+func TestRedactURIQueryPasswordAndCLIPasswordArgs(t *testing.T) {
+	uriCases := []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   "mongodb://alice:Secret123@db1:27017/shop?password=QuerySecret&authSource=admin",
+			want: "mongodb://alice:***@db1:27017/shop?password=***&authSource=admin",
+		},
+		{
+			in:   "mongodb+srv://cluster.example.net/shop?authSource=admin&password=OnlyQuery",
+			want: "mongodb+srv://cluster.example.net/shop?authSource=admin&password=***",
+		},
+		{
+			in:   "mongodb://alice:***@db1/shop?password=***",
+			want: "mongodb://alice:***@db1/shop?password=***",
+		},
+	}
+	for _, tc := range uriCases {
+		if got := RedactURI(tc.in); got != tc.want {
+			t.Fatalf("RedactURI(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if got := RedactURI(tc.want); got != tc.want {
+			t.Fatalf("RedactURI idempotence failed for %q", tc.want)
+		}
+	}
+
+	cmdCases := []struct {
+		in   string
+		want string
+		leak string
+	}{
+		{
+			in:   `\connect mongodb://alice:SuperSecret@db1/shop?password=QuerySecret`,
+			want: `\connect mongodb://alice:***@db1/shop?password=***`,
+			leak: "SuperSecret",
+		},
+		{
+			in:   `mongo-go --password FlagSecret --nodb`,
+			want: `mongo-go --password *** --nodb`,
+			leak: "FlagSecret",
+		},
+		{
+			in:   `mongo-go --password=FlagSecret2 --nodb`,
+			want: `mongo-go --password=*** --nodb`,
+			leak: "FlagSecret2",
+		},
+		{
+			in:   `mongo-go -u alice -p ShortSecret mydb`,
+			want: `mongo-go -u alice -p *** mydb`,
+			leak: "ShortSecret",
+		},
+		{
+			in:   `MONGO_GO_PASSWORD=EnvSecret mongo-go`,
+			want: `MONGO_GO_PASSWORD=*** mongo-go`,
+			leak: "EnvSecret",
+		},
+	}
+	for _, tc := range cmdCases {
+		for name, got := range map[string]string{
+			"RedactCommand": RedactCommand(tc.in),
+			"RedactText":    RedactText(tc.in),
+		} {
+			if got != tc.want {
+				t.Fatalf("%s(%q) = %q, want %q", name, tc.in, got, tc.want)
+			}
+			if strings.Contains(got, tc.leak) {
+				t.Fatalf("%s leaked %q in %q", name, tc.leak, got)
+			}
+			if again := RedactCommand(got); again != got {
+				t.Fatalf("redaction not idempotent: %q -> %q", got, again)
+			}
+		}
+	}
+}
+
+func TestRedactPasswordArgsDoesNotMisidentifyJSPartialExpressions(t *testing.T) {
+	unchanged := []string{
+		`let x = total -pageSize`,
+		`a -p1`,
+		`const ratio = total -pageSize / 2`,
+		`db.users.find({ score: total -pageSize })`,
+	}
+	for _, line := range unchanged {
+		if got := RedactCommand(line); got != line {
+			t.Fatalf("RedactCommand(%q) = %q, want unchanged", line, got)
+		}
+		if got := RedactText(line); got != line {
+			t.Fatalf("RedactText(%q) = %q, want unchanged", line, got)
+		}
+	}
+
+	cliCases := []struct {
+		in   string
+		want string
+	}{
+		{`mongo-go -pSecret --nodb`, `mongo-go -p*** --nodb`},
+		{`mongo-go -u alice -pShortSecret mydb`, `mongo-go -u alice -p*** mydb`},
+		{`-pSecret`, `-p***`},
+		{`mongosh -pOtherSecret`, `mongosh -p***`},
+	}
+	for _, tc := range cliCases {
+		if got := RedactCommand(tc.in); got != tc.want {
+			t.Fatalf("RedactCommand(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if got := RedactText(tc.in); got != tc.want {
+			t.Fatalf("RedactText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if strings.Contains(RedactCommand(tc.in), "Secret") {
+			t.Fatalf("redaction leaked secret in %q", RedactCommand(tc.in))
+		}
 	}
 }
