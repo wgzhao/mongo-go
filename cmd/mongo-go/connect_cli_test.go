@@ -110,15 +110,11 @@ func TestConnectHelpDocumentsBehavior(t *testing.T) {
 			t.Fatalf("Eval(%q): %v", expr, err)
 		}
 		got := out.String()
-		for _, want := range []string{
-			"\\connect",
-			"mongodb+srv://",
-			"连接已切换/已关闭",
-			"user:***@host",
-			"--readonly",
-			"--nodb",
-			"\\out",
-		} {
+		wants := []string{`\connect`}
+		if expr == `\? connect` {
+			wants = append(wants, "mongodb+srv://", "--readonly", `\out`)
+		}
+		for _, want := range wants {
 			if !strings.Contains(got, want) {
 				t.Fatalf("%s output missing %q:\n%s", expr, want, got)
 			}

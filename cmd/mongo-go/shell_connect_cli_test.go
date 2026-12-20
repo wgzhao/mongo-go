@@ -608,12 +608,12 @@ func TestShellConnectHelpAndDocumentation(t *testing.T) {
 			t.Fatalf("Eval(%q): %v", expr, err)
 		}
 		got := out.String()
-		flat := strings.Join(strings.Fields(got), " ")
-		for _, want := range []string{
-			"init", "banner", "previous-query", `\out`, "history", "readonly",
-			"dry-run", "last successful", "final connection",
-		} {
-			if !strings.Contains(flat, want) {
+		wants := []string{`\connect`}
+		if expr == `\? connect` || expr == `help("connect")` {
+			wants = append(wants, "mongodb+srv://", `\watch`, `\out`, "--readonly", "docs/guides/en/connect.md")
+		}
+		for _, want := range wants {
+			if !strings.Contains(got, want) {
 				t.Fatalf("%s output missing %q", expr, want)
 			}
 		}

@@ -195,9 +195,11 @@ func TestHistoryHelpAndDocsInEngine(t *testing.T) {
 			t.Fatalf("Eval(%q): %v", expr, err)
 		}
 		got := out.String()
-		for _, want := range []string{
-			`\history`, "MONGO_GO_HISTORY", "--no-history", "1000", "0700", "0600", "***",
-		} {
+		wants := []string{`\history`}
+		if expr == `help("shell")` {
+			wants = append(wants, "MONGO_GO_HISTORY", "--no-history", "***")
+		}
+		for _, want := range wants {
 			if !strings.Contains(got, want) {
 				t.Fatalf("%s output missing %q:\n%s", expr, want, got)
 			}

@@ -341,14 +341,14 @@ func TestHelpDocsMentionShellAndLimit0(t *testing.T) {
 	if _, err := eng.Eval(`help("sql")`); err != nil {
 		t.Fatalf("help sql: %v", err)
 	}
-	if !strings.Contains(out.String(), "LIMIT 0 uses queryPlanner with zero execution stats") {
-		t.Fatalf("help(\"sql\") missing LIMIT 0 queryPlanner wording:\n%s", out.String())
+	if !strings.Contains(out.String(), "EXPLAIN ANALYZE SELECT") || !strings.Contains(out.String(), "docs/sql-support.md") {
+		t.Fatalf("help(\"sql\") missing EXPLAIN ANALYZE / docs link:\n%s", out.String())
 	}
 	out.Reset()
 	if _, err := eng.Eval(`help("shell")`); err != nil {
 		t.Fatalf("help shell: %v", err)
 	}
-	if !strings.Contains(out.String(), "--shell") {
-		t.Fatalf("help(\"shell\") missing --shell documentation:\n%s", out.String())
+	if !strings.Contains(out.String(), "--readonly") {
+		t.Fatalf("help(\"shell\") missing safety flag documentation:\n%s", out.String())
 	}
 }
