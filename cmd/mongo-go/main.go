@@ -64,6 +64,12 @@ REPL History (persistent, default ~/.mongo-go_history):
   Path & permissions  Interactive REPL input is saved to ~/.mongo-go_history by
                default (override with MONGO_GO_HISTORY=<path>). A missing parent
                directory is created with mode 0700; the history file is mode 0600.
+               Migration: when the default ~/.mongo-go_history does not exist but
+               the legacy ~/.mongo_go_history does, its entries are redacted and
+               migrated with the same 0600/limit/dedupe rules and the legacy file
+               is rewritten redacted (or removed) so no plaintext credentials remain;
+               if ~/.mongo-go_history already exists it is never overwritten (the
+               legacy file is only scrubbed of credentials).
                Only interactive REPL inputs are recorded: non-TTY stdin, pipes,
                --eval, -f/script files, positional scripts, and --shell init scripts
                are never written to history; inputs typed after entering the REPL are.

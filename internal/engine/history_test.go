@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -200,5 +202,60 @@ func TestHistoryHelpAndDocsInEngine(t *testing.T) {
 				t.Fatalf("%s output missing %q:\n%s", expr, want, got)
 			}
 		}
+	}
+}
+
+func TestHistoryMixedStatementsAndTimingSkipped(t *testing.T) {
+	if !IsShellBackslashCommand(`\history`) || !IsShellBackslashCommand(`\HISTORY`) {
+		t.Fatal("IsShellBackslashCommand must recognize \\history case-insensitively")
+	}
+	if !isTimingSkippedCommand(`\history`) || !isTimingSkippedCommand(`\history 5`) || !isTimingSkippedCommand(`\history clear`) {
+		t.Fatal("isTimingSkippedCommand must skip \\history")
+	}
+
+	eng, out := newHistoryTestEngine(t)
+	eng.SetHistory(&fakeHistoryProvider{entries: []string{"db.users.find()"}})
+
+	// Mixed JS + shell meta-command must split and execute instead of being
+	// parsed as one JS expression (which caused a SyntaxError).
+	if _, err := eng.Eval(`print("PRE"); \history 1`); err != nil {
+		t.Fatalf("mixed JS + \\history: %v", err)
+	}
+	got := out.String()
+	if !strings.Contains(got, "PRE") || !strings.Contains(got, "db.users.find()") {
+		t.Fatalf("mixed JS + \\history output = %q", got)
+	}
+
+	// Mixed .js file should work through EvalFile as well.
+	script := filepath.Join(t.TempDir(), "mixed.js")
+	if err := os.WriteFile(script, []byte("print(\"FILEPRE\"); \\history 1\n"), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	out.Reset()
+	if err := eng.EvalFile(script); err != nil {
+		t.Fatalf("EvalFile mixed .js: %v", err)
+	}
+	if got := out.String(); !strings.Contains(got, "FILEPRE") || !strings.Contains(got, "db.users.find()") {
+		t.Fatalf("mixed .js output = %q", got)
+	}
+
+	// Timing enabled must skip \history.
+	out.Reset()
+	if _, err := eng.Eval(`\timing on`); err != nil {
+		t.Fatalf("\\timing on: %v", err)
+	}
+	out.Reset()
+	if _, err := eng.Eval(`\history 1`); err != nil {
+		t.Fatalf("\\history with timing: %v", err)
+	}
+	if strings.Contains(out.String(), "Time:") {
+		t.Fatalf("\\history printed timing output: %q", out.String())
+	}
+	out.Reset()
+	if _, err := eng.Eval(`print("timed")`); err != nil {
+		t.Fatalf("timed print: %v", err)
+	}
+	if !strings.Contains(out.String(), "Time:") {
+		t.Fatalf("normal JS command missing timing output: %q", out.String())
 	}
 }

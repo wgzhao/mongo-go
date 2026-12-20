@@ -427,7 +427,9 @@ Authentication, Profiles & Secrets:
                                stderr warning; re-saving removes the secret.
   --list-profiles              Redacted summaries only.
                                REPL history persists in ~/.mongo-go_history (override with
-                               MONGO_GO_HISTORY; directory 0700, file 0600, default limit 1000,
+                               MONGO_GO_HISTORY; legacy ~/.mongo_go_history is migrated/redacted
+                               when the new default is missing, never overwriting an existing
+                               new file; directory 0700, file 0600, default limit 1000,
                                consecutive duplicates collapsed; --no-history disables both
                                reading and writing). Only interactive REPL inputs are recorded
                                (pipes, scripts, --eval and --shell init are never saved).

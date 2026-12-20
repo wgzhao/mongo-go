@@ -574,9 +574,10 @@ func RunWithOptions(session *client.Session, eng *engine.Engine, opts RunOptions
 		}
 
 		// Redact credentials before recording in memory/persistent history.
-		redacted := config.RedactCommand(line)
-		_ = recordHistory(store.Record, line)
-		_ = rl.SaveToHistory(redacted)
+		// Keep readline's in-memory history in sync only when the store
+		// actually recorded the line (so consecutive duplicates do not appear
+		// twice in up-arrow history).
+		_ = recordHistoryIfNew(store, rl.SaveToHistory, line)
 
 		if buf.Len() > 0 {
 			buf.WriteByte('\n')

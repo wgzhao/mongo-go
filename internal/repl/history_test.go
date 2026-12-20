@@ -548,3 +548,141 @@ func TestRunWithOptionsUnwritableHistoryDegradesWithOneWarning(t *testing.T) {
 		t.Fatalf("in-memory history unavailable after write failure: %q", out.String())
 	}
 }
+
+func TestHistoryStoreMigratesLegacyDefaultPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MONGO_GO_HISTORY", "")
+	newPath := HistoryPath()
+	oldPath := filepath.Join(home, ".mongo_go_history")
+	if !strings.HasSuffix(newPath, ".mongo-go_history") {
+		t.Fatalf("default HistoryPath = %q", newPath)
+	}
+	oldContent := strings.Join([]string{
+		"old1",
+		`\connect mongodb://alice:LegacySecret@db1/shop`,
+		"old2",
+		"old2",
+		"old3",
+		"old4",
+	}, "\n") + "\n"
+	if err := os.WriteFile(oldPath, []byte(oldContent), 0644); err != nil {
+		t.Fatalf("WriteFile legacy: %v", err)
+	}
+	var warnings []string
+	store := NewHistoryStore(newPath, 4, func(msg string) { warnings = append(warnings, msg) })
+	if len(warnings) != 0 {
+		t.Fatalf("unexpected migration warnings: %#v", warnings)
+	}
+	wantEntries := []string{`\connect mongodb://alice:***@db1/shop`, "old2", "old3", "old4"}
+	gotEntries := store.Entries()
+	if len(gotEntries) != len(wantEntries) {
+		t.Fatalf("migrated entries = %#v, want %#v", gotEntries, wantEntries)
+	}
+	for i := range wantEntries {
+		if gotEntries[i] != wantEntries[i] {
+			t.Fatalf("migrated entries[%d] = %q, want %q", i, gotEntries[i], wantEntries[i])
+		}
+	}
+	for _, path := range []string{newPath, oldPath} {
+		raw := readHistoryFileRaw(t, path)
+		if strings.Contains(raw, "LegacySecret") {
+			t.Fatalf("%s still contains plaintext secret: %q", path, raw)
+		}
+		if strings.Contains(raw, "old2\nold2") {
+			t.Fatalf("%s still contains consecutive duplicates: %q", path, raw)
+		}
+		if raw != strings.Join(wantEntries, "\n")+"\n" {
+			t.Fatalf("%s content = %q, want %q", path, raw, strings.Join(wantEntries, "\n")+"\n")
+		}
+		fi, err := os.Stat(path)
+		if err != nil {
+			t.Fatalf("Stat(%s): %v", path, err)
+		}
+		if fi.Mode().Perm() != 0600 {
+			t.Fatalf("%s mode = %o, want 0600", path, fi.Mode().Perm())
+		}
+	}
+}
+
+func TestHistoryStoreMigrationDoesNotOverwriteExistingNewFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("MONGO_GO_HISTORY", "")
+	newPath := HistoryPath()
+	oldPath := filepath.Join(home, ".mongo_go_history")
+	if err := os.WriteFile(newPath, []byte("newcmd\n"), 0600); err != nil {
+		t.Fatalf("WriteFile new: %v", err)
+	}
+	if err := os.WriteFile(oldPath, []byte("oldcmd\n\\connect mongodb://alice:OldSecret@db1/shop\n"), 0644); err != nil {
+		t.Fatalf("WriteFile legacy: %v", err)
+	}
+	store := NewHistoryStore(newPath, DefaultHistoryLimit, func(msg string) { t.Fatalf("unexpected warning: %s", msg) })
+	if got := readHistoryFileRaw(t, newPath); got != "newcmd\n" {
+		t.Fatalf("existing new history overwritten: %q", got)
+	}
+	if got := store.Entries(); len(got) != 1 || got[0] != "newcmd" {
+		t.Fatalf("loaded entries = %#v, want [newcmd]", got)
+	}
+	rawOld := readHistoryFileRaw(t, oldPath)
+	if strings.Contains(rawOld, "OldSecret") {
+		t.Fatalf("legacy plaintext credential not scrubbed: %q", rawOld)
+	}
+	if fi, err := os.Stat(oldPath); err != nil || fi.Mode().Perm() != 0600 {
+		t.Fatalf("legacy mode = %v err=%v, want 0600", fi, err)
+	}
+}
+
+func TestHistoryStoreCustomPathDoesNotMigrateLegacyDefault(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	oldPath := filepath.Join(home, ".mongo_go_history")
+	if err := os.WriteFile(oldPath, []byte("legacycmd\n"), 0600); err != nil {
+		t.Fatalf("WriteFile legacy: %v", err)
+	}
+	custom := filepath.Join(t.TempDir(), "custom-history")
+	t.Setenv("MONGO_GO_HISTORY", custom)
+	store := NewHistoryStore(HistoryPath(), DefaultHistoryLimit, func(msg string) { t.Fatalf("unexpected warning: %s", msg) })
+	if got := store.Entries(); len(got) != 0 {
+		t.Fatalf("custom path migrated legacy entries: %#v", got)
+	}
+	if got := readHistoryFileRaw(t, oldPath); got != "legacycmd\n" {
+		t.Fatalf("custom path touched legacy file: %q", got)
+	}
+	if got := readHistoryFileRaw(t, custom); got != "" {
+		t.Fatalf("custom history = %q, want empty", got)
+	}
+}
+
+func TestRecordHistoryIfNewSkipsReadlineDuplicateSync(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history")
+	store := NewHistoryStore(path, DefaultHistoryLimit, func(msg string) { t.Fatalf("unexpected warning: %s", msg) })
+	var saved []string
+	save := func(line string) error {
+		saved = append(saved, line)
+		return nil
+	}
+	for _, line := range []string{
+		"print(1)",
+		"print(1)",
+		"",
+		"   ",
+		`\connect mongodb://alice:SyncSecret@db1/shop`,
+		`\connect mongodb://alice:SyncSecret@db1/shop`,
+		"print(2)",
+		"print(2)",
+	} {
+		if err := recordHistoryIfNew(store, save, line); err != nil {
+			t.Fatalf("recordHistoryIfNew(%q): %v", line, err)
+		}
+	}
+	want := []string{"print(1)", `\connect mongodb://alice:***@db1/shop`, "print(2)"}
+	if len(saved) != len(want) {
+		t.Fatalf("readline synced %d entries %#v, want %#v", len(saved), saved, want)
+	}
+	for i := range want {
+		if saved[i] != want[i] {
+			t.Fatalf("saved[%d] = %q, want %q", i, saved[i], want[i])
+		}
+	}
+}

@@ -341,3 +341,41 @@ func TestRedactURIQueryPasswordAndCLIPasswordArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactPasswordArgsDoesNotMisidentifyJSPartialExpressions(t *testing.T) {
+	unchanged := []string{
+		`let x = total -pageSize`,
+		`a -p1`,
+		`const ratio = total -pageSize / 2`,
+		`db.users.find({ score: total -pageSize })`,
+	}
+	for _, line := range unchanged {
+		if got := RedactCommand(line); got != line {
+			t.Fatalf("RedactCommand(%q) = %q, want unchanged", line, got)
+		}
+		if got := RedactText(line); got != line {
+			t.Fatalf("RedactText(%q) = %q, want unchanged", line, got)
+		}
+	}
+
+	cliCases := []struct {
+		in   string
+		want string
+	}{
+		{`mongo-go -pSecret --nodb`, `mongo-go -p*** --nodb`},
+		{`mongo-go -u alice -pShortSecret mydb`, `mongo-go -u alice -p*** mydb`},
+		{`-pSecret`, `-p***`},
+		{`mongosh -pOtherSecret`, `mongosh -p***`},
+	}
+	for _, tc := range cliCases {
+		if got := RedactCommand(tc.in); got != tc.want {
+			t.Fatalf("RedactCommand(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if got := RedactText(tc.in); got != tc.want {
+			t.Fatalf("RedactText(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if strings.Contains(RedactCommand(tc.in), "Secret") {
+			t.Fatalf("redaction leaked secret in %q", RedactCommand(tc.in))
+		}
+	}
+}

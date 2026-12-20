@@ -131,6 +131,9 @@ func TestHistoryHelpAndDocumentation(t *testing.T) {
 		"--password",
 		"-p",
 		"MONGO_GO_PASSWORD",
+		"~/.mongo_go_history",
+		"legacy",
+		"migrat",
 		"corrupt",
 		"concurrent",
 		"Only interactive REPL inputs",
@@ -144,19 +147,22 @@ func TestHistoryHelpAndDocumentation(t *testing.T) {
 	root := filepath.Join("..", "..")
 	docs := map[string][]string{
 		"README.md": {
-			"~/.mongo-go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
+			"~/.mongo-go_history", "~/.mongo_go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
+			"Legacy migration", "migrated", "never overwritten",
 			"--no-history", `\history [n]`, `\history clear`, "***", "?password=", "--password", "-p",
 			"O_APPEND", "fsync", "lock", "consecutive duplicate", "corrupt", "64 KiB", "one-time warning",
 			"non-TTY", "--eval", "--shell", "watch", "pager",
 		},
 		"README_zh.md": {
-			"~/.mongo-go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
+			"~/.mongo-go_history", "~/.mongo_go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
+			"旧路径迁移", "绝不覆盖", "MONGO_GO_HISTORY",
 			"--no-history", `\history [n]`, `\history clear`, "***", "?password=", "--password", "-p",
 			"O_APPEND", "fsync", "锁", "连续重复", "损坏", "64 KiB", "一次警告",
 			"非 TTY", "--eval", "--shell", "watch", "pager",
 		},
 		"CHANGELOG.md": {
-			"~/.mongo-go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
+			"~/.mongo-go_history", "~/.mongo_go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
+			"migrated", "never overwritten",
 			"--no-history", `\history [n]`, `\history clear`, "***", "?password=", "--password", "-p",
 			"O_APPEND", "fsync", "concurrent", "corrupt", "non-TTY", "--eval", "--shell",
 		},
@@ -192,8 +198,27 @@ func TestHistoryHelpAndDocumentation(t *testing.T) {
 		}
 	}
 
-	// --help must stay free of the legacy underscore path.
-	if strings.Contains(help, "mongo_go_history") {
-		t.Fatal("--help still mentions legacy ~/.mongo_go_history path")
+	// --help must document the legacy path migration without old-path drift.
+	if !strings.Contains(help, "~/.mongo_go_history") || !strings.Contains(help, "migrated") {
+		t.Fatalf("--help missing legacy migration documentation")
+	}
+	if strings.Contains(help, "color/format") {
+		t.Fatalf("--help still claims \\history follows color/format")
+	}
+}
+
+func TestHistoryEvalMixedStatement(t *testing.T) {
+	home := t.TempDir()
+	histPath := filepath.Join(t.TempDir(), "history")
+	env := []string{"HOME=" + home, "MONGO_GO_HISTORY=" + histPath}
+	out, errOut, code := runHistoryProcess(t, "", env, "--nodb", "--quiet", "--eval", `print("PRE"); \history`)
+	if code != 0 {
+		t.Fatalf("mixed --eval exit code = %d, stderr=%q", code, errOut)
+	}
+	if !strings.Contains(out, "PRE") || !strings.Contains(out, "History is empty.") {
+		t.Fatalf("mixed --eval output = %q", out)
+	}
+	if _, err := os.Stat(histPath); !os.IsNotExist(err) {
+		t.Fatalf("non-interactive mixed --eval created history file: %v", err)
 	}
 }

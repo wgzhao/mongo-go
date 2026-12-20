@@ -195,8 +195,29 @@ func redactPasswordArgs(s string) string {
 	s = longPasswordEqRe.ReplaceAllString(s, "${1}"+RedactedPassword)
 	s = longPasswordArgRe.ReplaceAllString(s, "${1}"+RedactedPassword)
 	s = shortPasswordArgRe.ReplaceAllString(s, "${1}${2}"+RedactedPassword)
-	s = shortPasswordAttach.ReplaceAllString(s, "${1}${2}"+RedactedPassword)
+	// Attached "-p<value>" only applies in CLI-style contexts so JS
+	// subtraction expressions such as "total -pageSize" or "a -p1" are not
+	// mistaken for password flags.
+	if looksLikeCLIInvocation(s) {
+		s = shortPasswordAttach.ReplaceAllString(s, "${1}${2}"+RedactedPassword)
+	}
 	return s
+}
+
+var cliInvocationRe = regexp.MustCompile(`(?:^|[\s;&|])(?:\S*/)?(?:mongo-go|mongosh|mongo)(?:[\s;&|]|$)|(?:^|[\s;&|])--[A-Za-z][A-Za-z0-9-]*`)
+
+func looksLikeCLIInvocation(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if strings.HasPrefix(t, "-") && len(t) > 1 {
+		c := t[1]
+		if c == '-' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return cliInvocationRe.MatchString(s)
 }
 
 func redactDBAuth(s string) string {

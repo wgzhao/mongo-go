@@ -34,17 +34,44 @@ func HistoryPath() string {
 	if env := os.Getenv("MONGO_GO_HISTORY"); env != "" {
 		return env
 	}
+	return defaultHistoryPath()
+}
+
+const (
+	defaultHistoryName = ".mongo-go_history"
+	legacyHistoryName  = ".mongo_go_history"
+)
+
+func defaultHistoryPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return ""
 	}
-	return filepath.Join(home, ".mongo-go_history")
+	return filepath.Join(home, defaultHistoryName)
+}
+
+func legacyHistoryPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, legacyHistoryName)
 }
 
 // recordHistory redacts a command line before forwarding it to the history
 // writer. It is a separate helper so unit tests can inject a fake saver.
 func recordHistory(save func(string) error, line string) error {
 	return save(config.RedactCommand(line))
+}
+
+// recordHistoryIfNew records line in store, redacts it, and calls save (used to
+// sync readline's in-memory history) only when the store accepted a new entry.
+func recordHistoryIfNew(store *HistoryStore, save func(string) error, line string) error {
+	recorded, err := store.RecordIfNew(line)
+	if recorded && save != nil {
+		_ = save(config.RedactCommand(line))
+	}
+	return err
 }
 
 // HistoryStore manages the in-memory REPL history and its persistent file.
@@ -122,16 +149,25 @@ func (s *HistoryStore) Recent(n int) []string {
 // persistent file with O_APPEND + fsync, and trims the oldest entries when the
 // limit is exceeded. Write failures warn once and keep session history usable.
 func (s *HistoryStore) Record(line string) error {
+	_, err := s.RecordIfNew(line)
+	return err
+}
+
+// RecordIfNew behaves like Record and also reports whether the entry was
+// actually recorded (false for blank lines and consecutive duplicates). REPL
+// callers use this to keep readline's in-memory history in sync without adding
+// duplicate up-arrow entries.
+func (s *HistoryStore) RecordIfNew(line string) (bool, error) {
 	redacted := config.RedactCommand(line)
 	if strings.TrimSpace(redacted) == "" {
-		return nil
+		return false, nil
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if len(s.entries) > 0 && s.entries[len(s.entries)-1] == redacted {
-		return nil
+		return false, nil
 	}
 
 	s.entries = append(s.entries, redacted)
@@ -141,12 +177,12 @@ func (s *HistoryStore) Record(line string) error {
 		trimmed = true
 	}
 	if s.path == "" {
-		return nil
+		return true, nil
 	}
 
 	if err := s.ensureDir(); err != nil {
 		s.warnWriteErr(err)
-		return err
+		return true, err
 	}
 	unlock, lockErr := acquireHistoryLock(s.path + ".lock")
 	if lockErr == nil {
@@ -155,14 +191,14 @@ func (s *HistoryStore) Record(line string) error {
 		// A read-only/unwritable directory cannot create the lock file: treat
 		// it as a write failure so the shell degrades to in-memory history.
 		s.warnWriteErr(lockErr)
-		return lockErr
+		return true, lockErr
 	}
 	// On lock timeout fall back to O_APPEND; a single small append stays
 	// atomic on common platforms.
 
 	if err := appendHistoryLine(s.path, redacted); err != nil {
 		s.warnWriteErr(err)
-		return err
+		return true, err
 	}
 
 	if trimmed || len(s.entries) >= s.limit {
@@ -174,7 +210,7 @@ func (s *HistoryStore) Record(line string) error {
 			if changed || len(entries) != len(s.entries) {
 				if err := rewriteHistoryFile(s.path, entries); err != nil {
 					s.warnWriteErr(err)
-					return err
+					return true, err
 				}
 			}
 			s.entries = entries
@@ -182,11 +218,11 @@ func (s *HistoryStore) Record(line string) error {
 			// Best-effort trim from known entries if rereading failed.
 			if err := rewriteHistoryFile(s.path, s.entries); err != nil {
 				s.warnWriteErr(err)
-				return err
+				return true, err
 			}
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // Clear empties both the in-memory history (including the REPL editor via the
@@ -242,6 +278,21 @@ func (s *HistoryStore) load() {
 		defer unlock()
 	}
 
+	// Migrate the legacy ~/.mongo_go_history file once when the new default
+	// path does not exist yet. Custom MONGO_GO_HISTORY paths are never mixed
+	// with the legacy default.
+	if s.path == defaultHistoryPath() {
+		if _, statErr := os.Stat(s.path); errors.Is(statErr, os.ErrNotExist) {
+			if s.migrateLegacyLocked() {
+				return
+			}
+		} else if statErr == nil {
+			// New history already exists: never overwrite it, but still scrub
+			// any legacy plaintext credentials so they do not linger on disk.
+			s.scrubLegacyLocked()
+		}
+	}
+
 	entries, changed, corrupt, err := readHistoryFile(s.path, s.limit)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -267,6 +318,56 @@ func (s *HistoryStore) load() {
 		}
 	}
 	s.entries = entries
+}
+
+// migrateLegacyLocked reads the legacy ~/.mongo_go_history file, normalizes
+// it with the same redaction/dedupe/limit rules, writes that content to the new
+// history file, and rewrites the legacy file redacted (mode 0600) so no
+// plaintext credentials remain. It returns true when legacy content existed
+// and was handled (the caller can skip reading the newly written file again).
+func (s *HistoryStore) migrateLegacyLocked() bool {
+	legacy := legacyHistoryPath()
+	if legacy == "" || legacy == s.path {
+		return false
+	}
+	entries, _, corrupt, err := readHistoryFile(legacy, s.limit)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		s.warnLoadErr(err)
+		return false
+	}
+	if corrupt {
+		s.warnLoadf("legacy history file %s contains malformed or oversized entries; skipped them", legacy)
+	}
+	if werr := rewriteHistoryFile(s.path, entries); werr != nil {
+		s.warnWriteErr(werr)
+	}
+	// Always scrub the legacy file (redacted/0600). If atomic rewriting is not
+	// possible, remove it so plaintext credentials cannot remain.
+	if werr := rewriteHistoryFile(legacy, entries); werr != nil {
+		if rerr := os.Remove(legacy); rerr != nil {
+			s.warnWriteErr(werr)
+		}
+	}
+	s.entries = entries
+	return true
+}
+
+// scrubLegacyLocked redacts credentials in an existing legacy history file
+// without migrating it, used when the new history file already exists.
+func (s *HistoryStore) scrubLegacyLocked() {
+	legacy := legacyHistoryPath()
+	if legacy == "" || legacy == s.path {
+		return
+	}
+	if _, err := os.Stat(legacy); err != nil {
+		return
+	}
+	if _, err := config.CleanHistoryFile(legacy); err != nil {
+		s.warnLoadErr(err)
+	}
 }
 
 func (s *HistoryStore) ensureDir() error {
