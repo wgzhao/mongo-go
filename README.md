@@ -322,6 +322,29 @@ mongo-go mydb --shell --eval 'use shop; var threshold = 10'
 - Init scripts use the normal non-REPL write-safety rules (`--readonly` / `--dry-run` / `--yes`, exit codes `0/1/2/3/4`). A script error prints `Error: ...` and exits non-zero (`1`, or `3` for safety refusals) **without** entering the REPL; `quit(n)`/`exit(n)` also exits without entering the REPL.
 - `--shell` without a script/`--eval` is identical to ordinary interactive mode. On non-TTY stdin (pipe/redirection), `--shell` does not enter the REPL or wait for input: it runs scripts/eval (or reads stdin when no scripts were given) and exits like non-interactive mode.
 
+#### Switching Connections in Init Scripts (`\connect`)
+
+Init scripts (`--shell init.js`, `--shell --eval "..."`) can run `\connect <mongodb-uri>` one or more times before the REPL starts, including when the process started with `--nodb`:
+
+```js
+// init.js
+\connect mongodb://alice:secret@db-b.example.com:27017/shop
+\connect mongodb://bob:secret@db-c.example.com:27017/reporting
+use reporting
+```
+
+```bash
+mongo-go --shell init.js
+mongo-go --nodb --shell --eval '\connect mongodb://localhost:27017/shop; use shop'
+```
+
+- **Final connection**: each successful `\connect` is atomic (the new connection is pinged before swapping, the old connection is closed, and old cursors/handles are invalidated). A sequence `A -> B -> C` leaves the REPL on `C`'s connection and database, and queries after each switch run against the current target. A failed init `\connect` prints a redacted `Error: ...`, exits non-zero (`1`), and never enters the REPL; the old connection stays intact and no unused connection is leaked.
+- **Banner and prompt**: the `--shell` banner is printed once after initialization completes and shows the **final** connection summary (host, database, and username visible; password always masked as `***`), and the REPL prompt shows the final database. If the final connection is the same as the startup connection, the summary is not printed twice. Init scripts are never written to history; interactive input (including `\connect`) is recorded normally with passwords redacted.
+- **Previous query cleared**: entering the REPL clears the previous-query record used by `\watch`, so the first `\watch` is refused until a new read-only query runs in the interactive session. Client preferences set in init (`\limit`, `\timing`, `\format`, `\pset`, `use`) continue to apply.
+- **Leftover `\out` closed**: if an init script leaves `\out <file>` active, entering the REPL flushes and closes the export before the prompt (file contents are kept) and prints a short notice on stderr (never mixed into stdout); REPL output returns to stdout instead of continuing to write into that file.
+- **Safety and global options**: `--readonly` and `--dry-run` persist across init `\connect` (an init write under `--readonly` exits `3` without entering the REPL; under `--dry-run` it previews and exits `4` without entering the REPL). `--no-history`, `--no-color`, `MONGO_GO_HISTORY`, and the other global options keep working in this combined mode. On non-TTY stdin, `--shell` still runs initialization and exits without reading stdin.
+- **Completion**: after entering the REPL, Tab completion rebuilds database/collection/field/method candidates from the final connection and database; catalog metadata from the startup connection is not reused (the usual 30s TTL and `use`/`\connect` invalidation rules apply).
+
 ### Output Paging (`PAGER` / `\pset pager`)
 
 In the interactive REPL on a TTY, output that is longer than the terminal height or wider than the terminal width (short output is not paged) is displayed through a pager. Non-TTY output, pipes, redirection, scripts, `--eval`, `-f`, and non-interactive stdin automatically disable paging so output is never swallowed or hung; `\pset pager on` cannot override the non-TTY/interactive guard.

@@ -259,6 +259,33 @@ func (e *Engine) Close() error {
 	return e.closeOutFile()
 }
 
+// ResetPreviousQueryForREPL clears the previous-query record used by \watch
+// when an init script phase finishes and the interactive REPL starts. This
+// prevents a read-only query executed by --eval/init scripts from being
+// replayed by the first \watch in the new interactive session.
+func (e *Engine) ResetPreviousQueryForREPL() {
+	e.lastQuery = ""
+	e.lastQueryState = watchRecordNone
+	e.queryProbe = nil
+}
+
+// CloseOutForREPL flushes and closes any \out output file left active by an
+// init script before entering the REPL. It returns the closed path (when a file
+// was active) so the caller can print a short notice without polluting stdout.
+func (e *Engine) CloseOutForREPL() (path string, closed bool, err error) {
+	if e.outFile == nil {
+		return "", false, nil
+	}
+	path = e.outFile.Name()
+	if syncErr := e.outFile.Sync(); syncErr != nil {
+		err = syncErr
+	}
+	if closeErr := e.closeOutFile(); err == nil {
+		err = closeErr
+	}
+	return path, true, err
+}
+
 func (e *Engine) registerGlobals() {
 	vm := e.vm
 	bsonconv.RegisterHelpers(vm)

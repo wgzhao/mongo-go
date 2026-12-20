@@ -311,6 +311,29 @@ mongo-go mydb --shell --eval 'use shop; var threshold = 10'
 - 初始化脚本沿用非 REPL 的写保护规则（`--readonly` / `--dry-run` / `--yes`，退出码 `0/1/2/3/4`）。脚本执行失败会打印 `Error: ...` 并以非零码退出（普通错误 `1`，安全拒绝 `3`），**不进入 REPL**；脚本中 `quit(n)`/`exit(n)` 同样直接退出，不进入 REPL。
 - 不带脚本/`--eval` 的 `--shell` 与普通交互模式完全一致。非 TTY 输入（管道/重定向）带 `--shell` 时不会进入 REPL 或等待输入：执行脚本/eval（无脚本时按非交互读取 stdin）后退出。
 
+#### 初始化脚本中切换连接（`\connect`）
+
+初始化脚本（`--shell init.js`、`--shell --eval "..."`）可在进入 REPL 前执行一次或多次 `\connect <mongodb-uri>`，启动参数为 `--nodb` 时同样可以接入真实连接：
+
+```js
+// init.js
+\connect mongodb://alice:secret@db-b.example.com:27017/shop
+\connect mongodb://bob:secret@db-c.example.com:27017/reporting
+use reporting
+```
+
+```bash
+mongo-go --shell init.js
+mongo-go --nodb --shell --eval '\connect mongodb://localhost:27017/shop; use shop'
+```
+
+- **最终连接**：每次成功的 `\connect` 都先 ping 校验再原子替换并关闭旧连接、使旧游标/句柄失效。`A -> B -> C` 多次切换后 REPL 处于最后一次成功的 `C` 连接与库，切换前后的查询都作用于当前连接的真实目标。初始化阶段的 `\connect` 失败会打印脱敏的 `Error: ...`、以非零码（`1`）退出且不进入 REPL，不留半切换状态，也不泄漏未使用的连接。
+- **banner 与提示符**：`--shell` 的 banner 在初始化完成、确定最终目标后只打印一次，展示**最终**连接摘要（host、库名、用户名可见，密码一律脱敏为 `***`），REPL 提示符显示最终库名。若最终连接与启动连接相同，不重复打印摘要。初始化脚本内容不会写入历史；进入 REPL 后的交互输入（包括 `\connect`）正常记录且密码脱敏。
+- **清空上一条查询**：进入 REPL 时清空供 `\watch` 使用的“上一条查询”记录，因此不能直接 `\watch` 重放初始化脚本里的查询，必须先在新会话中重新执行只读查询。脚本中设置的 `\limit`、`\timing`、`\format`、`\pset`、`use` 等客户端偏好继续保留。
+- **关闭遗留 `\out`**：若初始化脚本结束时仍有 `\out <文件>` 生效，进入 REPL 前会 flush 并关闭该导出文件（文件内容保留），在 stderr 给出简短提示（不污染 stdout），随后 REPL 输出恢复写到 stdout，不会继续写入该文件。
+- **只读等安全策略与全局选项**：`--readonly`、`--dry-run` 跨初始化阶段的 `\connect` 持续生效（只读下初始化脚本写操作按既有非零码 `3` 退出且不进入 REPL；`--dry-run` 同理预览后以 `4` 退出且不进入 REPL）。`--no-history`、`--no-color`、`MONGO_GO_HISTORY` 等全局选项在组合场景继续生效。非 TTY 输入带 `--shell` 时仍只执行初始化后直接退出，不读取 stdin。
+- **Tab 补全**：进入 REPL 后 Tab 补全的库/集合/字段/方法候选基于最终连接与当前库重建，不残留启动连接的目录缓存（沿用 30 秒 TTL 与 `use`/`\connect` 失效规则）。
+
 ### 输出分页（`PAGER` / `\pset pager`）
 
 在 TTY 交互式 REPL 中，超过终端高度或宽度（短输出不会分页）的结果会交由分页器显示。非 TTY 输出、管道、重定向、脚本、`--eval`、`-f` 与非交互 stdin 会自动禁用分页，避免输出被吞或挂起；即使执行 `\pset pager on` 也不会绕过非 TTY/非交互保护。
