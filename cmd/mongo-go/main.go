@@ -75,6 +75,17 @@ Inspection (DESCRIBE / SHOW INDEXES):
                Collection "<db>.<coll>" not found. (exit 1); an existing collection
                with no indexes prints a friendly empty result (exit 0).
 
+SQL EXPLAIN ANALYZE:
+  EXPLAIN ANALYZE SELECT ...   Run the read-only Find/Aggregation query with MongoDB
+               executionStats and print stable fields: executionTimeMillis, nReturned,
+               totalDocsExamined, totalKeysExamined, indexUsed (COLLSCAN when no index),
+               and planStages. With \format json it prints one JSON object with those
+               fields plus advice. Errors, warnings, and the COLLSCAN index hint go to
+               stderr; \out exports pure data. EXPLAIN only previews the compiled command
+               (works in --nodb); EXPLAIN ANALYZE executes the read-only query.
+               UPDATE/DELETE/INSERT and pipelines containing $out/$merge are rejected.
+               --readonly allows it; --dry-run runs it without a write preview (exit 0).
+
 Write safety (--readonly / --dry-run / --yes):
   --readonly   Block every write operation client-side (exit 3). This is a client-side
                allowlist guard, not a substitute for a server-side read-only DB user.

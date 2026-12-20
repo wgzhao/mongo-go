@@ -26,6 +26,10 @@ func ParseStmtAt(input string, baseLine, baseCol int) (Statement, error) {
 	}
 	p := &parser{tokens: tokens, src: input, baseLine: baseLine, baseCol: baseCol}
 	explain := p.matchKeyword("EXPLAIN")
+	analyze := false
+	if explain && p.matchKeyword("ANALYZE") {
+		analyze = true
+	}
 
 	var stmt Statement
 	switch {
@@ -63,7 +67,9 @@ func ParseStmtAt(input string, baseLine, baseCol int) (Statement, error) {
 		tok := p.cur()
 		reason := fmt.Sprintf("expected SELECT, INSERT, UPDATE, or DELETE, got %s", formatTokenForErr(tok))
 		hint := "start the statement with SELECT, INSERT, UPDATE, DELETE, or WITH"
-		if explain {
+		if explain && analyze {
+			hint = "EXPLAIN ANALYZE must be followed by SELECT"
+		} else if explain {
 			hint = "EXPLAIN must be followed by SELECT, INSERT, UPDATE, or DELETE"
 		} else if tok.kind == tokIdent {
 			if sug := suggestKeyword(tok.lit, sqlStatementStarters); sug != "" {
@@ -71,6 +77,19 @@ func ParseStmtAt(input string, baseLine, baseCol int) (Statement, error) {
 			}
 		}
 		return nil, p.errAt(tok, reason, hint)
+	}
+
+	if analyze {
+		switch s := stmt.(type) {
+		case *SelectStmt:
+			s.Analyze = true
+		case *InsertStmt:
+			s.Analyze = true
+		case *UpdateStmt:
+			s.Analyze = true
+		case *DeleteStmt:
+			s.Analyze = true
+		}
 	}
 
 	for p.cur().kind == tokSemicolon {

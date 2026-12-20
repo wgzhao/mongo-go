@@ -29,6 +29,10 @@ func (e *Engine) handleSQLAt(query string, baseLine, baseCol int) error {
 		return fmt.Errorf("SQL compile error: %w", err)
 	}
 
+	if stmt.IsExplainAnalyze() {
+		return e.handleSQLExplainAnalyze(stmt, plan)
+	}
+
 	if stmt.IsExplain() {
 		fmt.Fprintln(e.out, plan.FormatExplain())
 		e.printPlanWarnings(plan.Warnings)

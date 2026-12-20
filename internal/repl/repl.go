@@ -299,7 +299,11 @@ func (c *completer) completeSQL(prefix string) ([][]rune, int, bool) {
 		res, length := matchCandidates(c.provider.CollectionNames(), curWord, false)
 		return res, length, true
 	case "EXPLAIN":
-		res, length := matchCandidates(sqlTopCommands[:len(sqlTopCommands)-1], curWord, true)
+		candidates := append([]string{"ANALYZE "}, sqlTopCommands[:len(sqlTopCommands)-1]...)
+		res, length := matchCandidates(candidates, curWord, true)
+		return res, length, true
+	case "ANALYZE":
+		res, length := matchCandidates([]string{"SELECT ", "WITH "}, curWord, true)
 		return res, length, true
 	case "INSERT":
 		res, length := matchCandidates([]string{"INTO "}, curWord, true)

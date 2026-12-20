@@ -38,7 +38,7 @@ var (
 		"ASC": true, "DESC": true, "NULLS": true, "FIRST": true, "LAST": true,
 		"LIMIT": true, "OFFSET": true, "DISTINCT": true, "ALL": true,
 		"UNION": true, "INTERSECT": true, "EXCEPT": true,
-		"WITH": true, "RECURSIVE": true, "EXPLAIN": true,
+		"WITH": true, "RECURSIVE": true, "EXPLAIN": true, "ANALYZE": true,
 		"INSERT": true, "INTO": true, "VALUES": true, "DEFAULT": true,
 		"UPDATE": true, "SET": true, "DELETE": true,
 		"CONFLICT": true, "DO": true, "NOTHING": true, "RETURNING": true,

@@ -300,7 +300,7 @@ func (e *Engine) handleSQLMetaCommand(args []string) error {
 	if len(args) > 0 {
 		return e.handleFormatCommand(args)
 	}
-	fmt.Fprintf(e.baseOut, "SQL queries are active directly (format: %s). Run SELECT ..., EXPLAIN SELECT ..., or \\format table|json|csv|tsv|markdown|vertical.\n", e.sqlFormat)
+	fmt.Fprintf(e.baseOut, "SQL queries are active directly (format: %s). Run SELECT ..., EXPLAIN SELECT ..., EXPLAIN ANALYZE SELECT ..., or \\format table|json|csv|tsv|markdown|vertical.\n", e.sqlFormat)
 	return nil
 }
 
@@ -327,6 +327,7 @@ SQL Queries & DML:
   UPDATE <coll> SET ... [WHERE] Update documents ($set / $inc; without WHERE is destructive)
   DELETE FROM <coll> [WHERE]   Delete documents (without WHERE or with WHERE TRUE/1/1=1 is destructive)
   EXPLAIN <SQL>                Print the compiled MongoDB command / Aggregation Pipeline
+  EXPLAIN ANALYZE SELECT ...   Execute the read-only SQL query with MongoDB executionStats (timing, counts, index, plan stages, index advice; write statements and $out/$merge rejected)
   \format [table|json|csv|tsv|markdown|vertical]  Switch SQL output format (aliases: md, v)
   \limit [N|off]               Set default row cap for SQL SELECT without LIMIT (0/off = unlimited)
   \timing [on|off]             Toggle execution timing for queries and commands

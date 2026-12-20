@@ -59,6 +59,11 @@ type Plan struct {
 	// Warnings holds non-fatal compiler advisories (e.g. implicit _id ObjectId conversion).
 	Warnings []string
 
+	// FilterFields holds base-collection fields that appear in actual equality or
+	// range predicates (WHERE / pushed filter), in query order. It is used to
+	// suggest indexes when EXPLAIN ANALYZE detects a collection scan.
+	FilterFields []string
+
 	// Destructive marks UPDATE/DELETE plans that operate on the whole collection:
 	// no WHERE clause, or a fixed tautological WHERE (TRUE / 1 / 1=1 and their
 	// parenthesized/AND combinations) that compiles to an empty filter.

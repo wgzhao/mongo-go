@@ -175,6 +175,7 @@ func (c *compiler) compileFind() (*Plan, error) {
 		plan.Sort = append(plan.Sort, bson.E{Key: c.resolveField(id.Name), Value: dir})
 	}
 
+	plan.FilterFields = filterIndexFields(plan.Filter)
 	plan.Warnings = c.warnings
 	return plan, nil
 }
@@ -365,6 +366,7 @@ func (c *compiler) compileAggregate() (*Plan, error) {
 		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$limit", Value: *c.stmt.Limit}})
 	}
 
+	plan.FilterFields = filterIndexFields(plan.baseFilterDoc())
 	plan.Warnings = c.warnings
 	return plan, nil
 }

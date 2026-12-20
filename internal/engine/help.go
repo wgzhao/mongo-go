@@ -13,10 +13,11 @@ type helpTopic struct {
 
 var helpTopics = map[string]helpTopic{
 	"sql": {
-		summary: "Run SQL-like queries directly in the shell (compiled to MongoDB Find / Aggregation pipelines).\nSupports SELECT, WITH CTEs, subqueries, UNNEST, CASE WHEN, INSERT/ON CONFLICT, UPDATE, DELETE, and EXPLAIN.",
+		summary: "Run SQL-like queries directly in the shell (compiled to MongoDB Find / Aggregation pipelines).\nSupports SELECT, WITH CTEs, subqueries, UNNEST, CASE WHEN, INSERT/ON CONFLICT, UPDATE, DELETE, EXPLAIN, and EXPLAIN ANALYZE.\nEXPLAIN only previews the compiled Find/Aggregation command (works offline with --nodb); EXPLAIN ANALYZE SELECT actually runs the read-only query with MongoDB executionStats and reports timing, returned/examined counts, index used, plan stages, and index advice (errors/warnings/advice go to stderr; unsupported write statements and $out/$merge pipelines are rejected).",
 		examples: []string{
 			"SELECT name, age FROM users WHERE age >= 25 ORDER BY age DESC LIMIT 10;",
 			"EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;",
+			"EXPLAIN ANALYZE SELECT name FROM users WHERE age = 30;",
 		},
 	},
 	"find": {
