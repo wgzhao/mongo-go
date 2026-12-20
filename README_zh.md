@@ -58,7 +58,7 @@
 
 ### 下载预编译二进制（推荐）
 
-前往 [GitHub Releases](https://github.com/wgzhao/mongo-go/releases) 下载对应平台的静态压缩包（支持 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`），解压后将 `mongo-go` 放入 `PATH` 目录即可使用：
+前往 [GitHub Releases](https://github.com/wgzhao/mongo-go/releases) 下载对应平台的静态压缩包（支持 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`），解压后将 `mongo-go`（Windows 为 `mongo-go.exe`）放入 `PATH` 目录即可使用：
 
 ```bash
 # 示例：Linux amd64（按需替换版本号、系统与架构）
@@ -67,11 +67,24 @@ sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
 
-可选 SHA-256 校验：
+Windows amd64：下载 `mongo-go_v0.8.0_windows_amd64.zip`，解压得到 `mongo-go.exe`，并将所在目录加入 `PATH`：
+
+```powershell
+# 示例（PowerShell）：解压并临时加入当前会话的 PATH
+Expand-Archive -Path .\mongo-go_v0.8.0_windows_amd64.zip -DestinationPath .\mongo-go
+$env:Path += ";$PWD\mongo-go"
+mongo-go.exe --version
+```
+
+需要永久生效时，请将解压目录加入用户或系统环境变量 `PATH`。
+
+可选 SHA-256 校验：先从 GitHub Releases 页面下载同版本的 `checksums.txt`，与下载的平台压缩包放在同一目录（例如 `mongo-go_v0.8.0_linux_amd64.tar.gz` 所在目录），再执行：
 
 ```bash
 sha256sum -c --ignore-missing checksums.txt
 ```
+
+macOS 改用 `shasum -a 256 -c --ignore-missing checksums.txt`。Windows 可在 Git Bash 或 WSL 中执行同一 `sha256sum` 命令，或在 PowerShell 中用 `(Get-FileHash .\mongo-go_v0.8.0_windows_amd64.zip -Algorithm SHA256).Hash` 与 `checksums.txt` 中对应行比对。
 
 ### 从源码编译
 
