@@ -68,6 +68,11 @@ func (e *Engine) handleShellCommandAt(line string, baseLine, baseCol int) (bool,
 		return true, e.handleConnectCommand(strings.TrimSpace(clean[len(fields[0]):]))
 	case "\\history":
 		return true, e.handleHistoryCommand(fields[1:])
+	case "\\e":
+		if len(fields) > 1 {
+			return true, fmt.Errorf(`usage: \e (opens the current input buffer in an external editor; no arguments are accepted)`)
+		}
+		return true, fmt.Errorf(`\e is only available in the interactive REPL; it cannot launch an external editor in scripts, --eval, pipes, or non-TTY input. Set VISUAL or EDITOR to an installed editor (for example export EDITOR="vim" or export EDITOR="code --wait") and run \e at the interactive prompt.`)
 	case "\\?":
 		topic := ""
 		if len(fields) >= 2 {
@@ -395,6 +400,7 @@ SQL Queries & DML:
   \timing [on|off]             Toggle execution timing for queries and commands
   \out [file] / \o [file]      Redirect query output to a file (omit file to restore stdout)
   \history [n]                Show the last n REPL history entries (default 20, max retained 1000); \history clear empties memory and the history file. Entries are redacted (credentials masked as ***).
+  \e                          Interactive REPL only: edit the current input buffer (including multi-line continuation text) in an external editor; on save+exit the edited content is submitted as REPL input. Editor priority: $VISUAL, then $EDITOR, then platform default (vi on Unix-like systems, notepad on Windows); empty/whitespace values are skipped. Commands with arguments (for example code --wait or vim -f) are split respecting quotes and executed directly without a shell. Temp files use system temp dir mongo-go-edit-*.js/.sql with mode 0600 and are always removed; read-back is capped at 1 MiB. Empty/whitespace or deleted files cancel; non-zero exit reports status and preserves the buffer; edited content is redacted and added to history (\e itself is not), updates the previous query for \watch, honors --readonly/--dry-run/\out, and keeps incomplete edited content in the REPL continuation buffer instead of erroring. Non-interactive entry points reject \e.
   \connect [<mongodb-uri>]    Switch the live connection at runtime (mongodb:// or mongodb+srv:// only, parsed with the startup URI parser; profiles/aliases unsupported). No argument prints the current connection summary (scheme, host:port, database, username; password masked) without reconnecting. URI without database defaults to test; same URI reconnect is idempotent. New connection is pinged before swapping: failures or Ctrl-C keep the old connection/db/variables/format/paging unchanged (errors on stderr, REPL continues; scripts/--eval/--shell init abort non-zero). Refused while \out is active. Success clears the previous-query record used by \watch, closes old cursors, and invalidates old db.getMongo()/db/collection/cursor handles with a connection switched/closed (连接已切换/已关闭) error; JS variables and \limit/\timing/\format/\pset are preserved. --readonly/--dry-run/--yes persist across \connect; --nodb can \connect to attach a real connection; restart the process to change safety mode. Credentials are masked in output/errors/summary/prompt; \connect URIs are saved to history redacted (user:***@host); passwords go directly to the driver without a shell.
   \watch [interval] [count]    Re-run the previous read-only query every interval seconds (default 2; decimals like 0.5 allowed, minimum effective 1ns; count is a positive integer). Non-TTY/scripts/--eval/--shell init must pass count. Replays only SQL SELECT, find/findOne/aggregate/count, or EXPLAIN; writes, DDL, $out/$merge are rejected (\watch 只重放只读查询). First run is immediate, then waits interval after each run; Ctrl-C stops and returns to the prompt with db/variables/\limit/\timing preserved. TTY (stdin+stdout terminals) clears screen and prints a header each iteration; non-TTY (including redirected stdout) prints one header line plus results and requires count. \format/\limit/\timing apply every round; JSON rounds are separated by the [watch] header line (not merged into one array). Refused while \out is active. TTY rounds page via PAGER/\pset pager: q skips the current round and continues, Ctrl-C exits the loop; non-TTY/\pset pager off print directly.
   \pset / \pset pager          Show current pager status (view status)
@@ -497,7 +503,7 @@ REPL Tab completion (interactive TTY prompt only):
   Trigger        Press Tab at the interactive REPL prompt. Disabled for non-TTY stdin,
                  pipes, scripts, --eval, --shell init scripts, the pager, and \watch loops.
   Coverage       Meta-command names at line start (\connect, \watch, \history, \pset,
-                 \format, \out, \limit, \timing, \?, \d, \o, \sql) and known argument
+                 \format, \out, \limit, \timing, \e, \?, \d, \o, \sql) and known argument
                  values (\format table/json/csv/tsv/markdown/vertical, \pset pager
                  on/off/always/default, \history clear, \timing on/off, \limit). SQL
                  keywords match case-insensitively and complete uppercase, collections
@@ -532,6 +538,7 @@ Topic Help:
   help("<topic>")              Focused help with examples (also: help <topic>)
   Topics: cluster, connect, crud, describe, find, format, index, pset, shell, sql, watch
   \history [n] / \history clear  Show recent REPL history (default 20) or clear memory and file
+  \e                          Edit the current REPL input buffer in $VISUAL/$EDITOR/default editor (interactive only)
   --no-history                 Disable REPL history loading and saving (also MONGO_GO_HISTORY path)
   \? [topic]                   Alias for help / help("<topic>")
 `)
