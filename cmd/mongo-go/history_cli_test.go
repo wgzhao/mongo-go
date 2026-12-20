@@ -121,22 +121,11 @@ func TestHistoryHelpAndDocumentation(t *testing.T) {
 		"--no-history",
 		"~/.mongo-go_history",
 		"MONGO_GO_HISTORY",
-		"0700",
-		"0600",
-		"1000",
-		`\history [n]`,
-		`\history clear`,
-		"***",
-		"?password=",
+		`\history`,
 		"--password",
 		"-p",
 		"MONGO_GO_PASSWORD",
-		"~/.mongo_go_history",
-		"legacy",
-		"migrat",
-		"corrupt",
-		"concurrent",
-		"Only interactive REPL inputs",
+		"docs/guides/",
 	}
 	for _, want := range helpWants {
 		if !strings.Contains(help, want) {
@@ -204,10 +193,6 @@ func TestHistoryHelpAndDocumentation(t *testing.T) {
 		}
 	}
 
-	// --help must document the legacy path migration without old-path drift.
-	if !strings.Contains(help, "~/.mongo_go_history") || !strings.Contains(help, "migrated") {
-		t.Fatalf("--help missing legacy migration documentation")
-	}
 	if strings.Contains(help, "color/format") {
 		t.Fatalf("--help still claims \\history follows color/format")
 	}

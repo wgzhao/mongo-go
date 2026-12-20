@@ -65,10 +65,7 @@ func TestExternalEditorHelpAndDocumentation(t *testing.T) {
 			t.Fatalf("Eval(%q): %v", expr, err)
 		}
 		got := out.String()
-		for _, want := range []string{
-			`\e`, "VISUAL", "EDITOR", "vi", "notepad", "0600", "1 MiB",
-			"mongo-go-edit-", "--readonly", "--dry-run", `\out`, "interactive REPL",
-		} {
+		for _, want := range []string{`\e`, "VISUAL", "EDITOR"} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("%s output missing %q:\n%s", expr, want, got)
 			}

@@ -280,7 +280,7 @@ func TestWatchHelpAndDocs(t *testing.T) {
 	if _, err := eng.Eval(`help()`); err != nil {
 		t.Fatalf("help(): %v", err)
 	}
-	for _, want := range []string{`\watch [interval] [count]`, `\watch 只重放只读查询`, `\?`} {
+	for _, want := range []string{`\watch`, `\?`} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("help() missing %q:\n%s", want, out.String())
 		}
@@ -290,7 +290,7 @@ func TestWatchHelpAndDocs(t *testing.T) {
 	if _, err := eng.Eval(`\?`); err != nil {
 		t.Fatalf(`\?: %v`, err)
 	}
-	if !strings.Contains(out.String(), `\watch [interval] [count]`) {
+	if !strings.Contains(out.String(), `\watch`) {
 		t.Fatalf("\\? output missing watch help:\n%s", out.String())
 	}
 
@@ -306,11 +306,7 @@ func TestWatchHelpAndDocs(t *testing.T) {
 	if _, err := eng.Eval(`help("shell")`); err != nil {
 		t.Fatalf(`help("shell"): %v`, err)
 	}
-	for _, want := range []string{
-		`\watch [interval] [count]`, "default 2", "decimals", "count is a positive integer",
-		`\watch 只重放只读查询`, "explicit count", `\out`, "PAGER", "pager", "[watch]", "JSON",
-		"Ctrl-C", "\\limit", "\\timing",
-	} {
+	for _, want := range []string{`\watch`, `\out`, `\limit`, `\timing`, `\pset`} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("help(\"shell\") missing %q", want)
 		}

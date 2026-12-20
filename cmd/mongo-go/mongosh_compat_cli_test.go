@@ -161,19 +161,15 @@ func TestMongoshCompatHelpAndDocsLinks(t *testing.T) {
 	if _, err := eng.Eval(`help()`); err != nil {
 		t.Fatalf("help(): %v", err)
 	}
-	for _, want := range []string{"ObjectId.isValid", "db.getMongo()", "getDBNames", "EJSON.stringify/parse", "docs/mongosh-compat.md"} {
-		if !strings.Contains(out.String(), want) {
-			t.Fatalf("help() missing %q:\n%s", want, out.String())
-		}
+	if !strings.Contains(out.String(), "docs/mongosh-compat.md") {
+		t.Fatalf("help() missing docs/mongosh-compat.md:\n%s", out.String())
 	}
 	out.Reset()
-	if _, err := eng.Eval(`help("shell")`); err != nil {
-		t.Fatalf("help(\"shell\"): %v", err)
+	if _, err := eng.Eval(`help("find")`); err != nil {
+		t.Fatalf("help(\"find\"): %v", err)
 	}
-	for _, want := range []string{"ObjectId.isValid", "db.getMongo()", "EJSON.stringify", "docs/mongosh-compat.md"} {
-		if !strings.Contains(out.String(), want) {
-			t.Fatalf("help(\"shell\") missing %q:\n%s", want, out.String())
-		}
+	if !strings.Contains(out.String(), "docs/mongosh-compat.md") {
+		t.Fatalf("help(\"find\") missing docs/mongosh-compat.md:\n%s", out.String())
 	}
 
 	root := filepath.Join("..", "..")

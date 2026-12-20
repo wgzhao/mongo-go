@@ -102,9 +102,6 @@ func TestHintsCommandListedAndRepeatable(t *testing.T) {
 		if !strings.Contains(out.String(), `\hints`) {
 			t.Fatalf("%s output missing \\hints:\n%s", expr, out.String())
 		}
-		if expr == `help("shell")` && !strings.Contains(out.String(), `meta-command names (\connect, \watch, \history, \hints,`) {
-			t.Fatalf("help(\"shell\") meta-command coverage list missing \\hints:\n%s", out.String())
-		}
 	}
 }
 

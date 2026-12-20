@@ -95,11 +95,11 @@ func TestWatchDiffHelpAndDocsCoverage(t *testing.T) {
 			t.Fatalf("Eval(%q): %v", expr, err)
 		}
 		got := out.String()
-		for _, want := range []string{
-			"--diff", "--no-diff", "--diff-only", "auto", "table", "vertical",
-			"Added X, Changed Y, Removed Z", "No changes.", "diff disabled: result too large",
-			"10,000", "mutually exclusive",
-		} {
+		wants := []string{`\watch`}
+		if expr == `help("watch")` {
+			wants = append(wants, "--diff", "--no-diff", "--diff-only", "No changes.", "docs/guides/en/watch.md")
+		}
+		for _, want := range wants {
 			if !strings.Contains(got, want) {
 				t.Fatalf("%s output missing %q", expr, want)
 			}

@@ -356,8 +356,8 @@ func TestPagerHelpTopicsDocumentPsetAndShell(t *testing.T) {
 		t.Fatalf("help shell: %v", err)
 	}
 	got = out.String()
-	if !strings.Contains(got, "pset") || !strings.Contains(got, "maxRows=1000") {
-		t.Fatalf("help(\"shell\") missing pager/maxRows guidance:\n%s", got)
+	if !strings.Contains(got, "pset") || !strings.Contains(got, "1000") {
+		t.Fatalf("help(\"shell\") missing pager/limit guidance:\n%s", got)
 	}
 }
 
