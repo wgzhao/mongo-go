@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -16,20 +17,30 @@ import (
 )
 
 func (e *Engine) handleShellCommand(line string) (bool, error) {
-	if sql.IsSQLQuery(line) {
-		return true, e.handleSQL(line)
+	return e.handleShellCommandAt(line, 1, 1)
+}
+
+func (e *Engine) handleShellCommandAt(line string, baseLine, baseCol int) (bool, error) {
+	if sql.IsSQLQuery(line) || sql.LooksLikeMisspelledSQL(line) {
+		return true, e.handleSQLAt(line, baseLine, baseCol)
 	}
 	if cmd, matched, err := parseDescribeCommand(line); matched {
 		if err != nil {
-			return true, err
+			return true, adjustInspectErrorPosition(err, baseLine, baseCol)
 		}
 		return true, e.handleDescribe(cmd)
 	}
 	if collName, matched, err := parseShowIndexesCommand(line); matched {
 		if err != nil {
-			return true, err
+			return true, adjustInspectErrorPosition(err, baseLine, baseCol)
 		}
 		return true, e.handleShowIndexes(collName)
+	}
+	if topic, matched, err := parseHelpCommand(line); matched {
+		if err != nil {
+			return true, err
+		}
+		return true, e.printHelpTopic(topic)
 	}
 	clean := strings.TrimRight(line, "; ")
 	fields := strings.Fields(clean)
@@ -349,6 +360,10 @@ Line Editing Shortcuts (Readline):
   Ctrl+Y / Ctrl+_              Yank (paste) killed text / Undo
   Ctrl+R / Ctrl+S              Reverse / forward history search (case-insensitive)
   Ctrl+L / Tab                 Clear screen / Auto-complete (DBs, collections, SQL, methods)
+
+Topic Help:
+  help("<topic>")              Focused help with examples (also: help <topic>)
+  Topics: cluster, crud, describe, find, format, index, shell, sql
 `)
 }
 
@@ -365,4 +380,24 @@ func humanBytes(b int64) string {
 	default:
 		return fmt.Sprintf("%d B", b)
 	}
+}
+
+func adjustInspectErrorPosition(err error, baseLine, baseCol int) error {
+	var se *inspectSyntaxError
+	if errors.As(err, &se) {
+		line, col := sql.CombineLineCol(baseLine, baseCol, se.line, se.column)
+		cp := *se
+		cp.line = line
+		cp.column = col
+		return &cp
+	}
+	var sqlErr *sql.SyntaxError
+	if errors.As(err, &sqlErr) {
+		line, col := sql.CombineLineCol(baseLine, baseCol, sqlErr.Line, sqlErr.Column)
+		cp := *sqlErr
+		cp.Line = line
+		cp.Column = col
+		return &cp
+	}
+	return err
 }

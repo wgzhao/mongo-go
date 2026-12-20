@@ -1,6 +1,7 @@
 package sql
 
 import (
+	"errors"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -81,7 +82,8 @@ func IsIncompleteSQL(input string) bool {
 		return true
 	}
 	if _, err := ParseStmt(input); err != nil {
-		return strings.Contains(err.Error(), `got ""`)
+		var se *SyntaxError
+		return errors.As(err, &se) && se.EOF
 	}
 	return false
 }
@@ -195,9 +197,29 @@ func SplitStatements(src string) []string {
 	return scanStatements(src, true).Statements
 }
 
+// SplitStatementsWithSpans splits a SQL script like SplitStatements while also
+// recording the absolute 1-based line and column where each statement starts.
+func SplitStatementsWithSpans(src string) []StatementSpan {
+	_, spans := scanStatementsFull(src, true)
+	return spans
+}
+
+// SplitMixedWithSpans splits mixed JavaScript/SQL/shell input like ScanMixed
+// while recording each statement's absolute 1-based line and column.
+func SplitMixedWithSpans(src string) []StatementSpan {
+	_, spans := scanStatementsFull(src, false)
+	return spans
+}
+
 func scanStatements(code string, sqlOnly bool) ScanResult {
+	res, _ := scanStatementsFull(code, sqlOnly)
+	return res
+}
+
+func scanStatementsFull(code string, sqlOnly bool) (ScanResult, []StatementSpan) {
 	var (
 		stmts                 []string
+		spans                 []StatementSpan
 		start                 int
 		curly, paren, bracket int
 		inSingle, inDouble    bool
@@ -211,23 +233,37 @@ func scanStatements(code string, sqlOnly bool) ScanResult {
 	)
 
 	runes := []rune(code)
+	byteOffsets := make([]int, len(runes)+1)
+	off := 0
+	for i, r := range runes {
+		byteOffsets[i] = off
+		off += utf8.RuneLen(r)
+	}
+	byteOffsets[len(runes)] = off
 	isSQLStmt := sqlOnly || isSQLSegment(code, false)
 	canStartRegex := true
 	afterDot := false
 
-	appendStmt := func(raw string) {
+	appendStmt := func(startIdx, endIdx int) {
+		raw := string(runes[startIdx:endIdx])
 		part := strings.TrimSpace(raw)
 		if part == "" {
 			return
 		}
-		if sqlOnly {
-			if stripLeadingSQLComments(part) != "" {
-				stmts = append(stmts, part)
-			}
+		if sqlOnly && stripLeadingSQLComments(part) == "" {
 			return
 		}
+		leadSpaceRunes := len([]rune(raw)) - len([]rune(strings.TrimLeftFunc(raw, unicode.IsSpace)))
+		startRune := startIdx + leadSpaceRunes
+		if startRune > len(runes) {
+			startRune = len(runes)
+		}
+		line, col := LineColumnAt(code, byteOffsets[startRune])
+		spans = append(spans, StatementSpan{Text: part, Line: line, Column: col})
 		stmts = append(stmts, part)
-		prevWasSQL = IsSQLQuery(part) || (prevWasSQL && IsSQLCommentOrBlank(part))
+		if !sqlOnly {
+			prevWasSQL = IsSQLQuery(part) || (prevWasSQL && IsSQLCommentOrBlank(part))
+		}
 	}
 
 	for i := 0; i < len(runes); i++ {
@@ -477,7 +513,7 @@ func scanStatements(code string, sqlOnly bool) ScanResult {
 			afterDot = false
 			canStartRegex = true
 			if paren == 0 && (sqlOnly || (curly == 0 && bracket == 0)) {
-				appendStmt(string(runes[start:i]))
+				appendStmt(start, i)
 				start = i + 1
 				if !sqlOnly {
 					isSQLStmt = isSQLSegment(string(runes[start:]), prevWasSQL)
@@ -489,7 +525,7 @@ func scanStatements(code string, sqlOnly bool) ScanResult {
 		}
 	}
 
-	appendStmt(string(runes[start:]))
+	appendStmt(start, len(runes))
 
 	incomplete := curly > 0 || paren > 0 || bracket > 0 ||
 		inSingle || inDouble || inBacktick || inBlockComment ||
@@ -500,5 +536,5 @@ func scanStatements(code string, sqlOnly bool) ScanResult {
 		InBlockComment: inBlockComment,
 		InTemplate:     inBacktick && !isSQLStmt,
 		InSQL:          isSQLStmt,
-	}
+	}, spans
 }

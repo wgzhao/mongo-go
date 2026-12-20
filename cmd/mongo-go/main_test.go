@@ -207,8 +207,11 @@ func TestHandleProfileActions(t *testing.T) {
 	if handled, code := handleProfileActionsTo(opts, &out, &errOut); !handled || code != 0 {
 		t.Fatalf("save profile failed: handled=%v code=%d stderr=%q", handled, code, errOut.String())
 	}
-	if strings.Contains(out.String(), "topsecret") || !strings.Contains(out.String(), "alice:****@") {
-		t.Fatalf("save output leaked password or missing redaction: %q", out.String())
+	if strings.Contains(out.String(), "topsecret") || !strings.Contains(out.String(), "mongodb://alice@") {
+		t.Fatalf("save output leaked password or missing stripped URI: %q", out.String())
+	}
+	if !strings.Contains(errOut.String(), "MONGO_GO_PASSWORD") || !strings.Contains(errOut.String(), "-p") {
+		t.Fatalf("save profile should warn about password policy on stderr: %q", errOut.String())
 	}
 
 	// List profiles

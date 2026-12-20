@@ -13,11 +13,18 @@ import (
 
 // ParseStmt parses a SQL SELECT, WITH ... SELECT, INSERT, UPDATE, or DELETE statement (with optional EXPLAIN).
 func ParseStmt(input string) (Statement, error) {
-	tokens, err := tokenize(input)
+	return ParseStmtAt(input, 1, 1)
+}
+
+// ParseStmtAt parses a SQL statement whose first rune is at 1-based
+// (baseLine, baseCol) in the original source (file, stdin stream, or script).
+// Reported syntax errors use absolute line/column coordinates.
+func ParseStmtAt(input string, baseLine, baseCol int) (Statement, error) {
+	tokens, err := tokenizeAt(input, baseLine, baseCol)
 	if err != nil {
 		return nil, err
 	}
-	p := &parser{tokens: tokens}
+	p := &parser{tokens: tokens, src: input, baseLine: baseLine, baseCol: baseCol}
 	explain := p.matchKeyword("EXPLAIN")
 
 	var stmt Statement
@@ -53,14 +60,25 @@ func ParseStmt(input string) (Statement, error) {
 		}
 		stmt = s
 	default:
-		return nil, fmt.Errorf("expected SELECT, INSERT, UPDATE, or DELETE, got %q at position %d", p.cur().lit, p.cur().pos)
+		tok := p.cur()
+		reason := fmt.Sprintf("expected SELECT, INSERT, UPDATE, or DELETE, got %s", formatTokenForErr(tok))
+		hint := "start the statement with SELECT, INSERT, UPDATE, DELETE, or WITH"
+		if explain {
+			hint = "EXPLAIN must be followed by SELECT, INSERT, UPDATE, or DELETE"
+		} else if tok.kind == tokIdent {
+			if sug := suggestKeyword(tok.lit, sqlStatementStarters); sug != "" {
+				hint = fmt.Sprintf("%s → %s", tok.lit, sug)
+			}
+		}
+		return nil, p.errAt(tok, reason, hint)
 	}
 
 	for p.cur().kind == tokSemicolon {
 		p.advance()
 	}
 	if p.cur().kind != tokEOF {
-		return nil, fmt.Errorf("unexpected token %q at position %d", p.cur().lit, p.cur().pos)
+		return nil, newUnexpectedTokenError(p.src, p.cur(), p.baseLine, p.baseCol, sqlClauseSuggestions,
+			"remove the extra token or add a clause keyword (WHERE, ORDER BY, LIMIT, ...)")
 	}
 	return stmt, nil
 }
@@ -73,14 +91,30 @@ func Parse(input string) (*SelectStmt, error) {
 	}
 	sel, ok := stmt.(*SelectStmt)
 	if !ok {
-		return nil, fmt.Errorf("expected SELECT statement")
+		return nil, newSyntaxError(input, 0, 1, 1, "expected SELECT statement",
+			"use ParseStmt for INSERT, UPDATE, or DELETE statements", false, false)
 	}
 	return sel, nil
 }
 
 type parser struct {
-	tokens []token
-	pos    int
+	tokens   []token
+	pos      int
+	src      string
+	baseLine int
+	baseCol  int
+}
+
+func (p *parser) errAt(tok token, reason, hint string) error {
+	return newSyntaxError(p.src, tok.pos, p.baseLine, p.baseCol, reason, hint, tok.kind == tokEOF, false)
+}
+
+func (p *parser) errMsg(reason, hint string) error {
+	return p.errAt(p.cur(), reason, hint)
+}
+
+func (p *parser) got() string {
+	return formatTokenForErr(p.cur())
 }
 
 func (p *parser) cur() token {
@@ -110,6 +144,33 @@ func (p *parser) isKeyword(kw string) bool {
 	return p.cur().kind == tokIdent && strings.EqualFold(p.cur().lit, kw)
 }
 
+// isKeywordTypo reports whether an identifier looks like a one-edit typo of a
+// SQL keyword/clause keyword. Implicit table/column aliases must not swallow
+// such tokens so the parser can report a did-you-mean error at the typo itself.
+func (p *parser) isKeywordTypo(lit string) bool {
+	if len([]rune(lit)) < 3 {
+		return false
+	}
+	up := strings.ToUpper(lit)
+	for _, kw := range sqlClauseSuggestions {
+		if kw == up {
+			return false
+		}
+		if damerauLevenshtein(up, kw) <= 1 {
+			return true
+		}
+	}
+	for _, kw := range sqlStatementStarters {
+		if kw == up {
+			return false
+		}
+		if damerauLevenshtein(up, kw) <= 1 {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *parser) matchKeyword(kw string) bool {
 	if p.isKeyword(kw) {
 		p.advance()
@@ -120,7 +181,7 @@ func (p *parser) matchKeyword(kw string) bool {
 
 func (p *parser) expectKeyword(kw string) error {
 	if !p.matchKeyword(kw) {
-		return fmt.Errorf("expected %s, got %q at position %d", kw, p.cur().lit, p.cur().pos)
+		return newExpectKeywordError(p.src, p.cur(), kw, p.baseLine, p.baseCol)
 	}
 	return nil
 }
@@ -147,19 +208,19 @@ func (p *parser) parseWithSelectStmt(explain bool) (*SelectStmt, error) {
 		return nil, err
 	}
 	if p.matchKeyword("RECURSIVE") {
-		return nil, fmt.Errorf("WITH RECURSIVE CTEs are not supported")
+		return nil, p.errMsg("WITH RECURSIVE CTEs are not supported", "remove RECURSIVE or rewrite the query with a non-recursive CTE/subquery")
 	}
 	var ctes []CTEDef
 	for {
 		if p.cur().kind != tokIdent {
-			return nil, fmt.Errorf("expected CTE name after WITH, got %q at position %d", p.cur().lit, p.cur().pos)
+			return nil, p.errMsg(fmt.Sprintf("expected CTE name after WITH, got %s", p.got()), "add a CTE name like WITH name AS (SELECT ...)")
 		}
 		name := p.advance().lit
 		if err := p.expectKeyword("AS"); err != nil {
 			return nil, err
 		}
 		if p.cur().kind != tokLParen {
-			return nil, fmt.Errorf("expected '(' after CTE %q AS, got %q", name, p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected '(' after CTE %q AS, got %s", name, p.got()), "wrap the CTE query in parentheses")
 		}
 		p.advance()
 		sub, err := p.parseQueryStmt(false)
@@ -167,7 +228,7 @@ func (p *parser) parseWithSelectStmt(explain bool) (*SelectStmt, error) {
 			return nil, err
 		}
 		if p.cur().kind != tokRParen {
-			return nil, fmt.Errorf("expected ')' after CTE %q query, got %q", name, p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected ')' after CTE %q query, got %s", name, p.got()), "add a closing ')' for the CTE query")
 		}
 		p.advance()
 		ctes = append(ctes, CTEDef{Name: name, Query: sub})
@@ -313,17 +374,17 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 		return nil, err
 	}
 	if p.cur().kind != tokIdent {
-		return nil, fmt.Errorf("expected collection name after INSERT INTO, got %q", p.cur().lit)
+		return nil, p.errMsg(fmt.Sprintf("expected collection name after INSERT INTO, got %s", p.got()), "use INSERT INTO <collection> (...) VALUES (...)")
 	}
 	stmt.Collection = p.advance().lit
 
 	if p.cur().kind != tokLParen {
-		return nil, fmt.Errorf("expected '(' for column list in INSERT INTO %s, got %q", stmt.Collection, p.cur().lit)
+		return nil, p.errMsg(fmt.Sprintf("expected '(' for column list in INSERT INTO %s, got %s", stmt.Collection, p.got()), "add the target column list: INSERT INTO <collection> (col1, col2) VALUES (...)")
 	}
 	p.advance()
 	for {
 		if p.cur().kind != tokIdent {
-			return nil, fmt.Errorf("expected column name in INSERT column list, got %q", p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected column name in INSERT column list, got %s", p.got()), "list column names separated by commas")
 		}
 		stmt.Columns = append(stmt.Columns, p.advance().lit)
 		if p.cur().kind != tokComma {
@@ -332,7 +393,7 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 		p.advance()
 	}
 	if p.cur().kind != tokRParen {
-		return nil, fmt.Errorf("expected ')' after INSERT column list, got %q", p.cur().lit)
+		return nil, p.errMsg(fmt.Sprintf("expected ')' after INSERT column list, got %s", p.got()), "close the column list with ')'")
 	}
 	p.advance()
 
@@ -342,7 +403,7 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 
 	for {
 		if p.cur().kind != tokLParen {
-			return nil, fmt.Errorf("expected '(' for VALUES tuple, got %q", p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected '(' for VALUES tuple, got %s", p.got()), "write VALUES ('value1', 'value2', ...)")
 		}
 		p.advance()
 		var row []Expr
@@ -358,12 +419,12 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 			p.advance()
 		}
 		if p.cur().kind != tokRParen {
-			return nil, fmt.Errorf("expected ')' after VALUES tuple, got %q", p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected ')' after VALUES tuple, got %s", p.got()), "close the VALUES tuple with ')'")
 		}
 		p.advance()
 
 		if len(row) != len(stmt.Columns) {
-			return nil, fmt.Errorf("INSERT column count (%d) does not match value count (%d)", len(stmt.Columns), len(row))
+			return nil, p.errMsg(fmt.Sprintf("INSERT column count (%d) does not match value count (%d)", len(stmt.Columns), len(row)), "make the number of VALUES match the INSERT column list")
 		}
 		stmt.Rows = append(stmt.Rows, row)
 
@@ -382,7 +443,7 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 			p.advance()
 			for {
 				if p.cur().kind != tokIdent {
-					return nil, fmt.Errorf("expected column name in ON CONFLICT target, got %q", p.cur().lit)
+					return nil, p.errMsg(fmt.Sprintf("expected column name in ON CONFLICT target, got %s", p.got()), "specify conflict target columns like ON CONFLICT (_id)")
 				}
 				oc.TargetColumns = append(oc.TargetColumns, p.advance().lit)
 				if p.cur().kind != tokComma {
@@ -391,7 +452,7 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 				p.advance()
 			}
 			if p.cur().kind != tokRParen {
-				return nil, fmt.Errorf("expected ')' after ON CONFLICT target columns, got %q", p.cur().lit)
+				return nil, p.errMsg(fmt.Sprintf("expected ')' after ON CONFLICT target columns, got %s", p.got()), "close the ON CONFLICT target list with ')'")
 			}
 			p.advance()
 		}
@@ -407,11 +468,11 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 			}
 			for {
 				if p.cur().kind != tokIdent {
-					return nil, fmt.Errorf("expected field name in ON CONFLICT DO UPDATE SET, got %q", p.cur().lit)
+					return nil, p.errMsg(fmt.Sprintf("expected field name in ON CONFLICT DO UPDATE SET, got %s", p.got()), "add SET <field> = <value> after DO UPDATE")
 				}
 				field := p.advance().lit
 				if p.cur().kind != tokEq {
-					return nil, fmt.Errorf("expected '=' after field %q in ON CONFLICT DO UPDATE SET, got %q", field, p.cur().lit)
+					return nil, p.errMsg(fmt.Sprintf("expected '=' after field %q in ON CONFLICT DO UPDATE SET, got %s", field, p.got()), "assign the field like field = value")
 				}
 				p.advance()
 				val, err := p.parseValueExpr()
@@ -425,7 +486,7 @@ func (p *parser) parseInsertStmt(explain bool) (*InsertStmt, error) {
 				p.advance()
 			}
 		default:
-			return nil, fmt.Errorf("expected NOTHING or UPDATE after ON CONFLICT DO, got %q", p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected NOTHING or UPDATE after ON CONFLICT DO, got %s", p.got()), "use DO NOTHING or DO UPDATE SET ...")
 		}
 		stmt.OnConflict = oc
 	}
@@ -439,7 +500,7 @@ func (p *parser) parseUpdateStmt(explain bool) (*UpdateStmt, error) {
 		return nil, err
 	}
 	if p.cur().kind != tokIdent {
-		return nil, fmt.Errorf("expected collection name after UPDATE, got %q", p.cur().lit)
+		return nil, p.errMsg(fmt.Sprintf("expected collection name after UPDATE, got %s", p.got()), "use UPDATE <collection> SET <field> = <value> [WHERE ...]")
 	}
 	stmt.Collection = p.advance().lit
 
@@ -449,11 +510,11 @@ func (p *parser) parseUpdateStmt(explain bool) (*UpdateStmt, error) {
 
 	for {
 		if p.cur().kind != tokIdent {
-			return nil, fmt.Errorf("expected field name in UPDATE SET, got %q", p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected field name in UPDATE SET, got %s", p.got()), "add SET <field> = <value>")
 		}
 		field := p.advance().lit
 		if p.cur().kind != tokEq {
-			return nil, fmt.Errorf("expected '=' after field %q in UPDATE SET, got %q", field, p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected '=' after field %q in UPDATE SET, got %s", field, p.got()), "assign the field like field = value")
 		}
 		p.advance()
 		val, err := p.parseValueExpr()
@@ -487,7 +548,7 @@ func (p *parser) parseDeleteStmt(explain bool) (*DeleteStmt, error) {
 		return nil, err
 	}
 	if p.cur().kind != tokIdent {
-		return nil, fmt.Errorf("expected collection name after DELETE FROM, got %q", p.cur().lit)
+		return nil, p.errMsg(fmt.Sprintf("expected collection name after DELETE FROM, got %s", p.got()), "use DELETE FROM <collection> WHERE <filter>")
 	}
 	stmt.Collection = p.advance().lit
 
@@ -548,11 +609,11 @@ func (p *parser) parseMulDivTail(left Expr) (Expr, error) {
 
 func (p *parser) parseNonNegInt(label string) (int64, error) {
 	if p.cur().kind != tokNumber {
-		return 0, fmt.Errorf("expected integer for %s, got %q", label, p.cur().lit)
+		return 0, p.errMsg(fmt.Sprintf("expected integer for %s, got %s", label, p.got()), fmt.Sprintf("provide a non-negative integer after %s", label))
 	}
 	n, err := strconv.ParseInt(p.advance().lit, 10, 64)
 	if err != nil || n < 0 {
-		return 0, fmt.Errorf("invalid non-negative integer for %s", label)
+		return 0, p.errMsg(fmt.Sprintf("invalid non-negative integer for %s", label), fmt.Sprintf("provide a non-negative integer after %s", label))
 	}
 	return n, nil
 }
@@ -572,10 +633,10 @@ func (p *parser) parseSelectList() ([]SelectItem, error) {
 			item.Expr = expr
 			if p.matchKeyword("AS") {
 				if p.cur().kind != tokIdent {
-					return nil, fmt.Errorf("expected alias after AS, got %q", p.cur().lit)
+					return nil, p.errMsg(fmt.Sprintf("expected alias after AS, got %s", p.got()), "add an identifier after AS")
 				}
 				item.Alias = p.advance().lit
-			} else if p.cur().kind == tokIdent && !reservedClauseKeywords[strings.ToUpper(p.cur().lit)] {
+			} else if p.cur().kind == tokIdent && !reservedClauseKeywords[strings.ToUpper(p.cur().lit)] && !p.isKeywordTypo(p.cur().lit) {
 				item.Alias = p.advance().lit
 			}
 		}
@@ -597,22 +658,22 @@ func (p *parser) parseTableRef() (TableRef, error) {
 			return TableRef{}, err
 		}
 		if p.cur().kind != tokRParen {
-			return TableRef{}, fmt.Errorf("expected ')' after subquery in FROM/JOIN, got %q", p.cur().lit)
+			return TableRef{}, p.errMsg(fmt.Sprintf("expected ')' after subquery in FROM/JOIN, got %s", p.got()), "close the subquery with ')'")
 		}
 		p.advance()
 		ref.Subquery = sub
 	} else {
 		if p.cur().kind != tokIdent {
-			return TableRef{}, fmt.Errorf("expected collection name, got %q at position %d", p.cur().lit, p.cur().pos)
+			return TableRef{}, p.errMsg(fmt.Sprintf("expected collection name, got %s", p.got()), "specify a collection name after FROM/JOIN, or a parenthesized subquery")
 		}
 		ref.Name = p.advance().lit
 	}
 	if p.matchKeyword("AS") {
 		if p.cur().kind != tokIdent {
-			return TableRef{}, fmt.Errorf("expected table alias after AS, got %q", p.cur().lit)
+			return TableRef{}, p.errMsg(fmt.Sprintf("expected table alias after AS, got %s", p.got()), "add an identifier alias after AS")
 		}
 		ref.Alias = p.advance().lit
-	} else if p.cur().kind == tokIdent && !reservedClauseKeywords[strings.ToUpper(p.cur().lit)] {
+	} else if p.cur().kind == tokIdent && !reservedClauseKeywords[strings.ToUpper(p.cur().lit)] && !p.isKeywordTypo(p.cur().lit) {
 		ref.Alias = p.advance().lit
 	}
 	return ref, nil
@@ -637,7 +698,7 @@ func (p *parser) parseJoinClause() (JoinClause, bool, error) {
 			return JoinClause{}, false, err
 		}
 		if !p.isKeyword("UNNEST") {
-			return JoinClause{}, false, fmt.Errorf("CROSS JOIN currently only supports UNNEST(...), got %q", p.cur().lit)
+			return JoinClause{}, false, p.errMsg(fmt.Sprintf("CROSS JOIN currently only supports UNNEST(...), got %s", p.got()), "use INNER JOIN or LEFT JOIN ... ON, or CROSS JOIN UNNEST(<array>) AS <alias>")
 		}
 		jt = JoinInner
 		allowUnnestON = false
@@ -674,15 +735,15 @@ func (p *parser) parseJoinClause() (JoinClause, bool, error) {
 		return JoinClause{}, false, err
 	}
 	if p.cur().kind != tokIdent {
-		return JoinClause{}, false, fmt.Errorf("expected field name in JOIN ON, got %q", p.cur().lit)
+		return JoinClause{}, false, p.errMsg(fmt.Sprintf("expected field name in JOIN ON, got %s", p.got()), "use JOIN ... ON <left_field> = <right_field>")
 	}
 	left := p.advance().lit
 	if p.cur().kind != tokEq {
-		return JoinClause{}, false, fmt.Errorf("expected '=' in JOIN ON, got %q", p.cur().lit)
+		return JoinClause{}, false, p.errMsg(fmt.Sprintf("expected '=' in JOIN ON, got %s", p.got()), "use JOIN ... ON <left_field> = <right_field>")
 	}
 	p.advance()
 	if p.cur().kind != tokIdent {
-		return JoinClause{}, false, fmt.Errorf("expected field name in JOIN ON, got %q", p.cur().lit)
+		return JoinClause{}, false, p.errMsg(fmt.Sprintf("expected field name in JOIN ON, got %s", p.got()), "use JOIN ... ON <left_field> = <right_field>")
 	}
 	right := p.advance().lit
 
@@ -699,7 +760,7 @@ func (p *parser) parseUnnestClause(allowON bool) (*UnnestClause, error) {
 		return nil, err
 	}
 	if p.cur().kind != tokLParen {
-		return nil, fmt.Errorf("expected '(' after UNNEST, got %q", p.cur().lit)
+		return nil, p.errMsg(fmt.Sprintf("expected '(' after UNNEST, got %s", p.got()), "write UNNEST(<array_expression>) AS <alias>")
 	}
 	p.advance()
 	expr, err := p.parseArithExpr()
@@ -707,7 +768,7 @@ func (p *parser) parseUnnestClause(allowON bool) (*UnnestClause, error) {
 		return nil, err
 	}
 	if p.cur().kind != tokRParen {
-		return nil, fmt.Errorf("expected ')' after UNNEST expression, got %q", p.cur().lit)
+		return nil, p.errMsg(fmt.Sprintf("expected ')' after UNNEST expression, got %s", p.got()), "close the UNNEST expression with ')'")
 	}
 	p.advance()
 
@@ -723,30 +784,30 @@ func (p *parser) parseUnnestClause(allowON bool) (*UnnestClause, error) {
 	var alias string
 	if p.matchKeyword("AS") {
 		if p.cur().kind != tokIdent {
-			return nil, fmt.Errorf("expected alias after AS in UNNEST, got %q", p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected alias after AS in UNNEST, got %s", p.got()), "add an alias like AS item")
 		}
 		alias = p.advance().lit
-	} else if p.cur().kind == tokIdent && !reservedClauseKeywords[strings.ToUpper(p.cur().lit)] && !strings.EqualFold(p.cur().lit, "WITH") {
+	} else if p.cur().kind == tokIdent && !reservedClauseKeywords[strings.ToUpper(p.cur().lit)] && !p.isKeywordTypo(p.cur().lit) && !strings.EqualFold(p.cur().lit, "WITH") {
 		alias = p.advance().lit
 	}
 
 	if alias != "" && p.cur().kind == tokLParen {
 		p.advance()
 		if p.cur().kind != tokIdent {
-			return nil, fmt.Errorf("expected element alias inside UNNEST AS %s(...), got %q", alias, p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected element alias inside UNNEST AS %s(...), got %s", alias, p.got()), "add the element alias inside the parentheses")
 		}
 		u.TableAlias = alias
 		u.Alias = p.advance().lit
 		if p.cur().kind == tokComma {
 			p.advance()
 			if p.cur().kind != tokIdent {
-				return nil, fmt.Errorf("expected ordinality alias inside UNNEST AS %s(...), got %q", alias, p.cur().lit)
+				return nil, p.errMsg(fmt.Sprintf("expected ordinality alias inside UNNEST AS %s(...), got %s", alias, p.got()), "add the ordinality alias after the comma")
 			}
 			u.OrdinalityAlias = p.advance().lit
 			u.OrdinalityOneBased = true
 		}
 		if p.cur().kind != tokRParen {
-			return nil, fmt.Errorf("expected ')' after UNNEST column aliases, got %q", p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected ')' after UNNEST column aliases, got %s", p.got()), "close the alias list with ')'")
 		}
 		p.advance()
 	} else {
@@ -759,7 +820,7 @@ func (p *parser) parseUnnestClause(allowON bool) (*UnnestClause, error) {
 		u.OrdinalityOneBased = false
 		if p.matchKeyword("AS") {
 			if p.cur().kind != tokIdent {
-				return nil, fmt.Errorf("expected alias after WITH OFFSET AS, got %q", p.cur().lit)
+				return nil, p.errMsg(fmt.Sprintf("expected alias after WITH OFFSET AS, got %s", p.got()), "add an identifier alias after AS")
 			}
 			u.OrdinalityAlias = p.advance().lit
 		} else if p.cur().kind == tokIdent && !reservedClauseKeywords[strings.ToUpper(p.cur().lit)] {
@@ -774,7 +835,7 @@ func (p *parser) parseUnnestClause(allowON bool) (*UnnestClause, error) {
 			parts := strings.Split(id.Name, ".")
 			u.Alias = parts[len(parts)-1]
 		} else {
-			return nil, fmt.Errorf("UNNEST(expression) requires an explicit alias (e.g. AS item)")
+			return nil, p.errMsg("UNNEST(expression) requires an explicit alias (e.g. AS item)", "add AS <alias> after UNNEST(...)")
 		}
 	}
 	if withOrdinality && u.OrdinalityAlias == "" {
@@ -787,7 +848,7 @@ func (p *parser) parseUnnestClause(allowON bool) (*UnnestClause, error) {
 			return nil, err
 		}
 		if !isTrivialTrueExpr(onExpr) {
-			return nil, fmt.Errorf("UNNEST JOIN ON only supports ON true / ON 1 = 1; move filter predicates to WHERE")
+			return nil, p.errMsg("UNNEST JOIN ON only supports ON true / ON 1 = 1; move filter predicates to WHERE", "use ON true and put filters in the WHERE clause")
 		}
 	}
 
@@ -865,7 +926,7 @@ func (p *parser) parseComparisonExpr() (Expr, error) {
 			return nil, err
 		}
 		if p.cur().kind != tokRParen {
-			return nil, fmt.Errorf("expected ')', got %q at position %d", p.cur().lit, p.cur().pos)
+			return nil, p.errMsg(fmt.Sprintf("expected ')', got %s", p.got()), "add a closing ')' or check the preceding expression")
 		}
 		p.advance()
 		// Allow parenthesized arithmetic expressions like (a + b) * 2 > 10.
@@ -935,7 +996,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 	switch {
 	case p.matchKeyword("IN"):
 		if p.cur().kind != tokLParen {
-			return nil, fmt.Errorf("expected '(' after IN, got %q", p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected '(' after IN, got %s", p.got()), "write IN ('a', 'b') or IN (SELECT ...)")
 		}
 		p.advance()
 		if p.isKeyword("SELECT") || p.isKeyword("WITH") {
@@ -944,7 +1005,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 				return nil, err
 			}
 			if p.cur().kind != tokRParen {
-				return nil, fmt.Errorf("expected ')' after IN subquery, got %q", p.cur().lit)
+				return nil, p.errMsg(fmt.Sprintf("expected ')' after IN subquery, got %s", p.got()), "close the IN subquery with ')'")
 			}
 			p.advance()
 			return &InSubqueryExpr{Expr: left, Subquery: sub, Not: negated}, nil
@@ -962,7 +1023,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 			p.advance()
 		}
 		if p.cur().kind != tokRParen {
-			return nil, fmt.Errorf("expected ')' after IN list, got %q", p.cur().lit)
+			return nil, p.errMsg(fmt.Sprintf("expected ')' after IN list, got %s", p.got()), "close the IN list with ')'")
 		}
 		p.advance()
 		return &InExpr{Expr: left, Values: vals, Not: negated}, nil
@@ -1003,7 +1064,7 @@ func (p *parser) parsePostfixPredicate(left Expr, negated bool) (Expr, error) {
 		}
 		return &BinaryExpr{Op: op, Left: left, Right: right}, nil
 	}
-	return nil, fmt.Errorf("unexpected token %q", p.cur().lit)
+	return nil, newUnexpectedTokenError(p.src, p.cur(), p.baseLine, p.baseCol, sqlClauseSuggestions, "check the predicate syntax after the comparison")
 }
 
 func (p *parser) parsePrimaryExpr() (Expr, error) {
@@ -1016,7 +1077,7 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 			return nil, err
 		}
 		if p.cur().kind != tokRParen {
-			return nil, fmt.Errorf("expected ')', got %q at position %d", p.cur().lit, p.cur().pos)
+			return nil, p.errMsg(fmt.Sprintf("expected ')', got %s", p.got()), "add a closing ')' or check the preceding expression")
 		}
 		p.advance()
 		return inner, nil
@@ -1028,13 +1089,13 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 		if strings.Contains(tok.lit, ".") {
 			f, err := strconv.ParseFloat(tok.lit, 64)
 			if err != nil {
-				return nil, fmt.Errorf("invalid float %q: %w", tok.lit, err)
+				return nil, p.errAt(tok, fmt.Sprintf("invalid float %q", tok.lit), "check the numeric literal")
 			}
 			return &LiteralExpr{Value: f}, nil
 		}
 		n, err := strconv.ParseInt(tok.lit, 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("invalid integer %q: %w", tok.lit, err)
+			return nil, p.errAt(tok, fmt.Sprintf("invalid integer %q", tok.lit), "check the integer literal")
 		}
 		return &LiteralExpr{Value: n}, nil
 	case tokIdent:
@@ -1065,16 +1126,16 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 					return &LiteralExpr{Value: bson.NewObjectID()}, nil
 				}
 				if p.cur().kind != tokString {
-					return nil, fmt.Errorf("ObjectId() requires a hex string literal")
+					return nil, p.errMsg("ObjectId() requires a hex string literal", "use ObjectId('656565656565656565656565') or ObjectId()")
 				}
 				hexStr := p.advance().lit
 				if p.cur().kind != tokRParen {
-					return nil, fmt.Errorf("expected ')' in ObjectId(), got %q", p.cur().lit)
+					return nil, p.errMsg(fmt.Sprintf("expected ')' in ObjectId(), got %s", p.got()), "close ObjectId(...) with ')'")
 				}
 				p.advance()
 				oid, err := bson.ObjectIDFromHex(hexStr)
 				if err != nil {
-					return nil, fmt.Errorf("invalid ObjectId %q: %w", hexStr, err)
+					return nil, p.errMsg(fmt.Sprintf("invalid ObjectId %q", hexStr), "ObjectId requires 24 hexadecimal characters")
 				}
 				return &LiteralExpr{Value: oid}, nil
 			}
@@ -1084,16 +1145,16 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 					return &LiteralExpr{Value: bson.NewDateTimeFromTime(time.Now().UTC())}, nil
 				}
 				if p.cur().kind != tokString {
-					return nil, fmt.Errorf("ISODate() requires an ISO-8601 string literal")
+					return nil, p.errMsg("ISODate() requires an ISO-8601 string literal", "use ISODate('2026-01-02T03:04:05Z') or ISODate()")
 				}
 				raw := p.advance().lit
 				if p.cur().kind != tokRParen {
-					return nil, fmt.Errorf("expected ')' in ISODate(), got %q", p.cur().lit)
+					return nil, p.errMsg(fmt.Sprintf("expected ')' in ISODate(), got %s", p.got()), "close ISODate(...) with ')'")
 				}
 				p.advance()
 				t, err := bsonutil.ParseISODate(raw)
 				if err != nil {
-					return nil, fmt.Errorf("invalid ISODate %q: %w", raw, err)
+					return nil, p.errMsg(fmt.Sprintf("invalid ISODate %q", raw), "use an ISO-8601 timestamp like 2026-01-02T03:04:05Z")
 				}
 				return &LiteralExpr{Value: bson.NewDateTimeFromTime(t)}, nil
 			}
@@ -1122,7 +1183,7 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 				}
 			}
 			if p.cur().kind != tokRParen {
-				return nil, fmt.Errorf("expected ')' in function call %s, got %q", fnName, p.cur().lit)
+				return nil, p.errMsg(fmt.Sprintf("expected ')' in function call %s, got %s", fnName, p.got()), "add a closing ')' for the function call")
 			}
 			p.advance()
 			return fn, nil
@@ -1130,7 +1191,7 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 		p.advance()
 		return &IdentExpr{Name: tok.lit}, nil
 	default:
-		return nil, fmt.Errorf("unexpected token %q at position %d", tok.lit, tok.pos)
+		return nil, newUnexpectedTokenError(p.src, tok, p.baseLine, p.baseCol, sqlClauseSuggestions, "expected a literal, field name, function call, or parenthesized expression")
 	}
 }
 
@@ -1167,7 +1228,7 @@ func (p *parser) parseCaseExpr() (*CaseExpr, error) {
 		ce.Whens = append(ce.Whens, CaseWhen{Cond: cond, Then: thenExpr})
 	}
 	if len(ce.Whens) == 0 {
-		return nil, fmt.Errorf("CASE expression requires at least one WHEN branch")
+		return nil, p.errMsg("CASE expression requires at least one WHEN branch", "use CASE WHEN <condition> THEN <result> ... END")
 	}
 	if p.matchKeyword("ELSE") {
 		elseExpr, err := p.parseArithExpr()

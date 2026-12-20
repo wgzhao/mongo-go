@@ -153,7 +153,6 @@ func ProfileFromOptions(o *Options) Profile {
 	p := Profile{
 		Database:                 o.Database,
 		Username:                 o.Username,
-		Password:                 o.Password,
 		AuthDB:                   o.AuthDB,
 		AuthMech:                 o.AuthMech,
 		DirectConnection:         o.DirectConnection,
@@ -163,8 +162,13 @@ func ProfileFromOptions(o *Options) Profile {
 		TLSAllowInvalidCerts:     o.TLSAllowInvalidCerts,
 		TLSAllowInvalidHostnames: o.TLSAllowInvalidHostnames,
 	}
+	// Never persist plaintext passwords in profiles: strip any password from the
+	// URI and leave the legacy Password field empty.
 	if o.URI != "" {
-		p.URI = o.URI
+		p.URI = StripURIPassword(o.URI)
+		if p.Username == "" {
+			p.Username = URIUsername(o.URI)
+		}
 	} else {
 		p.Host = o.Host
 		p.Port = o.Port
@@ -221,23 +225,4 @@ func (s *ProfileStore) Names() []string {
 	}
 	sort.Strings(names)
 	return names
-}
-
-// RedactURI masks any password embedded in a MongoDB connection URI.
-func RedactURI(rawURI string) string {
-	if rawURI == "" {
-		return ""
-	}
-	u, err := url.Parse(rawURI)
-	if err != nil {
-		return rawURI
-	}
-	if u.User != nil {
-		if _, hasPass := u.User.Password(); hasPass {
-			encodedUser := url.User(u.User.Username()).String()
-			u.User = nil
-			return strings.Replace(u.String(), "://", "://"+encodedUser+":****@", 1)
-		}
-	}
-	return u.String()
 }

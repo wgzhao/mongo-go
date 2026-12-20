@@ -41,10 +41,16 @@ type lexer struct {
 	src      string
 	pos      int
 	lastKind tokenKind
+	baseLine int
+	baseCol  int
 }
 
 func tokenize(src string) ([]token, error) {
-	l := &lexer{src: src}
+	return tokenizeAt(src, 1, 1)
+}
+
+func tokenizeAt(src string, baseLine, baseCol int) ([]token, error) {
+	l := &lexer{src: src, baseLine: baseLine, baseCol: baseCol}
 	var tokens []token
 	for {
 		tok, err := l.next()
@@ -132,7 +138,7 @@ func (l *lexer) next() (token, error) {
 			l.pos += 2
 			return token{kind: tokNeq, lit: "!=", pos: start}, nil
 		}
-		return token{}, fmt.Errorf("unexpected character '!' at position %d", start)
+		return token{}, l.syntaxErr(start, "unexpected character '!'", "use != for not-equal comparison", false)
 	case '<':
 		if l.pos+1 < len(l.src) {
 			switch l.src[l.pos+1] {
@@ -178,7 +184,7 @@ func (l *lexer) next() (token, error) {
 		return l.readIdent(), nil
 	}
 
-	return token{}, fmt.Errorf("unexpected character %q at position %d", r, start)
+	return token{}, l.syntaxErr(start, fmt.Sprintf("unexpected character %q", r), "remove the character or wrap identifiers/values in quotes", false)
 }
 
 func (l *lexer) readString(quote byte) (token, error) {
@@ -216,7 +222,7 @@ func (l *lexer) readString(quote byte) (token, error) {
 		sb.WriteByte(c)
 		l.pos++
 	}
-	return token{}, fmt.Errorf("unterminated string literal at position %d", start)
+	return token{}, l.syntaxErr(start, "unterminated string literal", "add a closing single quote ('') for the string literal", true)
 }
 
 func (l *lexer) readQuotedIdent(quote byte) (token, error) {
@@ -232,7 +238,7 @@ func (l *lexer) readQuotedIdent(quote byte) (token, error) {
 		sb.WriteByte(c)
 		l.pos++
 	}
-	return token{}, fmt.Errorf("unterminated quoted identifier at position %d", start)
+	return token{}, l.syntaxErr(start, "unterminated quoted identifier", fmt.Sprintf("add a closing %c to terminate the quoted identifier", quote), true)
 }
 
 func (l *lexer) readNumber() token {
@@ -278,4 +284,8 @@ func isIdentStart(r rune) bool {
 
 func isIdentPart(r rune) bool {
 	return isIdentStart(r) || unicode.IsDigit(r)
+}
+
+func (l *lexer) syntaxErr(pos int, reason, hint string, unterminated bool) error {
+	return newSyntaxError(l.src, pos, l.baseLine, l.baseCol, reason, hint, false, unterminated)
 }

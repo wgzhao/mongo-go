@@ -1131,7 +1131,7 @@ func TestDescribeEmptyMissingAndErrorHandling(t *testing.T) {
 		if strings.Contains(msg, "s3cr3tPass") {
 			t.Fatalf("error leaked credentials: %q", msg)
 		}
-		if !strings.Contains(msg, "alice:****@") || !strings.Contains(msg, `describe "users" failed:`) {
+		if !strings.Contains(msg, "alice:***@") || !strings.Contains(msg, `describe "users" failed:`) {
 			t.Fatalf("expected sanitized, clear error, got %q", msg)
 		}
 	})

@@ -8,9 +8,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -222,5 +224,36 @@ func TestSessionNestedOpContextAndTimeout(t *testing.T) {
 	}
 	if customCtx.Err() == nil {
 		t.Fatal("expected customCtx to be cancelled by CancelActiveOp")
+	}
+}
+
+func TestBuildClientOptionsResolvedPasswordFromStrippedURI(t *testing.T) {
+	opts := &config.Options{
+		URI:         "mongodb://alice@db.example.com:27017/app",
+		ConnTimeout: 2 * time.Second,
+	}
+	if !opts.NeedsPassword() {
+		t.Fatal("username-only URI should need a password")
+	}
+	opts.ApplyResolvedPassword("envSecret")
+	if opts.Username != "alice" || opts.Password != "envSecret" || opts.AuthDB != "app" {
+		t.Fatalf("ApplyResolvedPassword result: %+v", opts)
+	}
+	clientOpts, err := buildClientOptions(opts)
+	if err != nil {
+		t.Fatalf("buildClientOptions: %v", err)
+	}
+	if clientOpts.Auth == nil {
+		t.Fatal("expected Auth credentials to be configured")
+	}
+	if clientOpts.Auth.Username != "alice" || clientOpts.Auth.Password != "envSecret" || clientOpts.Auth.AuthSource != "app" {
+		t.Fatalf("unexpected Auth credential: %+v", clientOpts.Auth)
+	}
+}
+
+func TestRedactConnectErrorMasksCredentials(t *testing.T) {
+	got := redactConnectError(errors.New("failed using mongodb://bob:topSecret@localhost:27017/db: timeout"))
+	if got == nil || strings.Contains(got.Error(), "topSecret") || !strings.Contains(got.Error(), "bob:***@") {
+		t.Fatalf("redactConnectError = %v", got)
 	}
 }

@@ -45,12 +45,12 @@ func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 
 	clientOpts, err := buildClientOptions(opts)
 	if err != nil {
-		return nil, err
+		return nil, redactConnectError(err)
 	}
 
 	mc, err := mongo.Connect(clientOpts)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create MongoDB client: %w", err)
+		return nil, redactConnectError(fmt.Errorf("failed to create MongoDB client: %w", err))
 	}
 
 	pingCtx, cancel := context.WithTimeout(ctx, opts.ConnTimeout)
@@ -58,7 +58,7 @@ func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 	if err := mc.Ping(pingCtx, readpref.Primary()); err != nil {
 		if err2 := mc.Ping(pingCtx, readpref.SecondaryPreferred()); err2 != nil {
 			_ = mc.Disconnect(context.Background())
-			return nil, fmt.Errorf("failed to connect to MongoDB: %w", err)
+			return nil, redactConnectError(fmt.Errorf("failed to connect to MongoDB: %w", err))
 		}
 	}
 
@@ -94,6 +94,7 @@ func buildClientOptions(opts *config.Options) (*options.ClientOptions, error) {
 		cred := options.Credential{
 			Username:      opts.Username,
 			Password:      opts.Password,
+			PasswordSet:   opts.Password != "",
 			AuthSource:    opts.AuthDB,
 			AuthMechanism: opts.AuthMech,
 		}
@@ -330,4 +331,15 @@ func (s *Session) Close(ctx context.Context) error {
 		return nil
 	}
 	return s.client.Disconnect(ctx)
+}
+
+func redactConnectError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := config.RedactText(err.Error())
+	if msg == err.Error() {
+		return err
+	}
+	return fmt.Errorf("%s", msg)
 }

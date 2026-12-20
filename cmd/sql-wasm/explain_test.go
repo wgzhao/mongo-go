@@ -103,3 +103,22 @@ func TestExplainSQL(t *testing.T) {
 		})
 	}
 }
+
+func TestExplainSQLStructuredSyntaxError(t *testing.T) {
+	res := decodeExplain(t, explainSQL("SELECT * FORM users"))
+	if res.OK {
+		t.Fatal("expected parse failure")
+	}
+	if res.Stage != "parse" {
+		t.Fatalf("Stage = %q, want parse", res.Stage)
+	}
+	for _, want := range []string{
+		"SQL syntax error at line 1, column 10:",
+		"near: SELECT * FORM users",
+		"hint: FORM → FROM",
+	} {
+		if !strings.Contains(res.Error, want) {
+			t.Fatalf("Error = %q, want substring %q", res.Error, want)
+		}
+	}
+}

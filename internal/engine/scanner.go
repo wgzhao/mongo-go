@@ -65,6 +65,12 @@ func isShellCommand(stmt string) bool {
 	if IsShowIndexesCommand(stmt) {
 		return true
 	}
+	if _, matched, _ := parseHelpCommand(stmt); matched {
+		return true
+	}
+	if sql.LooksLikeMisspelledSQL(stmt) {
+		return true
+	}
 	clean := strings.TrimRight(strings.TrimSpace(stmt), "; ")
 	fields := strings.Fields(clean)
 	if len(fields) == 0 {
@@ -77,6 +83,9 @@ func isTimingSkippedCommand(stmt string) bool {
 	clean := strings.TrimRight(strings.TrimSpace(stmt), "; ")
 	fields := strings.Fields(clean)
 	if len(fields) == 0 {
+		return true
+	}
+	if _, matched, _ := parseHelpCommand(stmt); matched {
 		return true
 	}
 	switch strings.ToLower(fields[0]) {

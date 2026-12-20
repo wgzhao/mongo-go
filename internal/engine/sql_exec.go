@@ -15,9 +15,13 @@ import (
 )
 
 func (e *Engine) handleSQL(query string) error {
-	stmt, err := sql.ParseStmt(query)
+	return e.handleSQLAt(query, 1, 1)
+}
+
+func (e *Engine) handleSQLAt(query string, baseLine, baseCol int) error {
+	stmt, err := sql.ParseStmtAt(query, baseLine, baseCol)
 	if err != nil {
-		return fmt.Errorf("SQL parse error: %w", err)
+		return err
 	}
 	plan, err := sql.CompileStmt(stmt)
 	if err != nil {

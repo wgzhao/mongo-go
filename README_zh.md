@@ -41,7 +41,7 @@
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
 - **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE` 及 `EXPLAIN`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
-  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help`、`exit`/`quit`。
+  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`。
   - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
@@ -265,7 +265,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--host` | MongoDB 服务器地址 | `localhost` |
 | `--port` | MongoDB 端口 | `27017` |
 | `-u, --username` | 认证用户名 | |
-| `-p, --password` | 认证密码（不传值时交互提示输入） | |
+| `-p, --password` | 认证密码（`-p <值>` / `--password=<值>` 显式指定；裸 `-p` 交互提示；未指定时回退 `MONGO_GO_PASSWORD`） | |
 | `--authenticationDatabase` | 认证库（`authSource`） | 指定 `-u` 时默认 `admin` |
 | `--authenticationMechanism` | 认证机制（`SCRAM-SHA-256`、`SCRAM-SHA-1`、`X509` 等） | |
 | `--directConnection` | 强制直连单节点 | 单节点 seed 时默认 `true` |
@@ -280,8 +280,8 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--nodb` | 不连接数据库直接启动 Shell | `false` |
 | `--json[=mode]` | 以 Extended JSON 输出（`relaxed` 或 `canonical`） | |
 | `--no-color` | 禁用输出与 REPL 语法高亮的 ANSI 彩色（也支持 `NO_COLOR` 环境变量） | `false` |
-| `--profile` | 从已保存的连接配置（profile）加载连接参数 | |
-| `--save-profile` | 将当前连接参数保存为指定名称的 profile 后退出 | |
+| `--profile` | 从已保存的连接配置（profile）加载连接参数（密码通过 `MONGO_GO_PASSWORD` 或 `-p` 提供） | |
+| `--save-profile` | 将当前连接参数保存为指定名称的 profile 后退出（绝不保存明文密码） | |
 | `--list-profiles` | 列出所有已保存的 profile（密码自动脱敏）后退出 | |
 | `--delete-profile` | 删除指定的 profile 后退出 | |
 | `--config` | 指定 profile 配置文件路径（也支持 `MONGO_GO_CONFIG` 环境变量） | `~/.mongo-go/profiles.json` |
@@ -291,6 +291,23 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--max-rows` | 无 `LIMIT` 的 SQL `SELECT` 默认最大返回行数（`0` 表示不限制，交互模式下配合 `\limit` 与 `it` 分页） | `1000`（交互模式）/ `0`（非交互模式） |
 | `-v, --version` | 显示版本信息 | |
 | `-h, --help` | 显示帮助信息 | |
+
+## 认证、Profile 与凭据安全
+
+密码来源按以下四级优先级解析：
+
+1. 显式 `-p <值>` / `--password=<值>`
+2. 裸 `-p`（明确要求交互提示输入密码）
+3. `MONGO_GO_PASSWORD` 环境变量（加载 profile 或指定用户名需要密码时生效）
+4. TTY 交互提示输入；非 TTY 环境下在发起连接前直接报错并返回退出码 `1`
+
+Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 `password` 字段与 URI 密码，并在 stderr 提示使用 `MONGO_GO_PASSWORD` 或下次连接传 `-p`。旧的含明文密码 profile 仍可正常加载使用，但会向 stderr 输出一次性安全警告；重新 `--save-profile` 保存即去除明文密码。连接 URI、`db.auth("用户","密码")`、profile 列表、启动横幅与驱动/服务端报错中的凭据统一脱敏为 `***`。启动时会原子清洗已有的 `~/.mongo_go_history`（权限 `0600`），且每条命令写入历史前都会先脱敏。
+
+## 帮助与错误引导
+
+- `help()` 输出总览；`help("<topic>")`（不区分大小写，也支持 `help <topic>`）输出对应主题的简明说明与示例，支持 `sql`、`find`、`format`、`crud`、`index`、`describe`、`cluster`、`shell`。未知主题在 stderr 输出 `Error: unknown help topic "<topic>"` 及稳定排序的可用主题列表（非交互退出码 `1`，REPL 回到提示符继续）。
+- SQL 词法/语法错误统一输出 `Error: SQL syntax error at line L, column C: ...`，附带 `near:` 片段与 `hint:` 修复建议（包含关键字拼写纠错，如 `FORM → FROM`）。`-f` 文件与 stdin 使用整个文件/流的绝对行列号（多语句切分后叠加每条语句起始偏移），`--eval` 与 REPL 从当前字符串/语句块的 `1:1` 起算。
+- 未知 JS 方法会给出拼写纠错候选（如 `Did you mean findOne?`）、对暂不支持的高频 `mongosh` API（change stream/watch、session/事务、GridFS）明确提示“暂不支持”及替代方案，或给出候选方法与 `db.runCommand(...)` 提示。`db.users.x = 1`、`typeof db.users.nonExistent` 等自定义属性保持正常 JS 语义。
 
 ## 目录结构
 
