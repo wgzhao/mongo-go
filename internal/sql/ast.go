@@ -4,6 +4,7 @@ package sql
 type Statement interface {
 	stmtNode()
 	IsExplain() bool
+	IsExplainAnalyze() bool
 }
 
 // CTEDef represents a single `name AS (SELECT ...)` entry in a WITH clause.
@@ -15,6 +16,7 @@ type CTEDef struct {
 // SelectStmt represents a parsed SELECT query (optionally prefixed with EXPLAIN or WITH).
 type SelectStmt struct {
 	Explain  bool
+	Analyze  bool
 	CTEs     []CTEDef
 	Distinct bool
 	Columns  []SelectItem
@@ -28,8 +30,9 @@ type SelectStmt struct {
 	Offset   *int64
 }
 
-func (*SelectStmt) stmtNode()         {}
-func (s *SelectStmt) IsExplain() bool { return s.Explain }
+func (*SelectStmt) stmtNode()                {}
+func (s *SelectStmt) IsExplain() bool        { return s.Explain }
+func (s *SelectStmt) IsExplainAnalyze() bool { return s.Analyze }
 
 // OnConflictClause represents `ON CONFLICT [(col1, ...)] DO NOTHING | DO UPDATE SET ...`.
 type OnConflictClause struct {
@@ -41,14 +44,16 @@ type OnConflictClause struct {
 // InsertStmt represents `INSERT INTO <coll> (col1, ...) VALUES (...), (...) [ON CONFLICT ...]`.
 type InsertStmt struct {
 	Explain    bool
+	Analyze    bool
 	Collection string
 	Columns    []string
 	Rows       [][]Expr
 	OnConflict *OnConflictClause
 }
 
-func (*InsertStmt) stmtNode()         {}
-func (s *InsertStmt) IsExplain() bool { return s.Explain }
+func (*InsertStmt) stmtNode()                {}
+func (s *InsertStmt) IsExplain() bool        { return s.Explain }
+func (s *InsertStmt) IsExplainAnalyze() bool { return s.Analyze }
 
 // Assignment represents a single `field = expr` clause in UPDATE SET.
 type Assignment struct {
@@ -59,23 +64,27 @@ type Assignment struct {
 // UpdateStmt represents `UPDATE <coll> SET k1 = v1, ... [WHERE <expr>]`.
 type UpdateStmt struct {
 	Explain     bool
+	Analyze     bool
 	Collection  string
 	Assignments []Assignment
 	Where       Expr
 }
 
-func (*UpdateStmt) stmtNode()         {}
-func (s *UpdateStmt) IsExplain() bool { return s.Explain }
+func (*UpdateStmt) stmtNode()                {}
+func (s *UpdateStmt) IsExplain() bool        { return s.Explain }
+func (s *UpdateStmt) IsExplainAnalyze() bool { return s.Analyze }
 
 // DeleteStmt represents `DELETE FROM <coll> [WHERE <expr>]`.
 type DeleteStmt struct {
 	Explain    bool
+	Analyze    bool
 	Collection string
 	Where      Expr
 }
 
-func (*DeleteStmt) stmtNode()         {}
-func (s *DeleteStmt) IsExplain() bool { return s.Explain }
+func (*DeleteStmt) stmtNode()                {}
+func (s *DeleteStmt) IsExplain() bool        { return s.Explain }
+func (s *DeleteStmt) IsExplainAnalyze() bool { return s.Analyze }
 
 // TableRef represents a collection, CTE, or derived-table subquery reference with an optional alias.
 type TableRef struct {

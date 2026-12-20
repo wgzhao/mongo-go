@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **SQL `EXPLAIN ANALYZE SELECT ...` (`internal/sql/`, `internal/engine/explain_analyze.go`, `internal/engine/sql_exec.go`)**:
+  - Added `EXPLAIN ANALYZE SELECT ...` for Find and Aggregation queries. It executes the read-only query with MongoDB `executionStats` and reports stable fields `executionTimeMillis`, `nReturned`, `totalDocsExamined`, `totalKeysExamined`, `indexUsed` (`COLLSCAN` when no index is used), `planStages`, and `advice`.
+  - Extracts plan stages and index names from real MongoDB 7/8 `queryPlanner.winningPlan` / `executionStats` structures (including SBE `queryPlan`, aggregate `stages`, `$lookup`, and `$group`). When top-level totals are absent and per-shard `shards` docs are present, per-shard `nReturned` / `totalDocsExamined` / `totalKeysExamined` / `executionTimeMillis` are summed and `indexUsed` / `planStages` are merged/deduplicated; replica-set results use the normal explain response.
+  - Emits one index hint on stderr when a `COLLSCAN` is detected and the compiled filter is an AND conjunction with actual equality/range fields (e.g. `hint: no index used; consider creating an index on: age`); projections, sorts, regex, negation, expressions, and `$or` branches (which cannot be served by one combined compound index) are not suggested, and no hint is printed when no field can be determined.
+  - `LIMIT 0` on both Find and Aggregate paths uses `verbosity: "queryPlanner"` instead of executing documents/full aggregation: `indexUsed` and `planStages` come from the real query plan while `executionTimeMillis` / `nReturned` / `totalDocsExamined` / `totalKeysExamined` are reported as 0; Find commands never send `limit: 0` (MongoDB interprets that as unlimited). `LIMIT n > 0` continues to use `executionStats` and applies the limit.
+  - `\format json` emits a single JSON object with the fixed fields above plus `advice` (stable numeric types); `\out` exports pure data and keeps hints/warnings on stderr. Default table output uses the same six display columns.
+  - Rejects `UPDATE`/`DELETE`/`INSERT` with an explicit unsupported error and rejects any aggregation pipeline containing `$out`/`$merge` (including nested pipelines) before execution, guaranteeing no writes.
+  - Respects existing syntax error `line:col` reporting, `--timeout` via operation context, `--readonly` allow (read-only), and `--dry-run` normal execution with exit code `0`.
+  - Added unit snapshot tests with injected `explain("executionStats")` fixtures (timing excluded from snapshots, asserted non-negative), output-format/guard tests, and integration tests under `-tags=integration` covering MongoDB 7/8 COLLSCAN + advice, index creation IXSCAN + index name, aggregate `$lookup`/`$group`, and empty results.
+  - Updated English/Chinese READMEs, `--help`, `help("sql")`, shell help, REPL completion/highlighting, and CHANGELOG.
+
 ## [0.7.0] - 2026-12-20
 
 ### Highlights

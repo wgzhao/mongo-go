@@ -61,6 +61,8 @@ type Engine struct {
 	// Session-level write safety (WriteGuard). Policy is attached to the
 	// Engine, not to a single connection, so it persists across db switches
 	// and reconnects.
+	explainAnalyzeFn explainAnalyzeRunner
+
 	guard           *WriteGuard
 	policy          SafetyPolicy
 	dryRunPreviewed bool

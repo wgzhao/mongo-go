@@ -191,6 +191,24 @@ WHERE u._id IN (SELECT userId FROM paid WHERE total >= 100);
 -- Preview the compiled MongoDB Find / Aggregation Pipeline (works in --nodb too)
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 
+-- EXPLAIN ANALYZE SELECT ... actually executes the read-only Find/Aggregation query
+-- with MongoDB executionStats. EXPLAIN only compiles/previews the command; EXPLAIN
+-- ANALYZE runs it and reports executionTimeMillis, nReturned, totalDocsExamined,
+-- totalKeysExamined, indexUsed (COLLSCAN when no index is used), and planStages
+-- (IXSCAN/COLLSCAN/$lookup/$group/...). When a COLLSCAN is detected for real
+-- equality/range filters, one index hint line goes to stderr (e.g. "hint: no index
+-- used; consider creating an index on: age"); warnings/errors also go to stderr.
+-- Suggestions are only generated for AND-conjunction equality/range filters; $or
+-- predicates produce no combined compound-index hint (advice is left empty).
+-- \format json emits one object with those fixed fields plus advice; \out exports
+-- pure data. UPDATE/DELETE/INSERT and pipelines containing $out/$merge are rejected.
+-- LIMIT 0 short-circuits SQL execution: EXPLAIN ANALYZE uses verbosity "queryPlanner"
+-- on both Find and Aggregate paths (no document scan/full aggregation), reports real
+-- plan/index info with all execution stats set to 0, and never sends find limit:0
+-- (which MongoDB interprets as unlimited).
+-- --readonly allows it, and --dry-run executes it normally (exit 0, no write preview).
+EXPLAIN ANALYZE SELECT name, age FROM users WHERE age >= 25;
+
 -- DML: INSERT (single/multi-row, nested paths, ObjectId/ISODate), UPSERT (ON CONFLICT), UPDATE ($set/$inc), DELETE
 INSERT INTO users (name, age, profile.city, createdAt)
 VALUES ('Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')),

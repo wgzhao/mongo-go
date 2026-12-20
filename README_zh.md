@@ -191,6 +191,21 @@ WHERE u._id IN (SELECT userId FROM paid WHERE total >= 100);
 -- 预览生成的 MongoDB Find / Pipeline（在 --nodb 离线模式下也可用）
 EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 
+-- EXPLAIN ANALYZE SELECT ... 会真正执行只读的 Find/聚合查询并返回 MongoDB executionStats。
+-- EXPLAIN 只编译预览命令；EXPLAIN ANALYZE 则实际执行并报告 executionTimeMillis、
+-- nReturned、totalDocsExamined、totalKeysExamined、indexUsed（未使用索引时为 COLLSCAN）
+-- 与 planStages（IXSCAN/COLLSCAN/$lookup/$group 等）。检测到 COLLSCAN 且存在真实等值/范围
+-- 过滤条件时，会向 stderr 输出一行索引建议（如 "hint: no index used; consider creating an
+-- index on: age"）；错误与警告同样走 stderr。建议仅针对 AND 合取的真实等值/范围过滤条件，
+-- 遇到 $or 时不会合并生成误导性的联合索引建议（advice 留空）。\format json 输出包含上述固定字段与 advice
+-- 的单个 JSON 对象；\out 导出纯数据。UPDATE/DELETE/INSERT 及含 $out/$merge 的语句会明确
+-- 报错并提示不支持。LIMIT 0 与普通 SQL 一样短路：Find 与聚合两条路径都改用
+-- verbosity "queryPlanner" 获取真实计划与索引信息（不扫描文档、不执行完整聚合），
+-- 其余执行统计（耗时/返回/扫描/索引键数）均为 0，且不会向 MongoDB 发送 find
+-- limit:0（MongoDB 会将其解释为不限制）。
+-- --readonly 允许执行，--dry-run 下正常执行且退出码为 0（不产生写预览）。
+EXPLAIN ANALYZE SELECT name, age FROM users WHERE age >= 25;
+
 -- DML 写入与修改：INSERT（单/多行、嵌套字段、ObjectId/ISODate）、UPSERT（ON CONFLICT）、UPDATE（$set/$inc）、DELETE
 INSERT INTO users (name, age, profile.city, createdAt)
 VALUES ('Alice', 28, 'Beijing', ISODate('2026-01-02T03:04:05Z')),

@@ -57,8 +57,17 @@ func IsSQLQuery(input string) bool {
 		}
 		return true
 	}
-	if strings.EqualFold(fields[0], "EXPLAIN") && len(fields) >= 2 && (isVerb(fields[1]) || isWithSQL(fields[1:])) {
-		return true
+	if strings.EqualFold(fields[0], "EXPLAIN") && len(fields) >= 2 {
+		rest := fields[1:]
+		if strings.EqualFold(rest[0], "ANALYZE") {
+			if len(rest) == 1 {
+				return true
+			}
+			rest = rest[1:]
+		}
+		if len(rest) >= 1 && (isVerb(rest[0]) || isWithSQL(rest)) {
+			return true
+		}
 	}
 	return false
 }
