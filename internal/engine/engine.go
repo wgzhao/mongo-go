@@ -18,6 +18,7 @@ import (
 
 	"github.com/wgzhao/mongo-go/internal/bsonconv"
 	"github.com/wgzhao/mongo-go/internal/client"
+	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/output"
 	"github.com/wgzhao/mongo-go/internal/sql"
 )
@@ -92,7 +93,11 @@ type Engine struct {
 	confirmBuf      *bufio.Reader
 	confirmMu       sync.Mutex
 
-	mongoObj *goja.Object
+	mongoObj    *goja.Object
+	mongoObjGen uint64
+
+	connectBase *config.Options
+	connector   Connector
 
 	cacheMu       sync.Mutex
 	cachedDB      string
@@ -253,7 +258,7 @@ func (e *Engine) registerGlobals() {
 	vm := e.vm
 	bsonconv.RegisterHelpers(vm)
 
-	_ = vm.Set("db", e.newDBObject(""))
+	_ = vm.Set("db", e.newGlobalDBObject())
 	_ = vm.Set("rs", e.newRSObject())
 	_ = vm.Set("sh", e.newSHObject())
 
@@ -479,6 +484,9 @@ func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (exit bool,
 			case nonReadOnly:
 				e.lastQuery = ""
 				e.lastQueryState = watchRecordNonReadOnly
+			case isConnectStatement(trimmed) && retErr != nil:
+				// Failed \connect leaves session state, including the previous
+				// query record for \watch, untouched.
 			default:
 				e.lastQuery = ""
 				e.lastQueryState = watchRecordNone

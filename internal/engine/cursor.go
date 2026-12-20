@@ -93,6 +93,7 @@ func (lc *liveCursor) hasNext(ctx context.Context) (bool, error) {
 
 type ShellCursor struct {
 	eng        *Engine
+	connGen    uint64
 	dbName     string
 	collName   string
 	isAgg      bool
@@ -114,6 +115,7 @@ type ShellCursor struct {
 func newFindCursor(eng *Engine, dbName, collName string, filter, projection bson.D) *ShellCursor {
 	c := &ShellCursor{
 		eng:        eng,
+		connGen:    eng.session.Generation(),
 		dbName:     dbName,
 		collName:   collName,
 		filter:     filter,
@@ -126,6 +128,7 @@ func newFindCursor(eng *Engine, dbName, collName string, filter, projection bson
 func newAggCursor(eng *Engine, dbName, collName string, pipeline bson.A) *ShellCursor {
 	c := &ShellCursor{
 		eng:      eng,
+		connGen:  eng.session.Generation(),
 		dbName:   dbName,
 		collName: collName,
 		isAgg:    true,
@@ -167,7 +170,17 @@ func (c *ShellCursor) wrapTimeoutErr(err error) error {
 	return err
 }
 
+func (c *ShellCursor) ensureCurrent() error {
+	if c.connGen != c.eng.session.Generation() {
+		return staleConnectionErr()
+	}
+	return nil
+}
+
 func (c *ShellCursor) open(ctx context.Context) error {
+	if err := c.ensureCurrent(); err != nil {
+		return err
+	}
 	if c.opened {
 		return nil
 	}
@@ -235,6 +248,9 @@ func (c *ShellCursor) Close() {
 }
 
 func (c *ShellCursor) nextDocWithCtx(ctx context.Context) (bson.D, bool, error) {
+	if err := c.ensureCurrent(); err != nil {
+		return nil, false, err
+	}
 	if c.live.closed {
 		return nil, false, nil
 	}
@@ -246,6 +262,9 @@ func (c *ShellCursor) nextDocWithCtx(ctx context.Context) (bson.D, bool, error) 
 }
 
 func (c *ShellCursor) hasMoreWithCtx(ctx context.Context) (bool, error) {
+	if err := c.ensureCurrent(); err != nil {
+		return false, err
+	}
 	if c.live.closed {
 		return false, nil
 	}
@@ -276,6 +295,9 @@ func (c *ShellCursor) hasMore() (bool, error) {
 
 // countDocs counts matching documents server-side without consuming or advancing c.live.
 func (c *ShellCursor) countDocs() (int64, error) {
+	if err := c.ensureCurrent(); err != nil {
+		return 0, err
+	}
 	if !c.eng.session.Connected() {
 		return 0, fmt.Errorf("not connected to a MongoDB server (--nodb mode)")
 	}
@@ -361,6 +383,9 @@ func hasTerminalWriteStage(pipeline bson.A) bool {
 }
 
 func (c *ShellCursor) NextBatch() ([]bson.D, bool, error) {
+	if err := c.ensureCurrent(); err != nil {
+		return nil, false, err
+	}
 	if c.live.closed {
 		return nil, false, nil
 	}
@@ -394,6 +419,11 @@ func (c *ShellCursor) NextBatch() ([]bson.D, bool, error) {
 
 func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 	obj := vm.NewObject()
+	mustCurrent := func() {
+		if err := c.ensureCurrent(); err != nil {
+			panic(vm.NewGoError(err))
+		}
+	}
 	_ = obj.Set(cursorMarkerKey, c)
 
 	_ = obj.Set("sort", func(call goja.FunctionCall) goja.Value {
@@ -462,6 +492,7 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 	})
 	_ = obj.Set("pretty", func(call goja.FunctionCall) goja.Value { return obj })
 	_ = obj.Set("toArray", func(call goja.FunctionCall) goja.Value {
+		mustCurrent()
 		ctx, cancel := c.opContext()
 		defer cancel()
 		docs := []bson.D{}
@@ -478,6 +509,7 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		return bsonconv.BSONToJS(vm, docs)
 	})
 	_ = obj.Set("count", func(call goja.FunctionCall) goja.Value {
+		mustCurrent()
 		n, err := c.countDocs()
 		if err != nil {
 			panic(vm.NewGoError(err))
@@ -485,6 +517,7 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		return vm.ToValue(n)
 	})
 	_ = obj.Set("hasNext", func(call goja.FunctionCall) goja.Value {
+		mustCurrent()
 		more, err := c.hasMore()
 		if err != nil {
 			panic(vm.NewGoError(err))
@@ -492,6 +525,7 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		return vm.ToValue(more)
 	})
 	_ = obj.Set("next", func(call goja.FunctionCall) goja.Value {
+		mustCurrent()
 		doc, ok, err := c.nextDoc()
 		if err != nil {
 			panic(vm.NewGoError(err))
@@ -502,6 +536,7 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		return bsonconv.BSONToJS(vm, doc)
 	})
 	_ = obj.Set("forEach", func(call goja.FunctionCall) goja.Value {
+		mustCurrent()
 		if len(call.Arguments) == 0 {
 			panic(vm.NewTypeError("forEach requires a callback function"))
 		}
@@ -527,6 +562,7 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		return goja.Undefined()
 	})
 	_ = obj.Set("map", func(call goja.FunctionCall) goja.Value {
+		mustCurrent()
 		if len(call.Arguments) == 0 {
 			panic(vm.NewTypeError("map requires a callback function"))
 		}
@@ -562,6 +598,7 @@ func (c *ShellCursor) toJSObject(vm *goja.Runtime) *goja.Object {
 		return vm.ToValue(c.IsClosed())
 	})
 	_ = obj.Set("explain", func(call goja.FunctionCall) goja.Value {
+		mustCurrent()
 		if !c.eng.session.Connected() {
 			panic(vm.NewGoError(fmt.Errorf("not connected to a MongoDB server (--nodb mode)")))
 		}
