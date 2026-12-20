@@ -41,11 +41,11 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
 - **Embedded JavaScript Engine**: Powered by `github.com/dop251/goja` with `db.<collection>` dynamic proxies, supporting native JS expressions, variables, regex literals (`/pattern/i`), and chained cursors.
 - **Built-in SQL-Like Query Engine**: Run `SELECT`, `WITH` CTEs, subqueries, `UNNEST`, `CASE WHEN` & scalar functions, `INSERT` / `ON CONFLICT` UPSERT, `UPDATE`, `DELETE`, `EXPLAIN`, and `EXPLAIN ANALYZE` directly in the shell—with `table`, `json`, `csv`, `tsv`, `markdown`, and `vertical` (MySQL `\G` style) output formats (`\format`), file export (`\out`), and execution timing (`\timing`).
 - **Familiar `mongosh` Experience**:
-  - Shell commands: `show dbs`, `show collections`, `show indexes [from|on] <coll>`, `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help` / `help("<topic>")`, `exit`/`quit`, and runtime `\connect [<mongodb-uri>]` connection switching.
+  - Shell commands: `show dbs`, `show collections`, `show indexes [from|on] <coll>`, `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help` / `help("<topic>")`, `exit`/`quit`, `\history [n]` / `\history clear`, `\e` (interactive REPL external editor), `\watch [--diff|--no-diff|--diff-only] [interval] [count]`, and runtime `\connect [<mongodb-uri>]` connection switching.
   - BSON helpers: `ObjectId()` (including `new ObjectId()` and static `ObjectId.isValid()`), `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
   - mongosh compatibility helpers: `ObjectId.isValid(value)` follows bson semantics and never throws; `db.getMongo()` exposes `getDB(name)` and `getDBNames()`; `EJSON.stringify` / `EJSON.parse` round-trip `ObjectId`, `Date`, `Decimal128`, `Long`, and other driver types with relaxed/canonical options. See [mongosh compatibility differences](docs/mongosh-compat.md) for supported APIs, unsupported entry points, and alternatives.
   - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
-- **Interactive REPL**: Powered by `github.com/ergochat/readline` with real-time JS/SQL/shell syntax highlighting, persistent history (`~/.mongo-go_history`, redacted, 0600, 1000 entries), multi-line bracket/quote continuation (`... `), Tab completion for meta commands, SQL/JS contexts, databases/collections/fields/methods and session variables (see [REPL Tab Completion](#repl-tab-completion-inside-the-shell)), `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
+- **Interactive REPL**: Powered by `github.com/ergochat/readline` with real-time JS/SQL/shell syntax highlighting, persistent history (`~/.mongo-go_history`, redacted, 0600, 1000 entries), external editor (`\e`), multi-line bracket/quote continuation (`... `), Tab completion for meta commands, SQL/JS contexts, databases/collections/fields/methods and session variables (see [REPL Tab Completion](#repl-tab-completion-inside-the-shell)), `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
 - **Interactive Pager (`PAGER` / `\pset pager`)**: Long or wide REPL output is paginated through `PAGER` (default `less -SR`, arguments like `less -S` supported) or `\pset pager on|off|always|default|<command>`. Paging is enabled by default only on a TTY, automatically disabled for pipes/redirection/scripts/`--eval`/`-f`/non-interactive stdin, never affects `\out` file exports, and falls back to direct output if the pager cannot start or exits abnormally; quitting with `q` preserves shell state.
 - **Live Query Watch (`\watch [interval] [count]`)**: Re-run the previous read-only query every `interval` seconds (default 2, decimals like 0.5 allowed) with optional positive `count`, and optionally highlight changes with `--diff` (default auto on interactive colored `table`/`vertical` output), `--no-diff`, or `--diff-only`. Added rows are green, changed rows yellow, and each diff round ends with `Added X, Changed Y, Removed Z` plus removed identifiers; baselines are capped at 10,000 rows/8 MiB. TTY rounds clear the screen and print a header; non-TTY prints one header line plus results and requires an explicit count. Only SQL `SELECT`, `find`/`findOne`/`aggregate`/`count`, and `EXPLAIN` are replayed; writes, DDL, and `$out`/`$merge` are rejected. Ctrl-C stops back to the prompt, `\format`/`\limit`/`\timing` apply every round, and `\out` active or non-TTY count misuse fails cleanly.
 - **Runtime Connection Switching (`\connect [<mongodb-uri>]`)**: Switch the live connection or database with `\connect mongodb://...` / `mongodb+srv://...` (same startup URI parser; auth/TLS options in the URI apply; profiles/aliases are not accepted by `\connect`). Without arguments prints a password-masked connection summary. New connections are pinged before swapping; failures and Ctrl-C keep the old connection, database, variables, and settings untouched. `\connect` is refused while `\out` is active; on success it clears the previous-query record for `\watch`, invalidates old cursors/handles with a clear connection-switched/closed error, and preserves `--readonly`/`--dry-run`/`--nodb` safety semantics across reconnects.
@@ -62,29 +62,29 @@ Download the latest static binary archive for your platform (`linux/amd64`, `lin
 
 ```bash
 # Example: Linux amd64 (replace version, OS, and arch as needed)
-tar -xzf mongo-go_v0.8.0_linux_amd64.tar.gz
+tar -xzf mongo-go_v0.9.0_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
 
-Windows amd64: download `mongo-go_v0.8.0_windows_amd64.zip`, extract `mongo-go.exe`, and add its directory to `PATH`:
+Windows amd64: download `mongo-go_v0.9.0_windows_amd64.zip`, extract `mongo-go.exe`, and add its directory to `PATH`:
 
 ```powershell
 # Example (PowerShell): extract and add to PATH for the current session
-Expand-Archive -Path .\mongo-go_v0.8.0_windows_amd64.zip -DestinationPath .\mongo-go
+Expand-Archive -Path .\mongo-go_v0.9.0_windows_amd64.zip -DestinationPath .\mongo-go
 $env:Path += ";$PWD\mongo-go"
 mongo-go.exe --version
 ```
 
 To make the `PATH` change permanent, add the extracted directory to your user or system environment variable `PATH`.
 
-Optional checksum verification: first download `checksums.txt` for the same version from the GitHub Releases page and put it in the same directory as the downloaded archive (for example, `mongo-go_v0.8.0_linux_amd64.tar.gz`), then run:
+Optional checksum verification: first download `checksums.txt` for the same version from the GitHub Releases page and put it in the same directory as the downloaded archive (for example, `mongo-go_v0.9.0_linux_amd64.tar.gz`), then run:
 
 ```bash
 sha256sum -c --ignore-missing checksums.txt
 ```
 
-On macOS, use `shasum -a 256 -c --ignore-missing checksums.txt` instead. On Windows, run the same `sha256sum` command in Git Bash or WSL, or in PowerShell compare `(Get-FileHash .\mongo-go_v0.8.0_windows_amd64.zip -Algorithm SHA256).Hash` with the matching line in `checksums.txt`.
+On macOS, use `shasum -a 256 -c --ignore-missing checksums.txt` instead. On Windows, run the same `sha256sum` command in Git Bash or WSL, or in PowerShell compare `(Get-FileHash .\mongo-go_v0.9.0_windows_amd64.zip -Algorithm SHA256).Hash` with the matching line in `checksums.txt`.
 
 ### Build from Source
 
@@ -164,7 +164,10 @@ rs0 [primary] shop> db.users.find({ name: "Alice" }).explain()
 Run `SELECT` and `EXPLAIN SELECT` directly inside the shell (or via `--eval` / stdin).
 See the complete [SQL Support Matrix and semantics](docs/sql-support.md) for supported syntax,
 NULL/missing-field and `_id` semantics, JOIN/subquery limits, and rewrite guidance for
-unsupported syntax.
+unsupported syntax. Condition coverage includes `LIKE`/`ILIKE`/`NOT LIKE` with optional
+`ESCAPE`, `[NOT] IN`/`BETWEEN` with SQL three-valued `NULL` semantics, multi-column
+`GROUP BY`/`HAVING`, and same-database equality `INNER`/`LEFT JOIN` (out-of-scope syntax
+fails with a positioned error pointing to the matrix).
 
 ```sql
 -- Basic filtering, sorting, and pagination (compiles to Find; rendered as ASCII table)
@@ -562,7 +565,7 @@ Profiles never store plaintext passwords: `--save-profile` strips passwords from
 ## Help & Error Guidance
 
 - `help()` prints the command overview; `help("<topic>")` (case-insensitive, also `help <topic>`) prints focused help and examples for `sql`, `find`, `format`, `crud`, `index`, `describe`, `cluster`, `connect`, `watch`, `shell`, and `pset`. Unknown topics are reported on stderr with the sorted topic list (non-interactive exit code `1`; the REPL returns to the prompt).
-- SQL lexer/parser errors report `Error: SQL syntax error at line L, column C: ...` with a `near:` snippet and a `hint:` fix suggestion (including did-you-mean for mistyped keywords such as `FORM → FROM`). Positions are absolute across `-f` files and stdin streams, and relative to the string/block for `--eval` and the REPL.
+- SQL lexer/parser errors report `Error: SQL syntax error at line L, column C: ...` with a `near:` snippet and a `hint:` fix suggestion (including did-you-mean for mistyped keywords such as `FORM → FROM`). Positions are absolute across `-f` files and stdin streams, and relative to the string/block for `--eval` and the REPL. The complete supported subset, NULL/`_id` semantics, JOIN limits, and rewrite alternatives live in the [SQL Support Matrix](docs/sql-support.md) (also `help("sql")`).
 - Unknown JS methods provide did-you-mean candidates (e.g. `Did you mean findOne?`), clearly mark unsupported high-frequency `mongosh` APIs (change streams, sessions/transactions, GridFS, Node.js runtime globals, `rs.*`/`sh.*` admin operations), or suggest `db.runCommand(...)`. Unsupported mongosh entry points print one actionable hint on stderr pointing to [docs/mongosh-compat.md](docs/mongosh-compat.md), and scripts still exit non-zero with clean stdout. Custom properties such as `db.users.x = 1` keep normal JS semantics.
 
 ## Known Limitations
