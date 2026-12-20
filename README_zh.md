@@ -45,7 +45,7 @@
   - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
-- **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
+- **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、`--shell`（执行初始化脚本/eval 后在同一连接与上下文中进入 REPL）、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
 - **统一写保护（`WriteGuard`）**：会话级唯一判定点将全部 JS/SQL/原始命令归类为只读、写入、破坏性、未知；支持 `--readonly`（拦截全部写入）、`--dry-run`（仅在 stderr 预览写入及 SQL `(matched: N)` 估算，不执行）与 `--yes` / `-y`（非交互模式确认破坏性操作）；交互式 REPL 对破坏性操作弹出确认。完整退出码 `0/1/2/3/4`。
 - **字段画像与索引查看**：`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` 基于有界采样展示字段类型、出现率与示例（默认采样 100，范围 1-10000；估算总数显示为 `~M`，并标注 `(full scan)`、`(partial scan)` 或 `(random sample)`）；`SHOW INDEXES [FROM|ON] <coll>` 输出列类型一致的索引表。不存在的集合返回 `Collection "<db>.<coll>" not found.` 且退出码为 1。
 
@@ -199,10 +199,10 @@ EXPLAIN SELECT dept, COUNT(*) AS cnt FROM employees GROUP BY dept;
 -- index on: age"）；错误与警告同样走 stderr。建议仅针对 AND 合取的真实等值/范围过滤条件，
 -- 遇到 $or 时不会合并生成误导性的联合索引建议（advice 留空）。\format json 输出包含上述固定字段与 advice
 -- 的单个 JSON 对象；\out 导出纯数据。UPDATE/DELETE/INSERT 及含 $out/$merge 的语句会明确
--- 报错并提示不支持。LIMIT 0 与普通 SQL 一样短路：Find 与聚合两条路径都改用
--- verbosity "queryPlanner" 获取真实计划与索引信息（不扫描文档、不执行完整聚合），
--- 其余执行统计（耗时/返回/扫描/索引键数）均为 0，且不会向 MongoDB 发送 find
--- limit:0（MongoDB 会将其解释为不限制）。
+-- 报错并提示不支持。LIMIT 0 与普通 SQL 一样短路：Find 与聚合两条路径都使用
+-- queryPlanner with zero execution stats（获取真实计划与索引信息，不扫描文档、
+-- 不执行完整聚合），执行统计（耗时/返回/扫描/索引键数）均为 0，且不会向 MongoDB
+-- 发送 find limit:0（MongoDB 会将其解释为不限制）。
 -- --readonly 允许执行，--dry-run 下正常执行且退出码为 0（不产生写预览）。
 EXPLAIN ANALYZE SELECT name, age FROM users WHERE age >= 25;
 
@@ -276,7 +276,21 @@ mongo-go mydb migrate.js
 
 # 通过管道输入命令
 echo 'db.users.findOne()' | mongo-go mydb --quiet
+
+# 执行初始化脚本（或 --eval）后，在同一连接、数据库上下文、JS 变量与会话设置
+# （use db、\format、\timing、\limit）中进入交互式 REPL：
+mongo-go mydb --shell init.js
+mongo-go mydb --shell --eval 'use shop; var threshold = 10'
+
+# 初始化脚本/eval 失败时会打印错误并以非零码退出，不进入 REPL；
+# 非 TTY 输入（管道/重定向）带 --shell 时按非交互处理退出，不会挂起等待输入。
 ```
+
+### 初始化脚本后进入 REPL（`--shell`）
+
+- `--shell <script.js>` / `--shell -f script.js` / `--shell --eval '...'` 通过既有文件/eval 入口执行初始化输入，随后在**同一**会话、引擎、数据库上下文、JS 变量与会话设置（`use`、`\format`、`\timing`、`\limit`）中进入 REPL。
+- 初始化脚本沿用非 REPL 的写保护规则（`--readonly` / `--dry-run` / `--yes`，退出码 `0/1/2/3/4`）。脚本执行失败会打印 `Error: ...` 并以非零码退出（普通错误 `1`，安全拒绝 `3`），**不进入 REPL**；脚本中 `quit(n)`/`exit(n)` 同样直接退出，不进入 REPL。
+- 不带脚本/`--eval` 的 `--shell` 与普通交互模式完全一致。非 TTY 输入（管道/重定向）带 `--shell` 时不会进入 REPL 或等待输入：执行脚本/eval（无脚本时按非交互读取 stdin）后退出。
 
 ## 常用命令行参数
 
@@ -296,6 +310,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--tlsAllowInvalidHostnames` | 跳过服务端主机名校验 | `false` |
 | `--eval` | 执行 JS 表达式并退出（可重复指定） | |
 | `-f, --file` | 执行 JS 脚本文件（可重复指定） | |
+| `--shell` | 先执行 `--eval` / 脚本文件，再在同一连接与上下文中进入交互式 REPL；脚本失败以非零码退出且不进入 REPL；非 TTY 输入按非交互处理且不会挂起 | `false` |
 | `--quiet` | 静默模式，不打印启动横幅 | `false` |
 | `--nodb` | 不连接数据库直接启动 Shell | `false` |
 | `--json[=mode]` | 以 Extended JSON 输出（`relaxed` 或 `canonical`） | |

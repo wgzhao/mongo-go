@@ -516,6 +516,27 @@ func (e *Engine) EvalFile(path string) error {
 		}
 		return nil
 	}
+	// JavaScript files may also contain top-level shell commands (for example
+	// `use shop;` or `\timing on;`). Run those mixed files statement by statement
+	// through EvalAt so shell commands, variables, and session settings share the
+	// same engine as the REPL, while pure JavaScript files keep whole-file execution.
+	mixedSpans := sql.SplitMixedWithSpans(content)
+	mixedStmts := make([]string, len(mixedSpans))
+	for i, span := range mixedSpans {
+		mixedStmts[i] = span.Text
+	}
+	if len(mixedSpans) > 0 && containsShellCommand(mixedStmts) {
+		for _, span := range mixedSpans {
+			exit, err := e.EvalAt(span.Text, span.Line, span.Column)
+			if err != nil {
+				return err
+			}
+			if exit {
+				return nil
+			}
+		}
+		return nil
+	}
 	_, err = e.vm.RunString(content)
 	if err != nil {
 		if orig := extractGoError(err); IsSecurityError(orig) {

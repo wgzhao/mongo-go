@@ -56,6 +56,7 @@ type Options struct {
 
 	Eval    []string
 	Files   []string
+	Shell   bool
 	Quiet   bool
 	JSON    string // "", "relaxed", "canonical"
 	NoColor bool
@@ -131,8 +132,9 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	fs.BoolVar(&opts.TLSAllowInvalidCerts, "tlsAllowInvalidCertificates", false, "Bypass validation for server certificates")
 	fs.BoolVar(&opts.TLSAllowInvalidHostnames, "tlsAllowInvalidHostnames", false, "Bypass validation for server hostnames")
 
-	fs.StringArrayVar(&opts.Eval, "eval", nil, "Evaluate JavaScript expression(s) and exit")
+	fs.StringArrayVar(&opts.Eval, "eval", nil, "Evaluate JavaScript expression(s) and exit (with --shell, enter the REPL afterwards)")
 	fs.StringArrayVarP(&opts.Files, "file", "f", nil, "JavaScript file(s) to execute")
+	fs.BoolVar(&opts.Shell, "shell", false, "Run --eval/file scripts first, then enter the interactive REPL on the same connection and context (non-TTY stdin stays non-interactive)")
 	fs.BoolVar(&opts.Quiet, "quiet", false, "Silence startup banner and non-essential output")
 	fs.BoolVar(&opts.NoDB, "nodb", false, "Start shell without connecting to a database")
 	fs.StringVar(&opts.JSON, "json", "", "Format output as Extended JSON (relaxed or canonical)")
