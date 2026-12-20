@@ -394,7 +394,8 @@ SQL Queries & DML:
   UPDATE <coll> SET ... [WHERE] Update documents ($set / $inc; without WHERE is destructive)
   DELETE FROM <coll> [WHERE]   Delete documents (without WHERE or with WHERE TRUE/1/1=1 is destructive)
   EXPLAIN <SQL>                Print the compiled MongoDB command / Aggregation Pipeline
-  EXPLAIN ANALYZE SELECT ...   Execute the read-only SQL query with MongoDB executionStats (timing, counts, index, plan stages, index advice; write statements and $out/$merge rejected; LIMIT 0 uses queryPlanner with zero execution stats)
+  EXPLAIN ANALYZE SELECT ...   Execute the read-only SQL query with MongoDB executionStats (timing, counts, index, plan stages, index advice; write statements and $out/$merge rejected; LIMIT 0 uses queryPlanner with zero execution stats; supports all SELECT features including JOIN/LIKE/HAVING/OFFSET/three-valued predicates)
+  SQL support matrix           docs/sql-support.md (also help("sql")) lists supported syntax, NULL/missing field and _id semantics, same-database equality JOIN limits, and unsupported-syntax alternatives; unsupported-syntax errors report line/column plus a matrix hint
   \format [table|json|csv|tsv|markdown|vertical]  Switch SQL output format (aliases: md, v)
   \limit [N|off]               Set default row cap for SQL SELECT without LIMIT (0/off = unlimited)
   \timing [on|off]             Toggle execution timing for queries and commands

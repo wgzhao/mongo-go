@@ -127,6 +127,12 @@ SQL EXPLAIN ANALYZE:
                nReturned, totalDocsExamined, totalKeysExamined are 0; find never sends
                limit: 0, which MongoDB treats as unlimited).
                --readonly allows it; --dry-run runs it without a write preview (exit 0).
+               Works with all supported SELECT features (expressions/aliases, DISTINCT,
+               three-valued WHERE/NOT/IN/BETWEEN/LIKE, GROUP BY/HAVING, ORDER BY/LIMIT/
+               OFFSET, INNER/LEFT JOIN, UNNEST, CTEs/subqueries).
+               See docs/sql-support.md for the complete SQL syntax matrix, NULL/missing
+               field and _id semantics, JOIN/subquery limits, and unsupported-syntax
+               rewrite guidance (also available via help("sql")).
 
 Init scripts & --shell:
   mongo-go --shell init.js    Execute --eval / -f / positional script file(s) first,

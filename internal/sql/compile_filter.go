@@ -47,7 +47,7 @@ func (c *compiler) compileHavingFilterWithHook(
 		if err != nil {
 			return nil, err
 		}
-		return bson.D{{Key: "$expr", Value: agg}}, nil
+		return bson.D{{Key: "$expr", Value: sqlTruthExpr(agg)}}, nil
 	}
 
 	switch node := expr.(type) {
@@ -107,6 +107,11 @@ func (c *compiler) compileHavingFilterWithHook(
 			if !isSimpleLHS || !isLitRHS {
 				return compileAsExpr(node)
 			}
+			// SQL three-valued logic: any comparison with NULL is UNKNOWN and
+			// therefore can never satisfy WHERE/HAVING (use IS [NOT] NULL instead).
+			if lit.Value == nil {
+				return bson.D{{Key: "$expr", Value: false}}, nil
+			}
 			val := lit.Value
 			if aggBySig == nil && (node.Op == "=" || node.Op == "!=") {
 				val = c.maybeCoerceObjectID(field, val)
@@ -115,7 +120,12 @@ func (c *compiler) compileHavingFilterWithHook(
 			case "=":
 				return bson.D{{Key: field, Value: val}}, nil
 			case "!=":
-				return bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: val}}}}, nil
+				// MongoDB $ne alone also matches missing/null fields; SQL != is
+				// UNKNOWN for NULL, so require an existing non-null field too.
+				return bson.D{{Key: "$and", Value: bson.A{
+					bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: val}}}},
+					bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: nil}}}},
+				}}}, nil
 			case "<":
 				return bson.D{{Key: field, Value: bson.D{{Key: "$lt", Value: lit.Value}}}}, nil
 			case "<=":
@@ -145,20 +155,27 @@ func (c *compiler) compileHavingFilterWithHook(
 			if node.Op == "ILIKE" || node.Op == "NOT ILIKE" {
 				opts = "i"
 			}
-			re := bson.Regex{Pattern: sqlLikeToRegex(pat), Options: opts}
+			regexPat, err := sqlLikeToRegexWithEscape(pat, node.Escape)
+			if err != nil {
+				return nil, err
+			}
+			re := bson.Regex{Pattern: regexPat, Options: opts}
 			if node.Op == "NOT LIKE" || node.Op == "NOT ILIKE" {
-				return bson.D{{Key: field, Value: bson.D{{Key: "$not", Value: re}}}}, nil
+				// SQL NOT LIKE is TRUE only for non-NULL strings that do not match;
+				// MongoDB $not alone would also match missing, null, and non-string values.
+				return bson.D{{Key: "$and", Value: bson.A{
+					bson.D{{Key: field, Value: bson.D{{Key: "$type", Value: "string"}}}},
+					bson.D{{Key: field, Value: bson.D{{Key: "$not", Value: re}}}},
+				}}}, nil
 			}
 			return bson.D{{Key: field, Value: re}}, nil
 		}
 
 	case *UnaryExpr:
 		if node.Op == "NOT" {
-			inner, err := c.compileHavingFilterWithHook(node.Expr, resolve, aggBySig, hook)
-			if err != nil {
-				return nil, err
-			}
-			return bson.D{{Key: "$nor", Value: bson.A{inner}}}, nil
+			// $nor cannot distinguish FALSE from UNKNOWN; use the 3-valued
+			// expression compiler so NOT (NULL comparison) stays UNKNOWN.
+			return compileAsExpr(node)
 		}
 
 	case *InExpr:
@@ -177,24 +194,41 @@ func (c *compiler) compileHavingFilterWithHook(
 			return compileAsExpr(node)
 		}
 		vals := make(bson.A, 0, len(node.Values))
+		hasNull := false
 		for _, ve := range node.Values {
 			lit := ve.(*LiteralExpr)
+			if lit.Value == nil {
+				hasNull = true
+				continue
+			}
 			val := lit.Value
 			if aggBySig == nil {
 				val = c.maybeCoerceObjectID(field, val)
 			}
 			vals = append(vals, val)
 		}
-		op := "$in"
 		if node.Not {
-			op = "$nin"
+			// x NOT IN (..., NULL) is never TRUE under SQL three-valued logic.
+			if hasNull || len(vals) == 0 {
+				return bson.D{{Key: "$expr", Value: false}}, nil
+			}
+			// MongoDB $nin alone matches missing fields; SQL NOT IN is UNKNOWN
+			// for NULL, so require an existing non-null field.
+			return bson.D{{Key: "$and", Value: bson.A{
+				bson.D{{Key: field, Value: bson.D{{Key: "$nin", Value: vals}}}},
+				bson.D{{Key: field, Value: bson.D{{Key: "$ne", Value: nil}}}},
+			}}}, nil
 		}
-		return bson.D{{Key: field, Value: bson.D{{Key: op, Value: vals}}}}, nil
+		if len(vals) == 0 {
+			// x IN (NULL) is UNKNOWN for every row.
+			return bson.D{{Key: "$expr", Value: false}}, nil
+		}
+		return bson.D{{Key: field, Value: bson.D{{Key: "$in", Value: vals}}}}, nil
 
 	case *InSubqueryExpr:
 		tmpField, ok := c.subqueryLookup[node]
 		if !ok {
-			return nil, fmt.Errorf("IN (SELECT ...) subquery is only supported in SELECT WHERE clauses (not UPDATE/DELETE or HAVING)")
+			return nil, fmt.Errorf("IN (SELECT ...) subquery is only supported in SELECT WHERE clauses (not UPDATE/DELETE or HAVING); run two queries (fetch keys first, then filter with IN (...)) or use a JOIN; %s", SQLSupportMatrixHint)
 		}
 		if !node.Not {
 			return bson.D{{Key: tmpField + ".0", Value: bson.D{{Key: "$exists", Value: true}}}}, nil
@@ -222,7 +256,7 @@ func (c *compiler) compileHavingFilterWithHook(
 		}
 		low, ok1 := node.Low.(*LiteralExpr)
 		high, ok2 := node.High.(*LiteralExpr)
-		if !isSimpleLHS || !ok1 || !ok2 {
+		if !isSimpleLHS || !ok1 || !ok2 || low.Value == nil || high.Value == nil {
 			return compileAsExpr(node)
 		}
 		if node.Not {
@@ -250,6 +284,9 @@ func (c *compiler) compileHavingFilterWithHook(
 		return compileAsExpr(node)
 
 	case *LiteralExpr:
+		if node.Value == nil {
+			return bson.D{{Key: "$expr", Value: false}}, nil
+		}
 		if b, ok := node.Value.(bool); ok {
 			if b {
 				return bson.D{}, nil
@@ -751,6 +788,38 @@ func (c *compiler) evalEmptyBool(expr Expr, resolve func(string) string, aggBySi
 				return emptyBoolTrue
 			}
 			return emptyBoolFalse
+		case "LIKE", "ILIKE", "NOT LIKE", "NOT ILIKE":
+			lv, okL := resolveVal(node.Left)
+			rv, okR := resolveVal(node.Right)
+			if !okL || !okR {
+				return emptyBoolUnevaluable
+			}
+			if lv == nil || rv == nil {
+				return emptyBoolNull
+			}
+			ls, okLS := lv.(string)
+			pat, okPat := rv.(string)
+			if !okLS || !okPat {
+				return emptyBoolUnevaluable
+			}
+			rePat, err := sqlLikeToRegexWithEscape(pat, node.Escape)
+			if err != nil {
+				return emptyBoolUnevaluable
+			}
+			if node.Op == "ILIKE" || node.Op == "NOT ILIKE" {
+				rePat = "(?i)" + rePat
+			}
+			matched, err := regexp.MatchString(rePat, ls)
+			if err != nil {
+				return emptyBoolUnevaluable
+			}
+			if node.Op == "NOT LIKE" || node.Op == "NOT ILIKE" {
+				matched = !matched
+			}
+			if matched {
+				return emptyBoolTrue
+			}
+			return emptyBoolFalse
 		}
 	case *UnaryExpr:
 		if node.Op == "NOT" {
@@ -936,20 +1005,47 @@ func toFloat64(v any) (float64, bool) {
 	}
 }
 
-// sqlLikeToRegex converts a SQL LIKE pattern (% and _) into an anchored regex.
+// sqlLikeToRegex converts a SQL LIKE pattern (% and _) into an anchored regex
+// without a custom escape character.
 func sqlLikeToRegex(pattern string) string {
+	re, _ := sqlLikeToRegexWithEscape(pattern, "")
+	return re
+}
+
+// sqlLikeToRegexWithEscape converts a SQL LIKE pattern into an anchored regular
+// expression. All non-wildcard characters (including regex metacharacters and
+// non-ASCII runes) are quoted; ESCAPE marks the next character as a literal.
+func sqlLikeToRegexWithEscape(pattern, escape string) (string, error) {
+	var esc rune
+	if escape != "" {
+		runes := []rune(escape)
+		if len(runes) != 1 {
+			return "", fmt.Errorf("LIKE ESCAPE must be exactly one character")
+		}
+		esc = runes[0]
+	}
 	var sb strings.Builder
 	sb.WriteByte('^')
-	for i := 0; i < len(pattern); i++ {
-		switch pattern[i] {
+	runes := []rune(pattern)
+	for i := 0; i < len(runes); i++ {
+		r := runes[i]
+		if esc != 0 && r == esc {
+			i++
+			if i >= len(runes) {
+				return "", fmt.Errorf("LIKE pattern ends with the ESCAPE character %q", string(esc))
+			}
+			sb.WriteString(regexp.QuoteMeta(string(runes[i])))
+			continue
+		}
+		switch r {
 		case '%':
 			sb.WriteString(".*")
 		case '_':
 			sb.WriteByte('.')
 		default:
-			sb.WriteString(regexp.QuoteMeta(pattern[i : i+1]))
+			sb.WriteString(regexp.QuoteMeta(string(r)))
 		}
 	}
 	sb.WriteByte('$')
-	return sb.String()
+	return sb.String(), nil
 }

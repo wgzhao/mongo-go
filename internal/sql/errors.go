@@ -7,6 +7,10 @@ import (
 	"unicode/utf8"
 )
 
+// SQLSupportMatrixHint is appended to errors for syntax outside the supported
+// SQL subset so users can find the exact feature matrix and rewrite guidance.
+const SQLSupportMatrixHint = `see the SQL support matrix (docs/sql-support.md / help("sql")) (暂不支持，查看 SQL 支持矩阵)`
+
 // SyntaxError represents a structured SQL lexing or parsing error with 1-based
 // line/column coordinates, a nearby source snippet, and an actionable hint.
 type SyntaxError struct {

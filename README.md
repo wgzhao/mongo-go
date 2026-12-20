@@ -161,7 +161,10 @@ rs0 [primary] shop> db.users.find({ name: "Alice" }).explain()
 
 ### SQL-Like Queries
 
-Run `SELECT` and `EXPLAIN SELECT` directly inside the shell (or via `--eval` / stdin):
+Run `SELECT` and `EXPLAIN SELECT` directly inside the shell (or via `--eval` / stdin).
+See the complete [SQL Support Matrix and semantics](docs/sql-support.md) for supported syntax,
+NULL/missing-field and `_id` semantics, JOIN/subquery limits, and rewrite guidance for
+unsupported syntax.
 
 ```sql
 -- Basic filtering, sorting, and pagination (compiles to Find; rendered as ASCII table)

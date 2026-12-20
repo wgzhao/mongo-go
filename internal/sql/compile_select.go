@@ -707,6 +707,7 @@ func (c *compiler) appendGroupStages(plan *Plan) error {
 
 	groupStage := bson.D{{Key: "_id", Value: groupID}}
 	var distinctSpecs []*aggSpec
+	var sumNullSpecs []*aggSpec
 	for _, spec := range aggList {
 		acc, err := c.buildAccumulator(spec.fn)
 		if err != nil {
@@ -715,6 +716,16 @@ func (c *compiler) appendGroupStages(plan *Plan) error {
 		groupStage = append(groupStage, bson.E{Key: spec.field, Value: acc})
 		if spec.distinct {
 			distinctSpecs = append(distinctSpecs, spec)
+		} else if spec.fn.Name == "SUM" {
+			// SQL SUM returns NULL when every input value is NULL/missing,
+			// whereas MongoDB $sum returns 0; track non-null inputs and patch
+			// the result after $group.
+			cntAcc, err := c.buildNonNullCountAccumulator(spec.fn)
+			if err != nil {
+				return err
+			}
+			groupStage = append(groupStage, bson.E{Key: sumNonNullKey(spec.field), Value: cntAcc})
+			sumNullSpecs = append(sumNullSpecs, spec)
 		}
 	}
 	plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$group", Value: groupStage}})
@@ -752,6 +763,21 @@ func (c *compiler) appendGroupStages(plan *Plan) error {
 				return fmt.Errorf("unsupported DISTINCT aggregate %q", spec.fn.Name)
 			}
 			addFields = append(addFields, bson.E{Key: spec.field, Value: expr})
+		}
+		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$addFields", Value: addFields}})
+	}
+
+	if len(sumNullSpecs) > 0 {
+		addFields := bson.D{}
+		for _, spec := range sumNullSpecs {
+			addFields = append(addFields, bson.E{
+				Key: spec.field,
+				Value: bson.D{{Key: "$cond", Value: bson.A{
+					bson.D{{Key: "$eq", Value: bson.A{"$" + sumNonNullKey(spec.field), int32(0)}}},
+					nil,
+					"$" + spec.field,
+				}}},
+			})
 		}
 		plan.Pipeline = append(plan.Pipeline, bson.D{{Key: "$addFields", Value: addFields}})
 	}
@@ -1122,6 +1148,38 @@ func defaultFuncAlias(fn *FuncExpr, resolve func(string) string) string {
 	return lower
 }
 
+func sumNonNullKey(field string) string {
+	return "__nonnull_" + field
+}
+
+func (c *compiler) buildNonNullCountAccumulator(fn *FuncExpr) (bson.D, error) {
+	args := funcArgs(fn)
+	if len(args) != 1 {
+		return nil, fmt.Errorf("%s() requires 1 argument", fn.Name)
+	}
+	val, err := c.compileAggExpr(args[0], c.resolveField)
+	if err != nil {
+		return nil, err
+	}
+	return bson.D{{
+		Key: "$sum",
+		Value: bson.D{{
+			Key: "$cond",
+			Value: bson.A{
+				bson.D{{
+					Key: "$and",
+					Value: bson.A{
+						bson.D{{Key: "$ne", Value: bson.A{bson.D{{Key: "$type", Value: val}}, "missing"}}},
+						bson.D{{Key: "$ne", Value: bson.A{val, nil}}},
+					},
+				}},
+				int32(1),
+				int32(0),
+			},
+		}},
+	}}, nil
+}
+
 func (c *compiler) buildAccumulator(fn *FuncExpr) (bson.D, error) {
 	args := funcArgs(fn)
 	switch fn.Name {
@@ -1170,6 +1228,6 @@ func (c *compiler) buildAccumulator(fn *FuncExpr) (bson.D, error) {
 		op := "$" + strings.ToLower(fn.Name)
 		return bson.D{{Key: op, Value: val}}, nil
 	default:
-		return nil, fmt.Errorf("unsupported aggregate function %q", fn.Name)
+		return nil, fmt.Errorf("unsupported aggregate function %q; %s", fn.Name, SQLSupportMatrixHint)
 	}
 }
