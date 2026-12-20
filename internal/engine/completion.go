@@ -194,23 +194,11 @@ func completionSampleFields(ctx context.Context, coll *mongo.Collection) ([]stri
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	maxTimeMS := int64(completionSampleMaxTimeMS)
-	if deadline, ok := ctx.Deadline(); ok {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return nil, context.DeadlineExceeded
-		}
-		ms := remaining.Milliseconds()
-		if ms < 1 {
-			ms = 1
-		}
-		if ms < maxTimeMS {
-			maxTimeMS = ms
-		}
-	}
-	// Use a single-batch raw find command so maxTimeMS and the 20-document
-	// limit are enforced server-side too. Projection only omits _id; values are
-	// decoded transiently to collect field names and immediately discarded.
+	sampleCtx, cancel := context.WithTimeout(ctx, time.Duration(completionSampleMaxTimeMS)*time.Millisecond)
+	defer cancel()
+	// Use a single-batch raw find command. mongo-driver/v2 automatically derives
+	// maxTimeMS from sampleCtx's deadline, so omit maxTimeMS from cmd to avoid
+	// duplicate maxTimeMS fields (IDLDuplicateField on MongoDB 7/8, issue #43).
 	cmd := bson.D{
 		{Key: "find", Value: coll.Name()},
 		{Key: "filter", Value: bson.D{}},
@@ -218,14 +206,13 @@ func completionSampleFields(ctx context.Context, coll *mongo.Collection) ([]stri
 		{Key: "limit", Value: int64(completionSampleLimit)},
 		{Key: "batchSize", Value: int64(completionSampleLimit)},
 		{Key: "singleBatch", Value: true},
-		{Key: "maxTimeMS", Value: maxTimeMS},
 	}
 	var res struct {
 		Cursor struct {
 			FirstBatch []bson.D `bson:"firstBatch"`
 		} `bson:"cursor"`
 	}
-	if err := coll.Database().RunCommand(ctx, cmd).Decode(&res); err != nil {
+	if err := coll.Database().RunCommand(sampleCtx, cmd).Decode(&res); err != nil {
 		return nil, err
 	}
 	var fields []string

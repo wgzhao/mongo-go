@@ -365,8 +365,23 @@ func classifyCommand(cmd bson.D) OpCategory {
 			return OpWrite
 		}
 		return OpWrite
-	case "drop", "dropDatabase":
+	case "drop", "dropDatabase", "shutdown", "replSetStepDown", "replSetReconfig":
 		return OpDestructive
+	case "fsync":
+		if lock, ok := commandField(cmd, "lock"); ok && isTruthyInline(lock) {
+			return OpDestructive
+		}
+		return OpWrite
+	case "delete":
+		if deletes, ok := commandField(cmd, "deletes"); ok && hasDestructiveDeleteSpec(deletes) {
+			return OpDestructive
+		}
+		return OpWrite
+	case "update":
+		if updates, ok := commandField(cmd, "updates"); ok && hasDestructiveUpdateSpec(updates) {
+			return OpDestructive
+		}
+		return OpWrite
 	}
 	if readOnlyCommands[name] {
 		return OpRead
@@ -377,9 +392,91 @@ func classifyCommand(cmd bson.D) OpCategory {
 	return OpUnknown
 }
 
+func specDocs(v any) []bson.D {
+	switch s := v.(type) {
+	case bson.A:
+		out := make([]bson.D, 0, len(s))
+		for _, item := range s {
+			if d, ok := asBSONDoc(item); ok {
+				out = append(out, d)
+			}
+		}
+		return out
+	case []any:
+		out := make([]bson.D, 0, len(s))
+		for _, item := range s {
+			if d, ok := asBSONDoc(item); ok {
+				out = append(out, d)
+			}
+		}
+		return out
+	case []bson.D:
+		return s
+	case []bson.M:
+		out := make([]bson.D, 0, len(s))
+		for _, item := range s {
+			out = append(out, mapToDoc(item))
+		}
+		return out
+	}
+	return nil
+}
+
+func asBSONDoc(v any) (bson.D, bool) {
+	switch d := v.(type) {
+	case bson.D:
+		return d, true
+	case bson.M:
+		return mapToDoc(d), true
+	case map[string]any:
+		out := make(bson.D, 0, len(d))
+		for k, val := range d {
+			out = append(out, bson.E{Key: k, Value: val})
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func isEmptyFilterValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	if d, ok := asBSONDoc(v); ok {
+		return len(d) == 0
+	}
+	return false
+}
+
+func hasDestructiveDeleteSpec(v any) bool {
+	for _, spec := range specDocs(v) {
+		q, hasQ := commandField(spec, "q")
+		lim, hasLim := commandField(spec, "limit")
+		if !hasLim {
+			continue
+		}
+		n, ok := numericValue(lim)
+		if ok && n == 0 && (!hasQ || isEmptyFilterValue(q)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDestructiveUpdateSpec(v any) bool {
+	for _, spec := range specDocs(v) {
+		q, hasQ := commandField(spec, "q")
+		multi, hasMulti := commandField(spec, "multi")
+		if hasMulti && isTruthyInline(multi) && (!hasQ || isEmptyFilterValue(q)) {
+			return true
+		}
+	}
+	return false
+}
+
 func mapToDoc(m bson.M) bson.D {
 	doc := make(bson.D, 0, len(m))
-	for _, k := range []string{"explain", "aggregate", "mapReduce", "profile", "drop", "dropDatabase", "dropIndexes", "pipeline", "out"} {
+	for _, k := range []string{"explain", "aggregate", "mapReduce", "profile", "drop", "dropDatabase", "dropIndexes", "shutdown", "replSetStepDown", "replSetReconfig", "fsync", "delete", "update", "pipeline", "out"} {
 		if v, ok := m[k]; ok {
 			doc = append(doc, bson.E{Key: k, Value: v})
 		}
@@ -512,7 +609,8 @@ func maxCategory(a, b OpCategory) OpCategory {
 }
 
 // classifyPipeline recursively scans an aggregation pipeline (including
-// $unionWith sub-pipelines) for $out (destructive) and $merge (write).
+// $unionWith and $facet sub-pipelines) for $out (destructive) and
+// $merge (write).
 func classifyPipeline(p any) OpCategory {
 	cat := OpRead
 	scanStage := func(doc bson.D) {
@@ -523,14 +621,15 @@ func classifyPipeline(p any) OpCategory {
 			case "$merge":
 				cat = maxCategory(cat, OpWrite)
 			case "$unionWith":
-				switch uv := kv.Value.(type) {
-				case bson.D:
-					if sub, ok := commandField(uv, "pipeline"); ok {
+				if subDoc, ok := asBSONDoc(kv.Value); ok {
+					if sub, ok := commandField(subDoc, "pipeline"); ok {
 						cat = maxCategory(cat, classifyPipeline(sub))
 					}
-				case bson.M:
-					if sub, ok := uv["pipeline"]; ok {
-						cat = maxCategory(cat, classifyPipeline(sub))
+				}
+			case "$facet":
+				if facetDoc, ok := asBSONDoc(kv.Value); ok {
+					for _, branch := range facetDoc {
+						cat = maxCategory(cat, classifyPipeline(branch.Value))
 					}
 				}
 			}
@@ -572,6 +671,30 @@ func pipelineHasMerge(p any) bool {
 	// Re-scan specifically for $merge because classifyPipeline returns the max.
 	found := false
 	var scan func(any)
+	scanDoc := func(doc bson.D) {
+		for _, kv := range doc {
+			if found {
+				return
+			}
+			switch kv.Key {
+			case "$merge":
+				found = true
+				return
+			case "$unionWith":
+				if subDoc, ok := asBSONDoc(kv.Value); ok {
+					if sub, ok := commandField(subDoc, "pipeline"); ok {
+						scan(sub)
+					}
+				}
+			case "$facet":
+				if facetDoc, ok := asBSONDoc(kv.Value); ok {
+					for _, branch := range facetDoc {
+						scan(branch.Value)
+					}
+				}
+			}
+		}
+	}
 	scan = func(x any) {
 		if found {
 			return
@@ -585,43 +708,13 @@ func pipelineHasMerge(p any) bool {
 			for _, item := range v {
 				scan(item)
 			}
-		case bson.D:
-			for _, kv := range v {
-				if kv.Key == "$merge" {
-					found = true
-					return
-				}
-				if kv.Key == "$unionWith" {
-					if d, ok := kv.Value.(bson.D); ok {
-						if sub, ok := commandField(d, "pipeline"); ok {
-							scan(sub)
-						}
-					}
-					if m, ok := kv.Value.(bson.M); ok {
-						if sub, ok := m["pipeline"]; ok {
-							scan(sub)
-						}
-					}
-				}
+		case []bson.D:
+			for _, item := range v {
+				scanDoc(item)
 			}
-		case bson.M:
-			for k, val := range v {
-				if k == "$merge" {
-					found = true
-					return
-				}
-				if k == "$unionWith" {
-					if d, ok := val.(bson.D); ok {
-						if sub, ok := commandField(d, "pipeline"); ok {
-							scan(sub)
-						}
-					}
-					if m, ok := val.(bson.M); ok {
-						if sub, ok := m["pipeline"]; ok {
-							scan(sub)
-						}
-					}
-				}
+		default:
+			if doc, ok := asBSONDoc(v); ok {
+				scanDoc(doc)
 			}
 		}
 	}
@@ -715,14 +808,12 @@ func defaultDestructiveWarning(op WriteOp) string {
 	cmdName := ""
 	if op.Kind == OpKindCommand {
 		cmdName = commandName(op.Command)
-		if coll, ok := commandField(op.Command, cmdName); ok && cmdName == "drop" {
-			if s, ok := coll.(string); ok && s != "" {
-				ns = op.DB + "." + s
-			}
-		}
-		if coll, ok := commandField(op.Command, cmdName); ok && cmdName == "dropIndexes" {
-			if s, ok := coll.(string); ok && s != "" {
-				ns = op.DB + "." + s
+		switch cmdName {
+		case "drop", "dropIndexes", "delete", "update":
+			if coll, ok := commandField(op.Command, cmdName); ok {
+				if s, ok := coll.(string); ok && s != "" {
+					ns = op.DB + "." + s
+				}
 			}
 		}
 	}
@@ -748,6 +839,14 @@ func defaultDestructiveWarning(op WriteOp) string {
 		return fmt.Sprintf("this will DROP ALL INDEXES on %q", ns)
 	}
 	switch name {
+	case "shutdown":
+		return "this will SHUT DOWN the MongoDB server"
+	case "replSetStepDown":
+		return "this will STEP DOWN the replica set primary"
+	case "replSetReconfig":
+		return "this will RECONFIGURE the replica set"
+	case "fsync":
+		return "this will LOCK the MongoDB server for writes via fsync"
 	case "findOneAndDelete":
 		return fmt.Sprintf("this will DELETE a document in %q using an empty filter (all documents may match)", ns)
 	case "findOneAndUpdate", "findOneAndReplace":

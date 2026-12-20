@@ -48,10 +48,17 @@ func startInterruptHandler(sigCh <-chan os.Signal, session *client.Session, errO
 			case <-done:
 				return
 			case <-sigCh:
+				var cancelled bool
 				if eng != nil {
 					eng.InterruptWatch()
+					if eng.InterruptJS() {
+						cancelled = true
+					}
 				}
 				if session.CancelActiveOp() {
+					cancelled = true
+				}
+				if cancelled {
 					fmt.Fprintln(errOut, "\nOperation cancelled.")
 				}
 			}
