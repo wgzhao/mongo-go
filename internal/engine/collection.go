@@ -19,6 +19,7 @@ type collectionWrapper struct {
 	eng      *Engine
 	dbName   string
 	collName string
+	gen      uint64
 }
 
 func (e *Engine) newCollectionObject(dbName, collName string) *goja.Object {
@@ -26,6 +27,7 @@ func (e *Engine) newCollectionObject(dbName, collName string) *goja.Object {
 		eng:      e,
 		dbName:   dbName,
 		collName: collName,
+		gen:      e.session.Generation(),
 	}
 	obj := e.vm.NewObject()
 
@@ -74,7 +76,14 @@ func (e *Engine) newCollectionObject(dbName, collName string) *goja.Object {
 	return obj
 }
 
+func (w *collectionWrapper) ensureCurrent() {
+	if w.gen != 0 && w.gen != w.eng.session.Generation() {
+		panic(w.eng.vm.NewGoError(staleConnectionErr()))
+	}
+}
+
 func (w *collectionWrapper) getColl() *mongo.Collection {
+	w.ensureCurrent()
 	if !w.eng.session.Connected() {
 		panic(w.eng.vm.NewGoError(fmt.Errorf("not connected to a MongoDB server (--nodb mode)")))
 	}
@@ -121,6 +130,7 @@ func formatJSCallArgs(vm *goja.Runtime, call goja.FunctionCall) string {
 }
 
 func (w *collectionWrapper) guardOp(method string, call goja.FunctionCall, configure func(*WriteOp)) (GuardDecision, error) {
+	w.ensureCurrent()
 	op := WriteOp{
 		Kind:       OpKindJS,
 		Name:       method,
@@ -204,6 +214,7 @@ func (w *collectionWrapper) getFullName() string { return w.dbName + "." + w.col
 
 func (w *collectionWrapper) find(call goja.FunctionCall) goja.Value {
 	vm := w.eng.vm
+	w.ensureCurrent()
 	var (
 		filter bson.D
 		proj   bson.D
@@ -1407,6 +1418,7 @@ func (w *collectionWrapper) initializeUnorderedBulkOp(call goja.FunctionCall) go
 }
 
 func (w *collectionWrapper) newBulkBuilder(ordered bool) *bulkBuilder {
+	w.ensureCurrent()
 	return &bulkBuilder{w: w, ordered: ordered}
 }
 

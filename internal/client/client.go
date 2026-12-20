@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -25,6 +26,17 @@ type ServerInfo struct {
 	Role           string // "primary", "secondary", "mongos", "direct", ""
 }
 
+// ConnectionInfo holds display-safe metadata for the active connection.
+// RedactedURI and passwords are always safe to print: the password is never
+// stored here in plaintext.
+type ConnectionInfo struct {
+	Scheme      string
+	Host        string
+	Username    string
+	HasPassword bool
+	RedactedURI string
+}
+
 type Session struct {
 	mu            sync.RWMutex
 	client        *mongo.Client
@@ -33,13 +45,64 @@ type Session struct {
 	serverInfo    ServerInfo
 	activeCancels map[uint64]context.CancelFunc
 	nextCancelID  uint64
+	generation    uint64
+	info          ConnectionInfo
+}
+
+// NewSession wraps an existing driver client using the parsed options for the
+// current database, timeout, and redacted connection summary. It is used for
+// runtime reconnects and tests; it does not ping the server.
+func NewSession(mc *mongo.Client, opts *config.Options) *Session {
+	if opts == nil {
+		opts = &config.Options{}
+	}
+	s := &Session{
+		client:     mc,
+		currentDB:  opts.Database,
+		timeout:    opts.Timeout,
+		generation: 1,
+		info:       buildConnectionInfo(opts),
+	}
+	if s.currentDB == "" {
+		s.currentDB = "test"
+	}
+	if opts.NoDB {
+		s.client = nil
+		s.info = ConnectionInfo{}
+	}
+	return s
+}
+
+func buildConnectionInfo(opts *config.Options) ConnectionInfo {
+	if opts == nil || opts.URI == "" {
+		return ConnectionInfo{}
+	}
+	info := ConnectionInfo{
+		RedactedURI: config.RedactURI(opts.URI),
+		HasPassword: opts.Password != "" || config.URIHasPassword(opts.URI),
+		Username:    opts.Username,
+	}
+	u, err := url.Parse(opts.URI)
+	if err != nil {
+		return info
+	}
+	info.Scheme = u.Scheme
+	info.Host = u.Host
+	if info.Username == "" {
+		info.Username = config.URIUsername(opts.URI)
+	}
+	if info.Scheme == "mongodb" && info.Host != "" && !strings.Contains(info.Host, ",") && u.Port() == "" {
+		info.Host = net.JoinHostPort(u.Hostname(), "27017")
+	}
+	return info
 }
 
 func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 	if opts.NoDB {
 		return &Session{
-			currentDB: opts.Database,
-			timeout:   opts.Timeout,
+			currentDB:  opts.Database,
+			timeout:    opts.Timeout,
+			generation: 1,
 		}, nil
 	}
 
@@ -62,14 +125,7 @@ func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 		}
 	}
 
-	s := &Session{
-		client:    mc,
-		currentDB: opts.Database,
-		timeout:   opts.Timeout,
-	}
-	if s.currentDB == "" {
-		s.currentDB = "test"
-	}
+	s := NewSession(mc, opts)
 	s.discoverServerInfo(pingCtx)
 	return s, nil
 }
@@ -235,11 +291,92 @@ func (s *Session) discoverServerInfo(ctx context.Context) {
 	}
 }
 
-func (s *Session) Client() *mongo.Client                 { return s.client }
-func (s *Session) Connected() bool                       { return s.client != nil }
-func (s *Session) ServerInfo() ServerInfo                { return s.serverInfo }
-func (s *Session) Database() *mongo.Database             { return s.client.Database(s.CurrentDB()) }
-func (s *Session) SiblingDB(name string) *mongo.Database { return s.client.Database(name) }
+func (s *Session) Client() *mongo.Client {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.client
+}
+
+func (s *Session) Connected() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.client != nil
+}
+
+func (s *Session) ServerInfo() ServerInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.serverInfo
+}
+
+func (s *Session) ConnectionInfo() ConnectionInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.info
+}
+
+func (s *Session) Generation() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.generation
+}
+
+// Adopt atomically replaces this session's live connection, current database,
+// server info, timeout, and display metadata with next's state. It increments
+// this session's generation (invalidating old handles/cursors) and returns the
+// previous driver client so the caller can disconnect it after closing cursors.
+// The source session is emptied so it cannot disconnect the adopted client.
+func (s *Session) Adopt(next *Session) *mongo.Client {
+	if next == nil || next == s {
+		return nil
+	}
+	next.mu.Lock()
+	nc := next.client
+	ndb := next.currentDB
+	ntimeout := next.timeout
+	ninfo := next.serverInfo
+	nconn := next.info
+	next.client = nil
+	next.mu.Unlock()
+
+	s.mu.Lock()
+	old := s.client
+	s.client = nc
+	s.currentDB = ndb
+	s.timeout = ntimeout
+	s.serverInfo = ninfo
+	s.info = nconn
+	if s.currentDB == "" {
+		s.currentDB = "test"
+	}
+	s.generation++
+	if s.generation == 0 {
+		s.generation = 1
+	}
+	s.mu.Unlock()
+	return old
+}
+
+func (s *Session) Database() *mongo.Database {
+	s.mu.RLock()
+	mc := s.client
+	db := s.currentDB
+	s.mu.RUnlock()
+	if mc == nil {
+		return nil
+	}
+	return mc.Database(db)
+}
+
+func (s *Session) SiblingDB(name string) *mongo.Database {
+	s.mu.RLock()
+	mc := s.client
+	s.mu.RUnlock()
+	if mc == nil {
+		return nil
+	}
+	return mc.Database(name)
+}
 
 func (s *Session) CurrentDB() string {
 	s.mu.RLock()
@@ -254,10 +391,13 @@ func (s *Session) UseDB(name string) {
 }
 
 func (s *Session) Timeout() time.Duration {
-	if s.timeout <= 0 {
+	s.mu.RLock()
+	timeout := s.timeout
+	s.mu.RUnlock()
+	if timeout <= 0 {
 		return 30 * time.Second
 	}
-	return s.timeout
+	return timeout
 }
 
 // OpContext returns a cancellable context registered as an active operation,
@@ -309,11 +449,14 @@ func (s *Session) CancelActiveOp() bool {
 }
 
 func (s *Session) Prompt() string {
-	if !s.Connected() {
+	s.mu.RLock()
+	connected := s.client != nil
+	db := s.currentDB
+	info := s.serverInfo
+	s.mu.RUnlock()
+	if !connected {
 		return "> "
 	}
-	db := s.CurrentDB()
-	info := s.serverInfo
 	if info.ReplicaSetName != "" {
 		if info.Role != "" {
 			return fmt.Sprintf("%s [%s] %s> ", info.ReplicaSetName, info.Role, db)
@@ -327,10 +470,13 @@ func (s *Session) Prompt() string {
 }
 
 func (s *Session) Close(ctx context.Context) error {
-	if s.client == nil {
+	s.mu.RLock()
+	mc := s.client
+	s.mu.RUnlock()
+	if mc == nil {
 		return nil
 	}
-	return s.client.Disconnect(ctx)
+	return mc.Disconnect(ctx)
 }
 
 func redactConnectError(err error) error {

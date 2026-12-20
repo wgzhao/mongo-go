@@ -34,7 +34,7 @@ var (
 		"show users", "show roles", "show profile", "show log",
 		"use ", "help", "it", "cls", "exit", "quit",
 		"\\format table", "\\format json", "\\format csv", "\\format tsv", "\\format markdown", "\\format vertical",
-		"\\limit ", "\\timing", "\\out ", "\\pset ", "\\pset pager ", "\\sql", "\\d ", "\\watch ", "\\?",
+		"\\limit ", "\\timing", "\\out ", "\\pset ", "\\pset pager ", "\\sql", "\\d ", "\\watch ", "\\connect ", "\\?",
 		"db.", "rs.", "sh.",
 	}
 	sqlTopCommands = []string{

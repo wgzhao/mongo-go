@@ -41,13 +41,14 @@
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
 - **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE` 及 `EXPLAIN`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
-  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`。
+  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`，以及运行时切换连接 `\connect [<mongodb-uri>]`。
   - BSON 构造函数：`ObjectId()`（同时支持 `new ObjectId()` 与静态 `ObjectId.isValid()`）、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - `mongosh` 兼容辅助 API：`ObjectId.isValid(value)` 严格按 bson 语义判断且永不抛异常；`db.getMongo()` 提供 `getDB(name)` 与 `getDBNames()`；`EJSON.stringify` / `EJSON.parse` 支持 `ObjectId`、`Date`、`Decimal128`、`Long` 等驱动常用类型的 relaxed/canonical 往返。完整支持清单、不支持入口与替代写法见 [mongosh 兼容性差异说明](docs/mongosh-compat.md)。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **交互式分页器（`PAGER` / `\pset pager`）**：REPL 中的长输出或宽表通过 `PAGER`（默认 `less -SR`，支持带参数如 `less -S`）或 `\pset pager on|off|always|default|<命令>` 分页展示。仅在 TTY 交互模式下默认启用；管道/重定向/脚本/`--eval`/`-f`/非交互 stdin 自动禁用；不影响 `\out` 文件导出（纯数据）；pager 启动失败或异常退出会回退直出不丢数据；用 `q` 退出 pager 后会话状态保持。
 - **实时查询监控（`\watch [interval] [count]`）**：按固定间隔重放上一条只读查询，`interval` 为秒（默认 2，支持 0.5 等小数，必须大于 0），`count` 为正整数。交互 TTY 每轮清屏并打印头部；非 TTY 不清屏、每轮输出一行头部加结果且必须显式给出 `count`。仅重放 SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`、`EXPLAIN`；写操作、DDL、`$out`/`$merge` 一律拒绝。Ctrl-C 中断返回提示符，`\format`/`\limit`/`\timing` 每轮生效，`\out` 激活期间拒绝使用。
+- **运行时切换连接（`\connect [<mongodb-uri>]`）**：使用 `\connect mongodb://...` 或 `mongodb+srv://...` 运行时切换连接/数据库（复用启动 URI 解析，URI 内认证/TLS 选项照常生效；不接受 profile/别名）。无参数打印脱敏连接摘要。新连接先 ping 校验再原子替换；失败或 Ctrl-C 保持旧连接、当前库、变量与设置不变。`\out` 激活时拒绝；成功后清空 `\watch` 上一条查询记录，旧游标/句柄调用给出明确“连接已切换/已关闭”错误；`--readonly`/`--dry-run` 等安全开关跨切换持续生效，`--nodb` 后可直接 `\connect` 接入真实连接。
 - **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、`--shell`（执行初始化脚本/eval 后在同一连接与上下文中进入 REPL）、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
 - **统一写保护（`WriteGuard`）**：会话级唯一判定点将全部 JS/SQL/原始命令归类为只读、写入、破坏性、未知；支持 `--readonly`（拦截全部写入）、`--dry-run`（仅在 stderr 预览写入及 SQL `(matched: N)` 估算，不执行）与 `--yes` / `-y`（非交互模式确认破坏性操作）；交互式 REPL 对破坏性操作弹出确认。完整退出码 `0/1/2/3/4`。
 - **字段画像与索引查看**：`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` 基于有界采样展示字段类型、出现率与示例（默认采样 100，范围 1-10000；估算总数显示为 `~M`，并标注 `(full scan)`、`(partial scan)` 或 `(random sample)`）；`SHOW INDEXES [FROM|ON] <coll>` 输出列类型一致的索引表。不存在的集合返回 `Collection "<db>.<coll>" not found.` 且退出码为 1。
@@ -330,6 +331,25 @@ SELECT name, active FROM users WHERE active = true;
 - **格式与限制**：`\format`（`table`/`json`/`csv`/`tsv`/`markdown`/`vertical`）、`\limit`、`\timing` 每轮生效。`\format json` 模式下每轮结果前都有独立的一行 `[watch] ...` 头部，多轮输出由该头部行分隔，**不会**合并为一个 JSON 数组。
 - **`\out` 与分页器**：`\out` 激活期间拒绝 `\watch`，请先用 `\out` 关闭导出。TTY 下每轮按当前 `PAGER`/`\pset pager` 设置分页：在分页器里按 `q` 只跳过本轮显示、循环继续；Ctrl-C 退出循环。非 TTY 照既有规则禁用分页，`\pset pager off` 时直接输出。
 
+### 运行时切换连接（`\connect [<mongodb-uri>]`）
+
+`\connect <mongodb-uri>` 可在不退出 Shell 的情况下运行时切换连接。仅接受 `mongodb://` 与 `mongodb+srv://` URI，并复用启动时同一套 URI 解析入口（URI 中的 `authSource`、`authMechanism`、`tls`/`tlsCAFile`、`directConnection`、`readPreference`、超时等选项照常生效）。`\connect` 不支持 profile/别名；如需 profile 请在启动时使用 `--profile`。CLI 的进程级超时与 TLS 文件/放宽校验参数仅在 URI 未显式指定 `tls`/`ssl` 时继承；URI 显式指定 `tls`/`ssl` 时所有 TLS 选项以 URI 为准（例如 `?tls=false` 会清空继承的 CA/证书/放宽校验配置，避免被启动期参数重新强制开启 TLS）。凭据始终来自 URI 并直接交给驱动，不经过 shell。
+
+```sql
+\connect mongodb://localhost:27017/shop
+\connect mongodb://alice:secret@db.example.com:27017/shop?authSource=admin
+\connect mongodb+srv://cluster.example.net/shop
+\connect                 -- 打印当前连接摘要（密码脱敏），不建立新连接
+```
+
+- **无参数摘要**：`\connect` 打印当前 scheme、host:port、库名、用户名、脱敏后的密码（`***`）及脱敏 URI，**不会**新建连接或改变当前库。
+- **默认库规则**：URI 未指定库时按启动规则落默认库 `test`，绝不继承旧连接的库名；URI 带 `/<db>` 时切换到该库。允许 `\connect` 当前同一 URI，会按相同规则幂等重连并执行同样的连接级清理。
+- **原子切换与失败处理**：先建立新连接并完成 ping（受 `--connect-timeout` / 驱动选主超时约束），成功后才替换会话并关闭旧连接。任何失败（URI 非法、认证失败、超时、DNS 等）都保持旧连接、当前库、JS 变量以及 `\format`/`\limit`/`\timing`/`\pset` 设置原样不变；错误输出到 stderr 并回到提示符。脚本、`--eval`、`--shell` 初始化中失败会以非零码退出并中止后续语句。连接过程中 Ctrl-C 只取消本次切换，旧连接保持可用，不会出现“旧连接已关、新连接未就绪”的半切换状态。
+- **`\out` 保护**：`\out` 激活期间拒绝 `\connect`（与 `\watch` 一致），请先用 `\out` 关闭导出。
+- **连接级状态重置范围**：切换成功后清空“上一条查询”记录（避免 `\watch` 把旧连接上的查询重放到新库），关闭旧连接上的游标；旧游标及旧 `db.getMongo()` / `db` / collection 句柄再次调用会抛出明确的 `connection switched/closed (连接已切换/已关闭)` 错误，而不是挂起或返回脏数据。普通 JS 变量按值保留，`\limit`/`\timing`/`\format`/`\pset` 等客户端偏好保留。切换成功后 REPL 提示符同步更新连接/库信息。
+- **安全开关绑定进程**：`--readonly`、`--dry-run`、`--yes` 等进程级安全策略跨 `\connect` 持续生效（切换后写操作仍被 `--readonly` 拒绝、`--dry-run` 仍只预览）；`--nodb` 启动后可用 `\connect <uri>` 接入真实连接，接入后行为与正常连接一致。切换安全模式必须重启进程。
+- **凭据脱敏与历史策略**：密码不会出现在 stdout、stderr、错误信息、连接摘要或提示符中。包含凭证的 `\connect` 命令在 REPL 历史中**脱敏保存**（例如 `mongodb://user:***@host/db`），启动时也会按同样规则清理已有历史中的凭据。
+
 ## 常用命令行参数
 
 | 参数 | 说明 | 默认值 |
@@ -398,7 +418,7 @@ Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 
 
 ## 帮助与错误引导
 
-- `help()` 输出总览；`help("<topic>")`（不区分大小写，也支持 `help <topic>`）输出对应主题的简明说明与示例，支持 `sql`、`find`、`format`、`crud`、`index`、`describe`、`cluster`、`shell`、`pset`。未知主题在 stderr 输出 `Error: unknown help topic "<topic>"` 及稳定排序的可用主题列表（非交互退出码 `1`，REPL 回到提示符继续）。
+- `help()` 输出总览；`help("<topic>")`（不区分大小写，也支持 `help <topic>`）输出对应主题的简明说明与示例，支持 `sql`、`find`、`format`、`crud`、`index`、`describe`、`cluster`、`connect`、`shell`、`pset`。未知主题在 stderr 输出 `Error: unknown help topic "<topic>"` 及稳定排序的可用主题列表（非交互退出码 `1`，REPL 回到提示符继续）。
 - SQL 词法/语法错误统一输出 `Error: SQL syntax error at line L, column C: ...`，附带 `near:` 片段与 `hint:` 修复建议（包含关键字拼写纠错，如 `FORM → FROM`）。`-f` 文件与 stdin 使用整个文件/流的绝对行列号（多语句切分后叠加每条语句起始偏移），`--eval` 与 REPL 从当前字符串/语句块的 `1:1` 起算。
 - 未知 JS 方法会给出拼写纠错候选（如 `Did you mean findOne?`）、对暂不支持的高频 `mongosh` API（change stream/watch、session/事务、GridFS、Node.js 运行时全局对象、`rs.*`/`sh.*` 管理操作）明确提示“暂不支持”及替代方案，或给出候选方法与 `db.runCommand(...)` 提示。调用已知不支持的 mongosh 专属入口时，统一在 stderr 输出一句可操作提示并指向 [docs/mongosh-compat.md](docs/mongosh-compat.md)，非交互脚本仍按非零退出码失败，stdout 保持纯数据。`db.users.x = 1`、`typeof db.users.nonExistent` 等自定义属性保持正常 JS 语义。
 

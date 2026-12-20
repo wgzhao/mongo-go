@@ -36,16 +36,32 @@ type dbDynamic struct {
 	eng     *Engine
 	dbName  string
 	methods map[string]goja.Value
+	gen     uint64 // 0 for the global root db object (always current connection)
 }
 
 func (e *Engine) newDBObject(fixedDB string) *goja.Object {
+	return e.newDBObjectAt(fixedDB, e.session.Generation())
+}
+
+func (e *Engine) newGlobalDBObject() *goja.Object {
+	return e.newDBObjectAt("", 0)
+}
+
+func (e *Engine) newDBObjectAt(fixedDB string, gen uint64) *goja.Object {
 	d := &dbDynamic{
 		eng:     e,
 		dbName:  fixedDB,
 		methods: make(map[string]goja.Value),
+		gen:     gen,
 	}
 	d.initMethods()
 	return e.vm.NewDynamicObject(d)
+}
+
+func (d *dbDynamic) requireCurrent() {
+	if d.gen != 0 && d.gen != d.eng.session.Generation() {
+		panic(d.eng.vm.NewGoError(staleConnectionErr()))
+	}
 }
 
 func extractDB(v goja.Value) *dbDynamic {
@@ -73,6 +89,7 @@ func (d *dbDynamic) initMethods() {
 	e := d.eng
 
 	requireConn := func() {
+		d.requireCurrent()
 		if !e.session.Connected() {
 			panic(vm.NewGoError(fmt.Errorf("not connected to a MongoDB server (--nodb mode)")))
 		}
@@ -453,11 +470,15 @@ func (d *dbDynamic) initMethods() {
 
 func (d *dbDynamic) Get(key string) goja.Value {
 	if fn, ok := d.methods[key]; ok {
+		if key != dbMarkerKey {
+			d.requireCurrent()
+		}
 		return fn
 	}
 	if ignoredDBDynamicKeys[key] {
 		return nil
 	}
+	d.requireCurrent()
 	return d.eng.getCollectionObject(d.activeName(), key)
 }
 func (d *dbDynamic) Set(key string, val goja.Value) bool { d.methods[key] = val; return true }

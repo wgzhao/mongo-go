@@ -193,8 +193,8 @@ func highlightLine(line []rune, state highlightState) []rune {
 			continue
 		}
 
-		// JS line comment: // ...
-		if !st.inSQL && r == '/' && i+1 < n && line[i+1] == '/' {
+		// JS line comment: // ... (but not the "://" scheme separator in a URI).
+		if !st.inSQL && r == '/' && i+1 < n && line[i+1] == '/' && (i == 0 || line[i-1] != ':') {
 			out = appendColored(out, ansiDimRunes, line[i:])
 			break
 		}

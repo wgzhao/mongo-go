@@ -17,6 +17,9 @@ func TestRecordHistoryRedactsBeforeSaving(t *testing.T) {
 		`db.getSiblingDB("admin").auth("root","Secret!")`,
 		`connect("mongodb://u:p@h/db").auth("u","p")`,
 		`connect("mongodb://alice:Secret123@db1:27017/shop")`,
+		`\connect mongodb://alice:Secret123@db1:27017/shop`,
+		`\connect "mongodb://bob:Hunter2@db2:27018/app?authSource=admin"`,
+		`\connect`,
 		`db.users.find()`,
 	} {
 		if err := recordHistory(saver, line); err != nil {
@@ -29,6 +32,9 @@ func TestRecordHistoryRedactsBeforeSaving(t *testing.T) {
 		`db.getSiblingDB("admin").auth("root","***")`,
 		`connect("mongodb://u:***@h/db").auth("u","***")`,
 		`connect("mongodb://alice:***@db1:27017/shop")`,
+		`\connect mongodb://alice:***@db1:27017/shop`,
+		`\connect "mongodb://bob:***@db2:27018/app?authSource=admin"`,
+		`\connect`,
 		`db.users.find()`,
 	}
 	if len(saved) != len(want) {

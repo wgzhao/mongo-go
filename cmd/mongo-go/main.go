@@ -126,6 +126,33 @@ Pager (PAGER / \pset pager):
   pager with q preserves shell variables, current database, and session settings.
   Pager launch failures fall back to direct output without losing data.
 
+Runtime Connect (\connect [<mongodb-uri>]):
+  \connect <mongodb-uri>
+               Reconnect live at runtime. Only mongodb:// and mongodb+srv:// URIs
+               are accepted, parsed by the same startup URI parser (URI auth/TLS/
+               directConnection/readPreference options apply; profiles/aliases are
+               not accepted by \connect). A URI without a database selects test
+               (never inherits the old database); same-URI reconnect is idempotent.
+               The new connection is pinged before swapping; any failure (invalid
+               URI/auth/timeout/DNS) or Ctrl-C keeps the old connection, database,
+               variables, and \format/\limit/\timing/\pset settings unchanged.
+               Errors go to stderr and return to the REPL prompt; scripts/--eval/
+               --shell init abort with non-zero exit and stop later statements.
+  \connect    With no argument prints the current connection summary (scheme,
+               host:port, database, username; password masked) without connecting.
+               Refused while \out is active (close the export first).
+               On success the previous-query record for \watch is cleared, old
+               cursors and db.getMongo()/db/collection handles are invalidated with
+               an explicit "connection switched/closed (连接已切换/已关闭)" error,
+               the old connection is closed, JS variables are kept by value, and
+               \limit/\timing/\format/\pset preferences are preserved.
+               --readonly/--dry-run/--yes remain bound to the process across \connect
+               (writes stay blocked/previewed); --nodb can \connect to a real server;
+               changing safety mode requires restarting the process. Passwords are
+               masked in all output/errors/summary/prompt; \connect URIs are saved
+               to history redacted (user:***@host); passwords go directly to the
+               driver without a shell.
+
 Watch (\watch [interval] [count]):
   \watch [interval] [count]
                Re-run the previous read-only query every interval seconds (default 2;
@@ -211,7 +238,7 @@ Known boundaries:
 
 Interactive help:
   help() / help("<topic>")     Show overview or topic help
-  Topics: sql, find, format, crud, index, describe, cluster, shell, pset, watch`)
+  Topics: sql, find, format, crud, index, describe, cluster, connect, shell, pset, watch`)
 		return 0
 	}
 
@@ -258,6 +285,13 @@ Interactive help:
 	eng.SetErrOut(os.Stderr)
 	eng.SetPager(output.NewPager(os.LookupEnv, stdoutTTY))
 	eng.SetStdoutTTY(stdoutTTY)
+	eng.SetConnectBase(opts)
+	eng.SetConnector(func(ctx context.Context, connectOpts *config.Options) (*client.Session, error) {
+		if err := resolveAuth(connectOpts, os.Getenv, promptPassword, isTerminal(os.Stdin)); err != nil {
+			return nil, err
+		}
+		return client.Connect(ctx, connectOpts)
+	})
 
 	printBanner := func() {
 		if opts.Quiet {
@@ -305,6 +339,7 @@ func runSessionIO(
 	hasInit := len(opts.Eval) > 0 || len(opts.Files) > 0
 
 	eng.SetErrOut(stderr)
+	eng.SetConnectBase(opts)
 	eng.SetSafetyPolicy(engine.SafetyPolicy{
 		ReadOnly: opts.ReadOnly,
 		DryRun:   opts.DryRun,

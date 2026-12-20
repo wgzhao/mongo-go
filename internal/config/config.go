@@ -697,3 +697,81 @@ func (o *Options) NeedsPassword() bool {
 	}
 	return false
 }
+
+// ParseConnectURI parses a runtime \connect <mongodb-uri> argument through the
+// same URI parsing path used at startup. Only mongodb:// and mongodb+srv://
+// URIs are accepted; profiles/aliases and bare host/db forms are rejected.
+// Unless the URI names a database, the default database is "test" (never the
+// previous session's database). Process-level connection preferences from base
+// (timeouts and TLS flags) are inherited only when the URI does not explicitly
+// specify tls/ssl; an explicit URI tls/ssl setting is authoritative for all TLS
+// helper fields. Credentials and connection identity come exclusively from the URI.
+func ParseConnectURI(raw string, base *Options) (*Options, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf(`\connect requires a MongoDB URI (usage: \connect <mongodb-uri>)`)
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return nil, fmt.Errorf(`invalid \connect URI: expected a single MongoDB URI without whitespace (usage: \connect <mongodb-uri>)`)
+	}
+	if !strings.HasPrefix(trimmed, "mongodb://") && !strings.HasPrefix(trimmed, "mongodb+srv://") {
+		return nil, fmt.Errorf(`invalid \connect URI: only mongodb:// and mongodb+srv:// URIs are supported (connection profiles/aliases are not available in \connect)`)
+	}
+
+	opts, _, err := Parse([]string{trimmed})
+	if err != nil {
+		return nil, fmt.Errorf("invalid \\connect URI: %s", RedactText(err.Error()))
+	}
+	if opts.URI == "" {
+		return nil, fmt.Errorf(`invalid \connect URI: only mongodb:// and mongodb+srv:// URIs are supported`)
+	}
+	if opts.Database == "" {
+		opts.Database = "test"
+	}
+
+	if base != nil {
+		opts.Timeout = base.Timeout
+		opts.ConnTimeout = base.ConnTimeout
+		opts.SlowQuery = base.SlowQuery
+
+		u, uerr := url.Parse(trimmed)
+		if uerr == nil {
+			q := u.Query()
+			if queryHasKeyFold(q, "tls") || queryHasKeyFold(q, "ssl") {
+				// An explicit URI tls/ssl switch is authoritative for all TLS
+				// settings: clear inherited CLI TLS helpers so a residual
+				// tlsCAFile/cert/allow-invalid flag cannot force TLS back on
+				// (for example ?tls=false overriding --tls --tlsCAFile).
+				opts.TLS = false
+				opts.TLSCAFile = ""
+				opts.TLSCertKeyFile = ""
+				opts.TLSAllowInvalidCerts = false
+				opts.TLSAllowInvalidHostnames = false
+			} else {
+				opts.TLS = base.TLS
+				if !queryHasKeyFold(q, "tlsCAFile") {
+					opts.TLSCAFile = base.TLSCAFile
+				}
+				if !queryHasKeyFold(q, "tlsCertificateKeyFile") {
+					opts.TLSCertKeyFile = base.TLSCertKeyFile
+				}
+				if !queryHasKeyFold(q, "tlsAllowInvalidCertificates") {
+					opts.TLSAllowInvalidCerts = base.TLSAllowInvalidCerts
+				}
+				if !queryHasKeyFold(q, "tlsAllowInvalidHostnames") {
+					opts.TLSAllowInvalidHostnames = base.TLSAllowInvalidHostnames
+				}
+			}
+		}
+	}
+	return opts, nil
+}
+
+func queryHasKeyFold(q url.Values, key string) bool {
+	for k := range q {
+		if strings.EqualFold(k, key) {
+			return true
+		}
+	}
+	return false
+}

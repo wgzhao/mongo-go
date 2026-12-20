@@ -168,6 +168,7 @@ func TestCleanHistoryFileAtomicRedaction(t *testing.T) {
 	content := strings.Join([]string{
 		`db.users.find()`,
 		`connect("mongodb://alice:Secret123@db1:27017/shop")`,
+		`\connect mongodb://alice:Secret123@db1:27017/shop`,
 		`db.auth("u","p@ss")`,
 		`db.auth('u', 'p@ss')`,
 		`db.getSiblingDB("admin").auth("root","Secret!")`,
@@ -197,6 +198,7 @@ func TestCleanHistoryFileAtomicRedaction(t *testing.T) {
 	want := strings.Join([]string{
 		`db.users.find()`,
 		`connect("mongodb://alice:***@db1:27017/shop")`,
+		`\connect mongodb://alice:***@db1:27017/shop`,
 		`db.auth("u","***")`,
 		`db.auth('u', '***')`,
 		`db.getSiblingDB("admin").auth("root","***")`,

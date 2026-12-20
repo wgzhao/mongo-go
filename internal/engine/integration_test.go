@@ -43,6 +43,7 @@ func setupIntegrationEngine(t *testing.T) (*client.Session, *Engine, *bytes.Buff
 
 	var buf bytes.Buffer
 	eng := New(sess, output.New(&buf, "", false))
+	eng.SetConnectBase(opts)
 
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)

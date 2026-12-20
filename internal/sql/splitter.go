@@ -225,6 +225,17 @@ func scanStatements(code string, sqlOnly bool) ScanResult {
 	return res
 }
 
+func isShellConnectPrefix(prefix []rune) bool {
+	seg := strings.TrimSpace(string(prefix))
+	if len(seg) < len(`\connect`) || !strings.EqualFold(seg[:len(`\connect`)], `\connect`) {
+		return false
+	}
+	if len(seg) == len(`\connect`) {
+		return true
+	}
+	return unicode.IsSpace(rune(seg[len(`\connect`)]))
+}
+
 func scanStatementsFull(code string, sqlOnly bool) (ScanResult, []StatementSpan) {
 	var (
 		stmts                 []string
@@ -395,11 +406,25 @@ func scanStatementsFull(code string, sqlOnly bool) (ScanResult, []StatementSpan)
 		}
 
 		if !sqlOnly && r == '/' && next == '/' {
+			// Do not treat the "://" scheme separator or "//" inside a \connect
+			// URI as a JS line comment.
+			if i > 0 && runes[i-1] == ':' || isShellConnectPrefix(runes[start:i]) {
+				canStartRegex = false
+				afterDot = false
+				i++
+				continue
+			}
 			inLineComment = true
 			i++
 			continue
 		}
 		if r == '/' && next == '*' {
+			if !sqlOnly && isShellConnectPrefix(runes[start:i]) {
+				canStartRegex = false
+				afterDot = false
+				i++
+				continue
+			}
 			inBlockComment = true
 			i++
 			continue

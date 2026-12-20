@@ -111,7 +111,7 @@ EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}', { relaxed: false }); 
 
 ### 4. 其他已支持入口与辅助函数
 
-- Shell 命令：`show dbs/collections/indexes/users/roles/profile/log`、`use`、`it`、`cls`、`help`、`\?`、`exit`/`quit`、`\format`、`\limit`、`\timing`、`\out`/`\o`、`\pset pager`、`\watch [interval] [count]`（按间隔重放上一条只读查询；非 TTY 需显式 `count`，`\out` 激活时拒绝）、`DESCRIBE`/`DESC`/`\d`、`SHOW INDEXES`。
+- Shell 命令：`show dbs/collections/indexes/users/roles/profile/log`、`use`、`it`、`cls`、`help`、`\?`、`exit`/`quit`、`\format`、`\limit`、`\timing`、`\out`/`\o`、`\pset pager`、`\watch [interval] [count]`（按间隔重放上一条只读查询；非 TTY 需显式 `count`，`\out` 激活时拒绝）、`\connect [<mongodb-uri>]`（运行时切换连接/数据库；仅支持 `mongodb://`/`mongodb+srv://` URI，复用启动 URI 解析；失败或 Ctrl-C 保留旧连接；`\out` 激活时拒绝；成功后清空上一条查询并让旧游标/旧句柄报“连接已切换/已关闭”；`--readonly`/`--dry-run` 跨切换生效；`--nodb` 后可接入真实连接；含密码 URI 在历史中脱敏为 `user:***@host`）、`DESCRIBE`/`DESC`/`\d`、`SHOW INDEXES`。
 - BSON 辅助函数：`ObjectId`（含 `ObjectId.isValid`）、`ISODate`、`NumberInt`、`NumberLong`/`Long`、`NumberDecimal`/`Decimal128`、`UUID`、`BinData`、`Timestamp`、`EJSON`。
 - 本地辅助函数：`print`、`printjson`、`sleep`、`load("script.js")`、`pwd`、`ls`、`cat`、`version`。
 - `db.*`：`getName`、`getMongo`、`getSiblingDB`、`getCollection`、`getCollectionNames`、`getCollectionInfos`、`createCollection`、`createView`、`dropDatabase`、`runCommand`、`adminCommand`、`stats`、`version`、`serverStatus`、`hostInfo`、`hello`、`currentOp`、`killOp`、`getProfilingStatus`、`setProfilingLevel`、`getUsers`、`createUser`、`dropUser`。
@@ -128,7 +128,7 @@ EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}', { relaxed: false }); 
 | 会话与事务：`startSession()`、`startTransaction()`、`commitTransaction()`、`abortTransaction()`、`endSession()`、`withTransaction()`，以及 `Mongo.startSession()` | 每次操作直接执行；使用 `db.runCommand(...)` 执行所需命令 |
 | 变更流：`db.collection.watch()`、`db.watch()`、`Mongo.watch()` | 改用 `db.runCommand(...)` 或轮询集合 |
 | GridFS：`GridFSBucket`、`GridFS`、`GridFSFile` | 直接操作 `fs.files` 与 `fs.chunks` 集合，或使用 `db.runCommand(...)` |
-| 交互式连接的 Node 驱动入口：`connect()`、`new Mongo(...)`、`MongoConnection` | 启动 `mongo-go` 时通过连接 URI、`--host/--port` 等命令行参数连接；shell 内使用 `db.getMongo()` |
+| 交互式连接的 Node 驱动入口：`connect()`、`new Mongo(...)`、`MongoConnection` | Shell 内切换连接使用 Shell 命令 `\connect <mongodb-uri>`（仅 `mongodb://`/`mongodb+srv://`，不支持 profile/别名；无参数打印脱敏连接摘要）；也可在启动时通过连接 URI、`--host/--port` 等命令行参数连接；当前连接句柄使用 `db.getMongo()` |
 | Node.js 运行时 API：`require()`、`process`、`Buffer`、`fs`、`setTimeout`、`setInterval`、`clearTimeout`、`clearInterval` | 脚本用 `load("script.js")`；本地文件用 `ls()`/`cat()`；延迟用 `sleep(ms)`；二进制用 `BinData`/`UUID` |
 | 分片管理：`sh.addShard`、`sh.removeShard`、`sh.enableSharding`、`sh.shardCollection`、`sh.split`/`splitAt`、`sh.moveChunk`、`sh.balancerStart`/`balancerStop`、`sh.getShardMap` | 仅支持 `sh.status()`、`sh.getBalancerState()`、`sh.isBalancerRunning()`；其他操作使用 `db.runCommand(...)`（如 `addShard`、`enableSharding`、`shardCollection` 等） |
 | 副本集管理：`rs.initiate`、`rs.reconfig`、`rs.add`、`rs.remove`、`rs.addArb`、`rs.stepDown`、`rs.freeze`/`unfreeze`、`rs.syncFrom`、`rs.secondaryOk` | 仅支持 `rs.status()`、`rs.conf()`、`rs.hello()`、`rs.isMaster()`；其他运维操作使用 `db.runCommand(...)`（如 `replSetInitiate`、`replSetReconfig`、`replSetStepDown`） |
@@ -140,7 +140,7 @@ EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}', { relaxed: false }); 
 不支持特性统一输出到 stderr，非交互入口退出码为 `1`（写保护拒绝仍为 `3`）：
 
 ```text
-Error: TypeError: connect is not supported yet (暂不支持); interactive connect() is not available; pass a connection URI or --host/--port when starting mongo-go; see docs/mongosh-compat.md for supported alternatives
+Error: TypeError: connect is not supported yet (暂不支持); interactive connect() is not available; use the shell command \connect <mongodb-uri> (or pass a connection URI/--host when starting mongo-go); see docs/mongosh-compat.md for supported alternatives
 ```
 
 交互式 REPL 中打印同样错误后回到提示符继续工作；`--eval`、脚本文件、`--shell` 初始化脚本中则立即失败并以非零退出码结束（`--shell` 不会在初始化失败后进入 REPL）。stdout 不会出现提示文本，便于管道和 `--json=...` 输出保持纯数据。
@@ -152,7 +152,10 @@ Error: TypeError: connect is not supported yet (暂不支持); interactive conne
 const conn = new Mongo("mongodb://localhost:27017");
 const db2 = conn.getDB("shop");
 
-// mongo-go（连接参数在启动时传入）：
+// mongo-go：
+// - 启动时传入连接参数，或交互式执行 Shell 命令（非 JS connect()）：
+//   \connect mongodb://localhost:27017/shop
+// - 当前连接句柄：
 const m = db.getMongo();
 const db2 = m.getDB("shop");
 
