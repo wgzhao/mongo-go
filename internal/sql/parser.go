@@ -136,12 +136,27 @@ func Parse(input string) (*SelectStmt, error) {
 	return sel, nil
 }
 
+const maxParseDepth = 256
+
 type parser struct {
 	tokens   []token
 	pos      int
 	src      string
 	baseLine int
 	baseCol  int
+	depth    int
+}
+
+func (p *parser) enterRecursion() error {
+	p.depth++
+	if p.depth > maxParseDepth {
+		return p.errMsg(fmt.Sprintf("query nesting depth exceeds limit of %d", maxParseDepth), "simplify deeply nested expressions or subqueries")
+	}
+	return nil
+}
+
+func (p *parser) leaveRecursion() {
+	p.depth--
 }
 
 func (p *parser) errAt(tok token, reason, hint string) error {
@@ -244,6 +259,10 @@ func (p *parser) parseQueryStmt(explain bool) (*SelectStmt, error) {
 }
 
 func (p *parser) parseWithSelectStmt(explain bool) (*SelectStmt, error) {
+	if err := p.enterRecursion(); err != nil {
+		return nil, err
+	}
+	defer p.leaveRecursion()
 	if err := p.expectKeyword("WITH"); err != nil {
 		return nil, err
 	}
@@ -286,6 +305,10 @@ func (p *parser) parseWithSelectStmt(explain bool) (*SelectStmt, error) {
 }
 
 func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
+	if err := p.enterRecursion(); err != nil {
+		return nil, err
+	}
+	defer p.leaveRecursion()
 	stmt := &SelectStmt{Explain: explain}
 	if err := p.expectKeyword("SELECT"); err != nil {
 		return nil, err
@@ -963,6 +986,10 @@ func isTrivialTrueExpr(e Expr) bool {
 }
 
 func (p *parser) parseExpr() (Expr, error) {
+	if err := p.enterRecursion(); err != nil {
+		return nil, err
+	}
+	defer p.leaveRecursion()
 	return p.parseOrExpr()
 }
 
@@ -998,6 +1025,10 @@ func (p *parser) parseAndExpr() (Expr, error) {
 
 func (p *parser) parseNotExpr() (Expr, error) {
 	if p.matchKeyword("NOT") {
+		if err := p.enterRecursion(); err != nil {
+			return nil, err
+		}
+		defer p.leaveRecursion()
 		inner, err := p.parseNotExpr()
 		if err != nil {
 			return nil, err
@@ -1213,6 +1244,10 @@ func (p *parser) parseLikeEscape() (string, error) {
 }
 
 func (p *parser) parsePrimaryExpr() (Expr, error) {
+	if err := p.enterRecursion(); err != nil {
+		return nil, err
+	}
+	defer p.leaveRecursion()
 	tok := p.cur()
 	switch tok.kind {
 	case tokLParen:

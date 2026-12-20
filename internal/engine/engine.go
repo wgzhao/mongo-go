@@ -3,6 +3,7 @@ package engine
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -30,7 +31,13 @@ const (
 	DefaultInteractiveMaxRows int64 = 1000
 
 	nonInteractiveTableChunkSize = 1000
+
+	maxJSCallStackSize = 1024
+	maxFileReadBytes   = 16 << 20 // 16 MiB cap for cat() and load()/EvalFile()
+	maxLoadDepth       = 32
 )
+
+var errJSInterrupted = errors.New("operation cancelled")
 
 type collCacheKey struct {
 	dbName   string
@@ -111,10 +118,16 @@ type Engine struct {
 	cachedCollsAt time.Time
 	cachedDBs     []string
 	cachedDBsAt   time.Time
+
+	jsMu         sync.Mutex
+	jsExecDepth  int
+	jsInterruptC chan struct{}
+	loadDepth    int
 }
 
 func New(session *client.Session, formatter *output.Formatter) *Engine {
 	vm := goja.New()
+	vm.SetMaxCallStackSize(maxJSCallStackSize)
 	e := &Engine{
 		session:      session,
 		vm:           vm,
@@ -315,8 +328,20 @@ func (e *Engine) registerGlobals() {
 		return goja.Undefined()
 	})
 	_ = vm.Set("sleep", func(ms int64) {
-		if ms > 0 {
-			time.Sleep(time.Duration(ms) * time.Millisecond)
+		if ms <= 0 {
+			return
+		}
+		timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+		defer timer.Stop()
+		ch := e.currentJSInterruptC()
+		if ch == nil {
+			<-timer.C
+			return
+		}
+		select {
+		case <-timer.C:
+		case <-ch:
+			e.vm.Interrupt(errJSInterrupted)
 		}
 	})
 	_ = vm.Set("load", func(path string) bool {
@@ -352,7 +377,7 @@ func (e *Engine) registerGlobals() {
 		return vm.ToValue(names)
 	})
 	_ = vm.Set("cat", func(path string) string {
-		b, err := os.ReadFile(path)
+		b, err := readBoundedFile(path, maxFileReadBytes)
 		if err != nil {
 			panic(vm.NewGoError(err))
 		}
@@ -573,9 +598,15 @@ func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (exit bool,
 	}
 
 	e.guardSkipped = false
+	doneJS := e.beginJSExec()
 	val, err := e.vm.RunString(trimmed)
+	doneJS()
 	if err != nil {
 		e.guardSkipped = false
+		var intErr *goja.InterruptedError
+		if errors.As(err, &intErr) {
+			return false, errJSInterrupted
+		}
 		if orig := extractGoError(err); IsSecurityError(orig) {
 			return false, sanitizeEngineError(orig)
 		}
@@ -633,8 +664,84 @@ func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (exit bool,
 	return false, nil
 }
 
+func (e *Engine) beginJSExec() func() {
+	e.jsMu.Lock()
+	e.jsExecDepth++
+	if e.jsExecDepth == 1 {
+		e.vm.ClearInterrupt()
+		e.jsInterruptC = make(chan struct{})
+	}
+	e.jsMu.Unlock()
+	return func() {
+		e.jsMu.Lock()
+		e.jsExecDepth--
+		if e.jsExecDepth == 0 {
+			e.vm.ClearInterrupt()
+			e.jsInterruptC = nil
+		}
+		e.jsMu.Unlock()
+	}
+}
+
+func (e *Engine) currentJSInterruptC() <-chan struct{} {
+	e.jsMu.Lock()
+	defer e.jsMu.Unlock()
+	return e.jsInterruptC
+}
+
+// InterruptJS interrupts any currently running Goja JavaScript execution or
+// sleep() call. It returns true when JS execution was active.
+func (e *Engine) InterruptJS() bool {
+	e.jsMu.Lock()
+	defer e.jsMu.Unlock()
+	if e.jsExecDepth == 0 {
+		return false
+	}
+	if e.jsInterruptC != nil {
+		select {
+		case <-e.jsInterruptC:
+		default:
+			close(e.jsInterruptC)
+		}
+	}
+	e.vm.Interrupt(errJSInterrupted)
+	return true
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if fi.Size() > maxBytes {
+		return nil, fmt.Errorf("%s exceeds maximum allowed size (%d bytes)", path, maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds maximum allowed size (%d bytes)", path, maxBytes)
+	}
+	return data, nil
+}
+
 func (e *Engine) EvalFile(path string) error {
-	data, err := os.ReadFile(path)
+	if e.loadDepth >= maxLoadDepth {
+		return fmt.Errorf("load %s: maximum nesting depth (%d) exceeded", path, maxLoadDepth)
+	}
+	e.loadDepth++
+	defer func() { e.loadDepth-- }()
+
+	data, err := readBoundedFile(path, maxFileReadBytes)
 	if err != nil {
 		return fmt.Errorf("load %s: %w", path, err)
 	}
@@ -683,8 +790,14 @@ func (e *Engine) EvalFile(path string) error {
 		}
 		return nil
 	}
+	doneJS := e.beginJSExec()
 	_, err = e.vm.RunString(content)
+	doneJS()
 	if err != nil {
+		var intErr *goja.InterruptedError
+		if errors.As(err, &intErr) {
+			return errJSInterrupted
+		}
 		if orig := extractGoError(err); IsSecurityError(orig) {
 			return sanitizeEngineError(orig)
 		}
