@@ -92,7 +92,9 @@ jobs:
             echo ""
             echo "### Installation"
             echo ""
-            echo "Download the archive for your platform below, extract it, and place \`mongo-go\` in your \`PATH\`. Verify integrity with \`sha256sum -c --ignore-missing checksums.txt\`."
+            echo "Download the archive for your platform below, extract it, and place \`mongo-go\` (\`mongo-go.exe\` on Windows) in your \`PATH\`."
+            echo ""
+            echo "Optional checksum verification: first download \`checksums.txt\` from this release and put it in the same directory as the archive, then run \`sha256sum -c --ignore-missing checksums.txt\` (on macOS use \`shasum -a 256 -c --ignore-missing checksums.txt\`; on Windows run in Git Bash or WSL, or compare \`Get-FileHash\` with the matching line in \`checksums.txt\`)."
             echo ""
             if [ -n "${PREV_TAG}" ]; then
               echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/compare/${PREV_TAG}...${TAG}"
