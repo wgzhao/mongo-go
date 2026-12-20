@@ -93,7 +93,11 @@ Init scripts & --shell:
   mongo-go --shell init.js    Execute --eval / -f / positional script file(s) first,
                then enter the interactive REPL on the same connection, database
                context, JS variables, and session settings (use db, \format, \timing,
-               \limit). Scripts execute through the normal file/eval entry points with
+               \limit). Init scripts use normal non-REPL defaults (SELECT row limit
+               unlimited unless --max-rows or \limit is given); when entering the REPL,
+               the interactive default maxRows=1000 is applied only if neither
+               --max-rows nor a script's \limit set the limit (a script \limit 7 stays
+               7). Scripts execute through the normal file/eval entry points with
                non-REPL write safety rules. A script/eval error prints Error: ... and
                exits non-zero (1, or 3 for safety refusals) without entering the REPL;
                quit(n) also exits without entering the REPL. --shell --eval "..." works
@@ -101,6 +105,23 @@ Init scripts & --shell:
                interactive mode. On non-TTY stdin (pipe/redirect) --shell never waits
                for interactive input: it stays non-interactive and exits after scripts
                or stdin, so scripted calls never hang.
+
+Pager (PAGER / \pset pager):
+  PAGER env      Pager command with optional arguments (for example PAGER='less -S').
+                 Unset defaults to 'less -S'; an empty value or off/none/false disables
+                 paging. Commands are split on whitespace (quotes supported) and invoked
+                 directly without a shell.
+  \pset          Show current pager status (same as \pset pager).
+  \pset pager    Show current pager status.
+  \pset pager on | off | always | default | <command>
+                 Enable auto paging (long/wide output), disable, always page, restore the
+                 PAGER-derived command, or set a command with arguments (for example
+                 \pset pager less -S).
+  Paging is enabled by default only in the interactive REPL on a TTY; pipes,
+  redirection, scripts, --eval, -f, and non-interactive stdin never page (even if
+  \pset pager on). \out file exports stay pure data and are never paged. Quitting the
+  pager with q preserves shell variables, current database, and session settings.
+  Pager launch failures fall back to direct output without losing data.
 
 Write safety (--readonly / --dry-run / --yes):
   --readonly   Block every write operation client-side (exit 3). This is a client-side
@@ -152,7 +173,7 @@ Known boundaries:
 
 Interactive help:
   help() / help("<topic>")     Show overview or topic help
-  Topics: sql, find, format, crud, index, describe, cluster, shell`)
+  Topics: sql, find, format, crud, index, describe, cluster, shell, pset`)
 		return 0
 	}
 
@@ -196,6 +217,7 @@ Interactive help:
 	eng := engine.New(session, formatter)
 	defer eng.Close()
 	eng.SetErrOut(os.Stderr)
+	eng.SetPager(output.NewPager(os.LookupEnv, isTerminal(os.Stdout)))
 
 	printBanner := func() {
 		if opts.Quiet {
@@ -252,10 +274,6 @@ func runSessionIO(
 	eng.SetREPL(false)
 	if opts.MaxRowsSet {
 		eng.SetMaxRows(opts.MaxRows)
-	} else if enterREPL {
-		// Interactive default applies to the REPL and to init scripts that will
-		// continue into it, so a script's \limit setting is never overwritten.
-		eng.SetMaxRows(engine.DefaultInteractiveMaxRows)
 	}
 	if opts.SlowQuery > 0 {
 		eng.SetSlowThreshold(opts.SlowQuery)
@@ -283,6 +301,13 @@ func runSessionIO(
 		return eng.FinalExitCode()
 	}
 
+	// Init scripts run with normal non-REPL defaults (unlimited SELECT rows
+	// unless --max-rows or a script \limit set it). Apply the interactive
+	// default only once the REPL is actually entered, and never overwrite an
+	// explicit --max-rows or script \limit value.
+	if !opts.MaxRowsSet && !eng.MaxRowsExplicit() {
+		eng.SetMaxRows(engine.DefaultInteractiveMaxRows)
+	}
 	if hasInit {
 		eng.SetInteractive(true)
 	}

@@ -214,7 +214,7 @@ func highlightLine(line []rune, state highlightState) []rune {
 			continue
 		}
 
-		// Shell backslash commands at start of statement (\format, \limit, \timing, \out, \o, \sql, \d).
+		// Shell backslash commands at start of statement (\format, \limit, \timing, \out, \o, \pset, \sql, \d).
 		if st.atStmtStart && r == '\\' {
 			start := i
 			i++

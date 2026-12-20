@@ -45,6 +45,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
   - BSON helpers: `ObjectId()`, `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
   - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
 - **Interactive REPL**: Powered by `github.com/ergochat/readline` with real-time JS/SQL/shell syntax highlighting, persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
+- **Interactive Pager (`PAGER` / `\pset pager`)**: Long or wide REPL output is paginated through `PAGER` (default `less -S`, arguments like `less -S` supported) or `\pset pager on|off|always|default|<command>`. Paging is enabled by default only on a TTY, automatically disabled for pipes/redirection/scripts/`--eval`/`-f`/non-interactive stdin, never affects `\out` file exports, and falls back to direct output if the pager cannot start or exits abnormally; quitting with `q` preserves shell state.
 - **Scripting, Profiles & Observability**: Supports `--eval`, `-f` / `--file`, positional `.js`/`.sql` scripts, `--shell` (run init script/eval, then enter the REPL on the same connection and context), stdin piping, `load("script.js")`, `--nodb` mode, saved connection profiles (`--profile`), `--connect-timeout`, `--slow-query` warnings, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
 - **Write Safety Guard (`WriteGuard`)**: A single session-level decision point classifies every JS/SQL/raw-command operation as read, write, destructive, or unknown. Use `--readonly` (block all writes), `--dry-run` (preview writes on stderr without executing, with SQL `(matched: N)` estimates), and `--yes` / `-y` for non-interactive destructive operations; the interactive REPL prompts before destructive operations. Full exit-code contract (`0/1/2/3/4`).
 - **Schema & Index Inspection**: `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` profiles field types, presence, and examples from a bounded sample (default 100, range 1-10000; estimated totals shown as `~M`, with `(full scan)`, `(partial scan)`, or `(random sample)` labels), and `SHOW INDEXES [FROM|ON] <coll>` renders a typed, consistent index table. Nonexistent collections return `Collection "<db>.<coll>" not found.` with exit code 1.
@@ -300,8 +301,25 @@ mongo-go mydb --shell --eval 'use shop; var threshold = 10'
 ### Init Scripts then REPL (`--shell`)
 
 - `--shell <script.js>` / `--shell -f script.js` / `--shell --eval '...'` executes the init inputs through the normal file/eval entry points, then enters the REPL on the **same** session, engine, database context, JS variables, and session settings (`use`, `\format`, `\timing`, `\limit`).
+- During the init phase, scripts run with normal non-REPL defaults: the SQL `SELECT` row cap is **unlimited** unless `--max-rows` or an explicit `\limit` is given (the same as `mongo-go init.js`). When the REPL is entered after a successful script, the interactive default `maxRows=1000` is applied **only if** neither `--max-rows` nor a script `\limit` set the limit; a script `\limit 7` remains `7` in the REPL.
 - Init scripts use the normal non-REPL write-safety rules (`--readonly` / `--dry-run` / `--yes`, exit codes `0/1/2/3/4`). A script error prints `Error: ...` and exits non-zero (`1`, or `3` for safety refusals) **without** entering the REPL; `quit(n)`/`exit(n)` also exits without entering the REPL.
 - `--shell` without a script/`--eval` is identical to ordinary interactive mode. On non-TTY stdin (pipe/redirection), `--shell` does not enter the REPL or wait for input: it runs scripts/eval (or reads stdin when no scripts were given) and exits like non-interactive mode.
+
+### Output Paging (`PAGER` / `\pset pager`)
+
+In the interactive REPL on a TTY, output that is longer than the terminal height or wider than the terminal width (short output is not paged) is displayed through a pager. Non-TTY output, pipes, redirection, scripts, `--eval`, `-f`, and non-interactive stdin automatically disable paging so output is never swallowed or hung; `\pset pager on` cannot override the non-TTY/interactive guard.
+
+```bash
+# Environment variable (arguments allowed; split on whitespace, quotes supported)
+PAGER='less -S' mongo-go mydb
+```
+
+- `PAGER` unset defaults to `less -S`; a set but empty value (or `off`/`none`/`false`) disables paging. Non-empty values are parsed into an executable plus arguments and invoked directly without a shell, so `PAGER='less -S'` runs `less` with `-S`.
+- `\pset` or `\pset pager` shows the current pager status.
+- `\pset pager on|off` enables automatic paging or disables it; `\pset pager always` always uses the pager; `\pset pager default` restores the `PAGER`-derived command; `\pset pager <command>` sets a command with arguments (for example `\pset pager less -S`).
+- Quitting the pager with `q` returns to the REPL with variables, the current database, and session settings (`\format`, `\timing`, `\limit`, ...) preserved.
+- `\out <file>` exports remain pure data: no pager, no pagination control characters, and no status text mixed into the file. All `\format` outputs (`table`, `json`, `csv`, `tsv`, `markdown`, `vertical`) follow the same paging rule: long/wide results page, short results print directly.
+- If the pager command cannot be started or exits abnormally, output falls back to direct printing without losing data or crashing the shell.
 
 ## CLI Options
 
@@ -371,7 +389,7 @@ Profiles never store plaintext passwords: `--save-profile` strips passwords from
 
 ## Help & Error Guidance
 
-- `help()` prints the command overview; `help("<topic>")` (case-insensitive, also `help <topic>`) prints focused help and examples for `sql`, `find`, `format`, `crud`, `index`, `describe`, `cluster`, and `shell`. Unknown topics are reported on stderr with the sorted topic list (non-interactive exit code `1`; the REPL returns to the prompt).
+- `help()` prints the command overview; `help("<topic>")` (case-insensitive, also `help <topic>`) prints focused help and examples for `sql`, `find`, `format`, `crud`, `index`, `describe`, `cluster`, `shell`, and `pset`. Unknown topics are reported on stderr with the sorted topic list (non-interactive exit code `1`; the REPL returns to the prompt).
 - SQL lexer/parser errors report `Error: SQL syntax error at line L, column C: ...` with a `near:` snippet and a `hint:` fix suggestion (including did-you-mean for mistyped keywords such as `FORM → FROM`). Positions are absolute across `-f` files and stdin streams, and relative to the string/block for `--eval` and the REPL.
 - Unknown JS methods provide did-you-mean candidates (e.g. `Did you mean findOne?`), clearly mark unsupported high-frequency `mongosh` APIs (change streams, sessions/transactions, GridFS), or suggest `db.runCommand(...)`. Custom properties such as `db.users.x = 1` keep normal JS semantics.
 
@@ -386,7 +404,7 @@ Profiles never store plaintext passwords: `--save-profile` strips passwords from
 
 ## Supported Shell API
 
-- **Shell Commands**: `show dbs|databases|collections|tables|indexes|users|roles|profile|log`, `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`, `SHOW INDEXES [FROM|ON] <coll>`, `use <db>`, `it` (paginate JS & interactive SQL cursors), `cls`, `help` / `help("<topic>")`, `exit`, `quit`, `\format [table|json|csv|tsv|markdown|vertical]`, `\limit [N|off]`, `\timing [on|off]`, `\out [file]` / `\o [file]`, `\sql`
+- **Shell Commands**: `show dbs|databases|collections|tables|indexes|users|roles|profile|log`, `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`, `SHOW INDEXES [FROM|ON] <coll>`, `use <db>`, `it` (paginate JS & interactive SQL cursors), `cls`, `help` / `help("<topic>")`, `exit`, `quit`, `\format [table|json|csv|tsv|markdown|vertical]`, `\limit [N|off]`, `\timing [on|off]`, `\out [file]` / `\o [file]`, `\pset [pager [on|off|always|default|<command>]]`, `\sql`
 - **SQL Queries**: `WITH ... AS (...)` CTEs, `SELECT [DISTINCT]`, `FROM` (collections, CTEs, or `(SELECT ...)` derived tables), `INNER JOIN` / `LEFT JOIN ... ON` (collections, CTEs, or derived tables), `UNNEST(array_expr)` (comma, `CROSS JOIN`, `INNER JOIN`, `LEFT JOIN`, `WITH ORDINALITY` / `WITH OFFSET`), `WHERE` (`AND`/`OR`/`NOT`, `[NOT] IN (values | SELECT ...)`, `BETWEEN`, `LIKE`/`ILIKE`, `IS NULL`), `CASE WHEN ... THEN ... ELSE ... END`, string/date/null/math scalar functions (`LOWER`/`UPPER`/`TRIM`/`LENGTH`/`CONCAT`/`SUBSTR`/`LEFT`/`RIGHT`/`REPLACE`/`SPLIT`/`STRPOS`, `YEAR`/`MONTH`/`DAY`/`HOUR`/`MINUTE`/`SECOND`/`DATE_FORMAT` (MongoDB `$dateToString` format specifiers, e.g. `%Y-%m-%d %H:%M:%S`)/`DATE_TRUNC`/`DATE_ADD`/`DATE_SUB`/`DATE_DIFF`/`NOW`/`TO_DATE`, `COALESCE`/`IFNULL`/`NULLIF`/`ABS`/`CEIL`/`FLOOR`/`ROUND`), `GROUP BY` (columns, expressions, or aliases), `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY`, `LIMIT`/`OFFSET`, `INSERT ... [ON CONFLICT ... DO NOTHING | DO UPDATE SET ...]`, `UPDATE`, `DELETE`, `EXPLAIN`
 - **Global Helpers**: `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`/`Long`, `NumberDecimal`/`Decimal128`, `UUID`, `BinData`, `Timestamp`, `print`, `printjson`, `sleep`, `load`, `pwd`, `ls`, `cat`, `version`
 - **Database (`db.*`)**: `getName`, `getSiblingDB`, `getCollection`, `getCollectionNames`, `getCollectionInfos`, `createCollection`, `dropDatabase`, `runCommand`, `adminCommand`, `stats`, `version`, `serverStatus`, `hostInfo`, `hello`, `currentOp`, `killOp`, `getProfilingStatus`, `setProfilingLevel`, `getUsers`, `createUser`, `dropUser`

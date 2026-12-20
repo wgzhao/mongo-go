@@ -67,7 +67,7 @@ func TestEvalExprsGuidanceAndHelpExitCodes(t *testing.T) {
 			wantCode: 1, wantDone: true,
 			wantErrParts: []string{
 				`Error: unknown help topic "nope"`,
-				"Available topics: cluster, crud, describe, find, format, index, shell, sql",
+				"Available topics: cluster, crud, describe, find, format, index, pset, shell, sql",
 			},
 		},
 		{

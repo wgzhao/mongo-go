@@ -60,6 +60,8 @@ func (e *Engine) handleShellCommandAt(line string, baseLine, baseCol int) (bool,
 		return true, e.handleLimitCommand(fields[1:])
 	case "\\out", "\\o":
 		return true, e.handleOutCommand(strings.TrimSpace(clean[len(fields[0]):]))
+	case "\\pset":
+		return true, e.handlePsetCommand(strings.TrimSpace(clean[len(fields[0]):]))
 	case "exit", "quit":
 		e.exitReq = true
 		if len(fields) >= 2 {
@@ -200,6 +202,7 @@ func (e *Engine) handleLimitCommand(args []string) error {
 	arg := strings.ToLower(args[0])
 	if arg == "off" || arg == "none" || arg == "unlimited" {
 		e.maxRows = 0
+		e.maxRowsExplicit = true
 		fmt.Fprintln(e.baseOut, "SQL default row limit set to unlimited (0)")
 		return nil
 	}
@@ -208,6 +211,7 @@ func (e *Engine) handleLimitCommand(args []string) error {
 		return fmt.Errorf("invalid limit %q: expected a non-negative integer or 'off'", args[0])
 	}
 	e.maxRows = n
+	e.maxRowsExplicit = true
 	if n == 0 {
 		fmt.Fprintln(e.baseOut, "SQL default row limit set to unlimited (0)")
 	} else {
@@ -296,6 +300,45 @@ func (e *Engine) handleOutCommand(rawPath string) error {
 	return nil
 }
 
+func (e *Engine) handlePsetCommand(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		fmt.Fprintf(e.baseOut, "Pager: %s\n", e.pager.Describe())
+		return nil
+	}
+	parts := strings.Fields(trimmed)
+	name := strings.ToLower(parts[0])
+	if name != "pager" {
+		return fmt.Errorf("unsupported \\pset parameter %q: only 'pager' is supported", parts[0])
+	}
+	rest := strings.TrimSpace(trimmed[len(parts[0]):])
+	if rest == "" {
+		fmt.Fprintf(e.baseOut, "Pager: %s\n", e.pager.Describe())
+		return nil
+	}
+	switch strings.ToLower(rest) {
+	case "on", "true", "1", "yes":
+		e.pager.EnableAuto()
+	case "off", "false", "0", "no":
+		e.pager.Disable()
+	case "always":
+		e.pager.EnableAlways()
+	case "default":
+		e.pager.ResetDefault()
+	default:
+		cmd := rest
+		if len(cmd) >= 2 && ((cmd[0] == '\'' && cmd[len(cmd)-1] == '\'') || (cmd[0] == '"' && cmd[len(cmd)-1] == '"')) {
+			cmd = strings.TrimSpace(cmd[1 : len(cmd)-1])
+		}
+		if cmd == "" {
+			return fmt.Errorf("usage: \\pset pager [on|off|always|default|<command>]")
+		}
+		e.pager.SetCommand(cmd)
+	}
+	fmt.Fprintf(e.baseOut, "Pager: %s\n", e.pager.Describe())
+	return nil
+}
+
 func (e *Engine) handleSQLMetaCommand(args []string) error {
 	if len(args) > 0 {
 		return e.handleFormatCommand(args)
@@ -332,6 +375,11 @@ SQL Queries & DML:
   \limit [N|off]               Set default row cap for SQL SELECT without LIMIT (0/off = unlimited)
   \timing [on|off]             Toggle execution timing for queries and commands
   \out [file] / \o [file]      Redirect query output to a file (omit file to restore stdout)
+  \pset / \pset pager          Show current pager status (view status)
+  \pset pager on|off|always     Enable auto paging, disable paging, or always page
+  \pset pager default           Restore the PAGER-derived pager command
+  \pset pager <command>         Set pager command with arguments (e.g. \pset pager less -S)
+                               PAGER env supported; disabled on non-TTY and for \out
 
 Common DB / Collection / Cluster Methods:
   db / db.getName()            Current database name
@@ -409,7 +457,7 @@ Line Editing Shortcuts (Readline):
 
 Topic Help:
   help("<topic>")              Focused help with examples (also: help <topic>)
-  Topics: cluster, crud, describe, find, format, index, shell, sql
+  Topics: cluster, crud, describe, find, format, index, pset, shell, sql
 `)
 }
 
