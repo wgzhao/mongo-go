@@ -214,3 +214,34 @@ func TestHandleProfileActionsPolicyAndSecrets(t *testing.T) {
 		t.Fatalf("list output unexpected: %q", out.String())
 	}
 }
+
+func TestSaveProfileWithoutPasswordDoesNotWarn(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	opts, _, err := config.Parse([]string{
+		"--config", cfgPath,
+		"--save-profile", "local",
+		"--host", "db.example.com",
+		"app",
+	})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	var out, errOut bytes.Buffer
+	if handled, code := handleProfileActionsTo(opts, &out, &errOut); !handled || code != 0 {
+		t.Fatalf("save failed: handled=%v code=%d stderr=%q", handled, code, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Saved profile") {
+		t.Fatalf("unexpected stdout: %q", out.String())
+	}
+	if strings.Contains(errOut.String(), "password was not saved") ||
+		strings.Contains(errOut.String(), "MONGO_GO_PASSWORD") {
+		t.Fatalf("password-free save should not print the password warning: %q", errOut.String())
+	}
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if strings.Contains(string(raw), `"password"`) {
+		t.Fatalf("saved profile should not contain a password field:\n%s", raw)
+	}
+}

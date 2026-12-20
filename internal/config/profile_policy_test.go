@@ -163,3 +163,34 @@ func TestNeedsPasswordEdgeCases(t *testing.T) {
 		t.Fatal("X.509 credentials must not need a password")
 	}
 }
+
+func TestOptionsHasPasswordToStrip(t *testing.T) {
+	noPw, _, err := Parse([]string{"--config", t.TempDir() + "/profiles.json", "--save-profile", "local", "--host", "db.example.com", "app"})
+	if err != nil {
+		t.Fatalf("Parse no password: %v", err)
+	}
+	if noPw.HasPasswordToStrip() {
+		t.Fatalf("password-free options should not report a password to strip: uri=%q", noPw.URI)
+	}
+	uriPw, _, err := Parse([]string{"mongodb://alice:secret@db.example.com:27017/app"})
+	if err != nil {
+		t.Fatalf("Parse URI password: %v", err)
+	}
+	if !uriPw.HasPasswordToStrip() {
+		t.Fatal("URI with password should report a password to strip")
+	}
+	flagPw, _, err := Parse([]string{"-u", "alice", "-p", "secret", "--host", "db.example.com"})
+	if err != nil {
+		t.Fatalf("Parse flag password: %v", err)
+	}
+	if !flagPw.HasPasswordToStrip() {
+		t.Fatal("explicit -p should report a password to strip")
+	}
+	bareP, _, err := Parse([]string{"-u", "alice", "-p"})
+	if err != nil {
+		t.Fatalf("Parse bare -p: %v", err)
+	}
+	if bareP.HasPasswordToStrip() {
+		t.Fatal("bare -p without a password value should not report a password to strip")
+	}
+}

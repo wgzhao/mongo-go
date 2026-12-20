@@ -301,7 +301,9 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 3. `MONGO_GO_PASSWORD` 环境变量（加载 profile 或指定用户名需要密码时生效）
 4. TTY 交互提示输入；非 TTY 环境下在发起连接前直接报错并返回退出码 `1`
 
-Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 `password` 字段与 URI 密码，并在 stderr 提示使用 `MONGO_GO_PASSWORD` 或下次连接传 `-p`。旧的含明文密码 profile 仍可正常加载使用，但会向 stderr 输出一次性安全警告；重新 `--save-profile` 保存即去除明文密码。连接 URI、`db.auth("用户","密码")`、profile 列表、启动横幅与驱动/服务端报错中的凭据统一脱敏为 `***`。启动时会原子清洗已有的 `~/.mongo_go_history`（权限 `0600`），且每条命令写入历史前都会先脱敏。
+Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 `password` 字段与 URI 密码；仅在确实传入/剥离了密码时才在 stderr 提示使用 `MONGO_GO_PASSWORD` 或下次连接传 `-p`。旧的含明文密码 profile 仍可正常加载使用，但会向 stderr 输出一次性安全警告；重新 `--save-profile` 保存即去除明文密码。连接 URI、`db.auth(...)` / `...auth(...)` 调用（含 `db.getSiblingDB("admin").auth(...)` 与 `connect(...).auth(...)`）、profile 列表、启动横幅与驱动/服务端报错中的凭据统一脱敏为 `***`。启动时会原子清洗已有的 `~/.mongo_go_history`（权限 `0600`），且每条命令写入历史前都会先脱敏。历史脱敏按单行处理：跨行拆分的 `db.auth(` 调用不会被识别为一次完整调用。
+
+> `-p` 参数说明：`-p` 后紧跟非 flag 参数会被视为密码值（`-p <值>`）。如果同时要传脚本路径或位置参数，请用 `--` 分隔（例如 `mongo-go -u alice -p secret -- script.js`）；不带值的裸 `-p` 会交互提示输入密码。
 
 ## 帮助与错误引导
 

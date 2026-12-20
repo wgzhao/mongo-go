@@ -616,6 +616,14 @@ func (o *Options) RedactedURI() string {
 	return RedactURI(o.URI)
 }
 
+// HasPasswordToStrip reports whether the parsed options carry a plaintext
+// password (explicit -p value, legacy profile password, or a URI password)
+// that must be stripped when saving a profile. Bare -p without a value and
+// password-free connections return false.
+func (o *Options) HasPasswordToStrip() bool {
+	return o.Password != "" || o.PasswordExplicit || o.PasswordFromProfile || URIHasPassword(o.URI)
+}
+
 // ApplyResolvedPassword stores a password obtained from MONGO_GO_PASSWORD or an
 // interactive prompt so client.Connect can build authentication credentials.
 // For a username-only URI (for example a saved profile whose password was

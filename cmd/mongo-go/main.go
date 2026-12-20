@@ -443,7 +443,9 @@ func handleProfileActionsTo(opts *config.Options, stdout, stderr io.Writer) (boo
 			return true, 1
 		}
 		fmt.Fprintf(stdout, "Saved profile %q (%s) to %s\n", opts.SaveProfile, p.RedactedSummary(), cfgPath)
-		fmt.Fprintln(stderr, "Warning: password was not saved to profile; set the MONGO_GO_PASSWORD environment variable or pass -p when connecting.")
+		if opts.HasPasswordToStrip() {
+			fmt.Fprintln(stderr, "Warning: password was not saved to profile; set the MONGO_GO_PASSWORD environment variable or pass -p when connecting.")
+		}
 		return true, 0
 	}
 

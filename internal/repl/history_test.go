@@ -14,6 +14,8 @@ func TestRecordHistoryRedactsBeforeSaving(t *testing.T) {
 	for _, line := range []string{
 		`db.auth("u","p@ss")`,
 		`db.auth('u', 'p@ss')`,
+		`db.getSiblingDB("admin").auth("root","Secret!")`,
+		`connect("mongodb://u:p@h/db").auth("u","p")`,
 		`connect("mongodb://alice:Secret123@db1:27017/shop")`,
 		`db.users.find()`,
 	} {
@@ -24,6 +26,8 @@ func TestRecordHistoryRedactsBeforeSaving(t *testing.T) {
 	want := []string{
 		`db.auth("u","***")`,
 		`db.auth('u', '***')`,
+		`db.getSiblingDB("admin").auth("root","***")`,
+		`connect("mongodb://u:***@h/db").auth("u","***")`,
 		`connect("mongodb://alice:***@db1:27017/shop")`,
 		`db.users.find()`,
 	}

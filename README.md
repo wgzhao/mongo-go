@@ -306,7 +306,9 @@ Password sources are resolved in this priority order:
 3. `MONGO_GO_PASSWORD` environment variable (used when a loaded profile or username needs a password)
 4. Interactive prompt on a TTY; in non-TTY mode the CLI exits with code `1` before connecting
 
-Profiles never store plaintext passwords: `--save-profile` strips passwords from URIs, omits the `password` field, and prints a warning on stderr reminding you to use `MONGO_GO_PASSWORD` or `-p`. Legacy profiles that still contain plaintext passwords keep working but emit a one-time warning, and re-saving removes the secret. Passwords embedded in connection URIs, `db.auth("user","pass")` calls, profile listings, banners, and driver/server errors are masked as `***`. `~/.mongo_go_history` is scrubbed atomically on startup (mode `0600`) and every command is redacted before being written to history.
+Profiles never store plaintext passwords: `--save-profile` strips passwords from URIs and omits the `password` field, printing a warning on stderr when a password was provided/stripped (use `MONGO_GO_PASSWORD` or `-p` when connecting). Legacy profiles that still contain plaintext passwords keep working but emit a one-time warning, and re-saving removes the secret. Passwords embedded in connection URIs, `db.auth(...)` / `...auth(...)` calls (including `db.getSiblingDB("admin").auth(...)` and `connect(...).auth(...)`), profile listings, banners, and driver/server errors are masked as `***`. `~/.mongo_go_history` is scrubbed atomically on startup (mode `0600`) and every command is redacted before being written to history. History redaction is applied per line: a `db.auth(` call split across multiple history lines is not redacted as a single call.
+
+> Note on `-p`: a `-p` immediately followed by a non-flag argument is treated as the password value (`-p <value>`). To pass a script path or positional target after the password, separate flags from positionals with `--` (for example, `mongo-go -u alice -p secret -- script.js`). A bare `-p` with no value prompts interactively.
 
 ## Help & Error Guidance
 

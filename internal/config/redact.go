@@ -121,7 +121,12 @@ func URIUsernameNeedsPassword(rawURI string) bool {
 
 var (
 	mongoURIInTextRe = regexp.MustCompile(`mongodb(?:\+srv)?://[^\s"'<>` + "`" + `]+`)
-	dbAuthCallRe     = regexp.MustCompile(`(?i)\bdb\.auth\s*\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*,\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')`)
+	// Match `<anything>.auth("user", "password")` / `.auth('user', 'password')`
+	// with optional whitespace, escaped quotes, and both single/double quotes.
+	// This covers db.auth(...), db.getSiblingDB("admin").auth(...), and
+	// connect("...").auth(...) while ignoring calls whose arguments are not two
+	// quoted string literals.
+	dbAuthCallRe = regexp.MustCompile(`(?i)\.auth\s*\(\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*,\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')\s*\)`)
 )
 
 // RedactText masks credentials in arbitrary free-form text (error messages,
@@ -146,7 +151,7 @@ func RedactCommand(cmd string) string {
 }
 
 func redactDBAuth(s string) string {
-	if !strings.Contains(strings.ToLower(s), "db.auth") {
+	if !strings.Contains(strings.ToLower(s), ".auth") {
 		return s
 	}
 	var sb strings.Builder
