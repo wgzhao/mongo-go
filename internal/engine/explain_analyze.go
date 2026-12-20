@@ -238,6 +238,14 @@ func (e *Engine) renderExplainAnalyzeResult(r ExplainAnalyzeResult) error {
 	if r.Advice != "" {
 		fmt.Fprintln(e.errWriter(), r.Advice)
 	}
+	if e.watchCollector != nil {
+		// During an active diff-mode \watch round, capture the same table row
+		// that normal rendering would display so EXPLAIN ANALYZE participates
+		// in baseline/diff/diff-only semantics like every other read-only query.
+		e.watchCollector.beginDocs(explainAnalyzeColumns, true)
+		e.watchCollector.AddDoc(r.tableRow())
+		return nil
+	}
 	if e.isSQLJSONMode() {
 		mode := "relaxed"
 		if e.formatter != nil && e.formatter.Mode == output.ModeCanonical {

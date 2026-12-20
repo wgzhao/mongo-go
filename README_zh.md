@@ -47,7 +47,7 @@
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo-go_history`，脱敏、权限 `0600`、保留 1000 条）、多行括号/引号配对续行（`... `）、元命令、SQL/JS 上下文、库名/集合名/字段名/方法名及会话变量的 Tab 自动补全（见 [REPL 内 Tab 补全](#repl-内-tab-补全交互提示符)）、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **交互式分页器（`PAGER` / `\pset pager`）**：REPL 中的长输出或宽表通过 `PAGER`（默认 `less -SR`，支持带参数如 `less -S`）或 `\pset pager on|off|always|default|<命令>` 分页展示。仅在 TTY 交互模式下默认启用；管道/重定向/脚本/`--eval`/`-f`/非交互 stdin 自动禁用；不影响 `\out` 文件导出（纯数据）；pager 启动失败或异常退出会回退直出不丢数据；用 `q` 退出 pager 后会话状态保持。
-- **实时查询监控（`\watch [interval] [count]`）**：按固定间隔重放上一条只读查询，`interval` 为秒（默认 2，支持 0.5 等小数，必须大于 0），`count` 为正整数。交互 TTY 每轮清屏并打印头部；非 TTY 不清屏、每轮输出一行头部加结果且必须显式给出 `count`。仅重放 SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`、`EXPLAIN`；写操作、DDL、`$out`/`$merge` 一律拒绝。Ctrl-C 中断返回提示符，`\format`/`\limit`/`\timing` 每轮生效，`\out` 激活期间拒绝使用。
+- **实时查询监控（`\watch [interval] [count]`）**：按固定间隔重放上一条只读查询，`interval` 为秒（默认 2，支持 0.5 等小数，必须大于 0），`count` 为正整数；还支持 `--diff`（默认 auto：交互 TTY、启用颜色且输出格式为 `table`/`vertical` 时自动开启）、`--no-diff`、`--diff-only` 变化高亮。新增行绿色、变更行黄色，每轮末尾输出 `Added X, Changed Y, Removed Z` 与删除行标识；基线最多保留 10,000 行或 8 MiB。交互 TTY 每轮清屏并打印头部；非 TTY 不清屏、每轮输出一行头部加结果且必须显式给出 `count`。仅重放 SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`、`EXPLAIN`；写操作、DDL、`$out`/`$merge` 一律拒绝。Ctrl-C 中断返回提示符，`\format`/`\limit`/`\timing` 每轮生效，`\out` 激活期间拒绝使用。
 - **运行时切换连接（`\connect [<mongodb-uri>]`）**：使用 `\connect mongodb://...` 或 `mongodb+srv://...` 运行时切换连接/数据库（复用启动 URI 解析，URI 内认证/TLS 选项照常生效；不接受 profile/别名）。无参数打印脱敏连接摘要。新连接先 ping 校验再原子替换；失败或 Ctrl-C 保持旧连接、当前库、变量与设置不变。`\out` 激活时拒绝；成功后清空 `\watch` 上一条查询记录，旧游标/句柄调用给出明确“连接已切换/已关闭”错误；`--readonly`/`--dry-run` 等安全开关跨切换持续生效，`--nodb` 后可直接 `\connect` 接入真实连接。
 - **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、`--shell`（执行初始化脚本/eval 后在同一连接与上下文中进入 REPL）、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
 - **外层 Shell 补全（`mongo-go completion bash|zsh|fish`）**：将确定性的外层 shell 补全脚本输出到 stdout 并以 0 退出，覆盖命令行参数、枚举值、文件/路径参数、`completion` 子命令，以及首个位置参数的 `.js`/`.sql` 文件或 MongoDB URI 前缀。完全离线可用（不解析/连接 MongoDB、不读取 URI 或环境连接参数、不加载 profile、不打印 banner、不依赖 `--nodb`），不修改任何 shell 配置文件，也不改变 REPL 内置 Tab 补全与高亮（见 [Shell 补全（外层命令行参数）](#shell-补全外层命令行参数)）。
@@ -353,13 +353,20 @@ PAGER='less -SR' mongo-go mydb
 
 ### 实时查询监控（`\watch [interval] [count]`）
 
-`\watch` 按固定间隔重放上一条只读查询，用于持续观察数据变化而无需重复输入。`interval` 单位为秒（默认 `2`，支持 `0.5` 等小数，必须大于 `0`，且转换后的间隔至少为 `1ns`，避免近似 0 的间隔无等待刷屏）；`count` 为正整数。交互 TTY 下省略 `count` 会持续循环直到 Ctrl-C；而管道、重定向、脚本、`--eval`、`--shell` 初始化阶段**必须**显式给出 `count`，否则直接报错说明需要次数，避免无限循环挂住调用方。`0`、负数、非数字、`count` 为 0/负数/小数或多余参数会给出可操作错误并回到提示符（脚本/`--eval` 中非零退出）。
+`\watch` 按固定间隔重放上一条只读查询，用于持续观察数据变化而无需重复输入。完整语法为 `\watch [--diff|--no-diff|--diff-only] [interval] [count]`，三个差异选项互斥、位置不限，重复选项或未知选项报用法错误；不带选项的原有 `\watch [interval] [count]` 保持向下兼容。`interval` 单位为秒（默认 `2`，支持 `0.5` 等小数，必须大于 `0`，且转换后的间隔至少为 `1ns`，避免近似 0 的间隔无等待刷屏）；`count` 为正整数。交互 TTY 下省略 `count` 会持续循环直到 Ctrl-C；而管道、重定向、脚本、`--eval`、`--shell` 初始化阶段**必须**显式给出 `count`，否则直接报错说明需要次数，避免无限循环挂住调用方。`0`、负数、非数字、`count` 为 0/负数/小数、重复/互斥/未知选项或多余参数会给出可操作错误并回到提示符（脚本/`--eval` 中非零退出）。
 
 ```sql
 SELECT name, active FROM users WHERE active = true;
 \watch 0.5 5     -- 每 0.5 秒执行一次，共 5 轮后自动返回
+\watch --diff 0.5 5       -- 显式开启变化高亮（新增绿色 / 变更黄色）
+\watch --diff-only 0.5 5  -- 仅显示新增/变更行与摘要
+\watch --no-diff 2 5      -- 在 TTY 上强制纯输出
 ```
 
+- **差异模式与 auto 规则**：差异高亮默认 `auto`，仅在交互 TTY（stdin 与 stdout 均为终端）、启用颜色（`--no-color`、`NO_COLOR` 会关闭）且 `\format` 为 `table` 或 `vertical` 时开启。非 TTY 输出（管道、重定向、脚本、`--eval`、`--shell` 初始化）、`--no-color`、`NO_COLOR` 以及机读格式 `json`/`csv`/`tsv`/`markdown` 下自动关闭并保持原有纯输出，不会给机读输出混入 ANSI 或额外文本。非 TTY 或机读格式下显式传入 `--diff`/`--diff-only` 会在循环开始前直接报可操作的错误并回到提示符（脚本/`--eval` 非零退出），不会静默忽略。`--no-diff` 始终强制关闭差异。
+- **差异语义**：第一轮只建立唯一一份基线并展示完整结果，不做任何高亮；从第二轮起与上一轮比较。结果包含 `_id` 时按 `_id` 匹配，否则按整行内容哈希匹配（`EXPLAIN ANALYZE` 的结果行同样参与基线、差异与 `--diff-only`）；同一 `_id` 其他字段变化记为**变更**，新出现的行记为**新增**，上一轮有而本轮没有的记为**删除**。展示规则：`--diff`（以及 auto 命中时）显示本轮完整结果，新增行绿色、变更行黄色，末尾一行摘要 `Added X, Changed Y, Removed Z`，摘要后以简短列表列出被删除行的标识（`_id` 或整行，最多前 10 条，超出写 `... and N more`）。`--diff-only` 只显示新增和变更行及摘要，不显示未变化行；本轮无变化时仍打印头部并输出 `No changes.`，用于确认监控仍在运行。`vertical` 格式按字段行高亮变化的字段（新增行整行绿色），不破坏原有键值排版。
+- **大小上限与截断**：基线只保留一份。达到上限（10,000 行或 8 MiB）时本轮回退为完整纯输出并只提示一次 `diff disabled: result too large`，随后本次监控循环持续禁用差异，避免无限占用内存。`\limit` 截断后的结果参与差异计算，与实际展示保持一致。
+- **基线重置边界**：新查询开始监控、`\connect` 成功切换连接、单次查询失败结束循环、Ctrl-C 退出循环时都会清空基线；循环中每轮查询成功时，即便在分页器里按 `q` 跳过本轮显示，基线仍更新为本轮结果，避免下一轮漏报真实变化。
 - **仅重放只读查询**：上一条语句必须是成功执行的只读查询：SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`（`countDocuments`、`count`、`estimatedDocumentCount`）或 `EXPLAIN`。刚启动、上一条是元命令（如 `\format`、`use`）或上一条是写操作/DDL 时明确报错、不进入循环。`INSERT`/`UPDATE`/`DELETE`、DDL 及包含 `$out`/`$merge` 的聚合管道一律拒绝，提示 `\watch 只重放只读查询`。
 - **重放查询文本本身**：每轮重新求值变量与当前库上下文；`\watch` 自身不覆盖“上一条查询”记录，因此连续输入 `\watch` 或修改间隔仍监控同一查询。
 - **时序与中断**：首轮立即执行，之后每轮在上一次执行**完成后**等待 `interval`，不会并发重叠。等待或循环期间按 Ctrl-C 立即中断并回到提示符，不退出 shell，`db`、变量、`\limit`、`\timing` 等状态保持不变。
@@ -476,7 +483,7 @@ mongo-go completion fish > ~/.config/fish/completions/mongo-go.fish
 
 REPL 内 Tab 补全在交互式 REPL 提示符按 `Tab` 时触发（仅在 TTY 下启用），可补全：
 
-- **元命令**：行首补全 `\connect`、`\watch`、`\history`、`\pset`、`\format`、`\out`、`\limit`、`\timing`、`\e`、`\?`、`\d`、`\o`、`\sql`，以及已知参数值（`\format table/json/csv/tsv/markdown/vertical`、`\pset pager on/off/always/default`、`\history clear`、`\timing on/off`、`\limit`）。
+- **元命令**：行首补全 `\connect`、`\watch`、`\history`、`\pset`、`\format`、`\out`、`\limit`、`\timing`、`\e`、`\?`、`\d`、`\o`、`\sql`，以及已知参数值（`\format table/json/csv/tsv/markdown/vertical`、`\watch --diff/--no-diff/--diff-only`、`\pset pager on/off/always/default`、`\history clear`、`\timing on/off`、`\limit`）。
 - **SQL 模式**：关键字大小写不敏感匹配并补全为大写（`SELECT`、`FROM`、`WHERE`、`JOIN` 等），`FROM`/`JOIN`/`INTO`/`UPDATE` 后补集合名，能确定所属集合时补字段名（含 `alias.field` 限定形式）。
 - **JS 模式**：`db.` 后补当前库集合名，`db.<集合>.` 后补方法名（`find`、`findOne`、`aggregate`、`insertOne`、`countDocuments` 等），`use ` 后补库名，`show ` 后补 `dbs`/`collections` 等目标，以及当前会话 JS 变量名。
 

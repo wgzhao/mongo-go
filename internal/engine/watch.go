@@ -36,6 +36,7 @@ type watchOptions struct {
 	intervalSeconds float64
 	count           int
 	hasCount        bool
+	diff            watchDiffMode
 }
 
 func isWatchStatement(stmt string) bool {
@@ -64,39 +65,75 @@ func containsWatchInvocation(input string) bool {
 	return false
 }
 
+const watchUsage = `usage: \watch [interval] [count] or \watch [--diff|--no-diff|--diff-only] [interval] [count]`
+
 func parseWatchArgs(args []string, interactive bool) (watchOptions, error) {
 	opts := watchOptions{
 		interval:        time.Duration(defaultWatchIntervalSeconds * float64(time.Second)),
 		intervalSeconds: defaultWatchIntervalSeconds,
+		diff:            watchDiffAuto,
 	}
-	if len(args) > 2 {
-		return opts, fmt.Errorf(`too many arguments for \watch: usage: \watch [interval] [count]`)
+	positional := make([]string, 0, 2)
+	seenOption := false
+	for _, arg := range args {
+		switch arg {
+		case "--diff", "--no-diff", "--diff-only":
+			if seenOption {
+				modeName := "--diff"
+				if opts.diff == watchDiffOff {
+					modeName = "--no-diff"
+				} else if opts.diff == watchDiffOnly {
+					modeName = "--diff-only"
+				}
+				if modeName == arg {
+					return opts, fmt.Errorf(`duplicate \watch option %q: options may be given at most once; %s`, arg, watchUsage)
+				}
+				return opts, fmt.Errorf(`\watch options %q and %q are mutually exclusive: %s`, modeName, arg, watchUsage)
+			}
+			seenOption = true
+			switch arg {
+			case "--diff":
+				opts.diff = watchDiffForce
+			case "--no-diff":
+				opts.diff = watchDiffOff
+			case "--diff-only":
+				opts.diff = watchDiffOnly
+			}
+		default:
+			if strings.HasPrefix(arg, "--") {
+				return opts, fmt.Errorf(`unknown \watch option %q: expected --diff, --no-diff, or --diff-only; %s`, arg, watchUsage)
+			}
+			positional = append(positional, arg)
+		}
 	}
-	if len(args) >= 1 {
-		v, err := strconv.ParseFloat(strings.TrimSpace(args[0]), 64)
+	if len(positional) > 2 {
+		return opts, fmt.Errorf(`too many arguments for \watch: %s`, watchUsage)
+	}
+	if len(positional) >= 1 {
+		v, err := strconv.ParseFloat(strings.TrimSpace(positional[0]), 64)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-			return opts, fmt.Errorf(`invalid \watch interval %q: expected a number of seconds greater than 0 (e.g. \watch 0.5 or \watch 2)`, args[0])
+			return opts, fmt.Errorf(`invalid \watch interval %q: expected a number of seconds greater than 0 (e.g. \watch 0.5 or \watch 2)`, positional[0])
 		}
 		if v > float64(math.MaxInt64)/float64(time.Second) {
-			return opts, fmt.Errorf(`invalid \watch interval %q: value is too large`, args[0])
+			return opts, fmt.Errorf(`invalid \watch interval %q: value is too large`, positional[0])
 		}
 		dur := time.Duration(v * float64(time.Second))
 		if dur < time.Nanosecond {
-			return opts, fmt.Errorf(`invalid \watch interval %q: interval is too small; minimum is 1ns (0.000000001s)`, args[0])
+			return opts, fmt.Errorf(`invalid \watch interval %q: interval is too small; minimum is 1ns (0.000000001s)`, positional[0])
 		}
 		opts.intervalSeconds = v
 		opts.interval = dur
 	}
-	if len(args) >= 2 {
-		raw := strings.TrimSpace(args[1])
+	if len(positional) >= 2 {
+		raw := strings.TrimSpace(positional[1])
 		n, err := strconv.Atoi(raw)
 		if err != nil || n <= 0 {
-			return opts, fmt.Errorf(`invalid \watch count %q: expected a positive integer (e.g. \watch 2 5)`, args[1])
+			return opts, fmt.Errorf(`invalid \watch count %q: expected a positive integer (e.g. \watch 2 5)`, positional[1])
 		}
 		opts.count = n
 		opts.hasCount = true
 	}
-	if !interactive && !opts.hasCount {
+	if !interactive && !opts.hasCount && (opts.diff == watchDiffAuto || opts.diff == watchDiffOff) {
 		return opts, fmt.Errorf(`\watch requires an explicit count in non-interactive mode (scripts, pipes, --eval): usage: \watch [interval] <count>`)
 	}
 	return opts, nil
@@ -109,6 +146,9 @@ func (e *Engine) handleWatchCommand(args []string) error {
 	}
 	if e.outFile != nil {
 		return fmt.Errorf(`\watch cannot run while \out is active; close the output file first with \out (请先关闭 \out 导出)`)
+	}
+	if err := e.validateWatchDiffArgs(opts); err != nil {
+		return err
 	}
 	var query string
 	switch e.lastQueryState {
@@ -142,22 +182,37 @@ func (e *Engine) runWatchCommand(opts watchOptions, query string) error {
 		e.watchMu.Unlock()
 	}()
 
+	state := &watchDiffState{}
 	for iteration := 1; ; iteration++ {
 		if ctx.Err() != nil {
+			state.resetBaseline()
 			return nil
 		}
 		header := formatWatchHeader(e.watchNowTime(), opts.intervalSeconds, query)
-		err := e.runWatchRound(ctx, header, query)
+		mode := e.resolveWatchDiffMode(opts.diff)
+		if mode == watchDiffOff || state.disabled {
+			state.resetBaseline()
+			mode = watchDiffOff
+		}
+		var err error
+		if mode == watchDiffOff {
+			err = e.runWatchRound(ctx, header, query)
+		} else {
+			err = e.runWatchRoundDiff(ctx, header, query, mode, state)
+		}
 		if ctx.Err() != nil {
+			state.resetBaseline()
 			return nil
 		}
 		if err != nil {
+			state.resetBaseline()
 			return err
 		}
 		if opts.hasCount && iteration >= opts.count {
 			return nil
 		}
 		if !e.waitWatchInterval(ctx, opts.interval) {
+			state.resetBaseline()
 			return nil
 		}
 	}
@@ -231,8 +286,12 @@ func formatWatchHeader(now time.Time, intervalSeconds float64, query string) str
 		oneLine)
 }
 
+func (e *Engine) watchShouldClearScreen() bool {
+	return e.watchOutputTTY() && e.watchDiffAllowedFormat()
+}
+
 func (e *Engine) runWatchRound(ctx context.Context, header, query string) error {
-	if e.watchOutputTTY() {
+	if e.watchShouldClearScreen() {
 		// Clear screen before each iteration only when both input and output are
 		// terminals, so redirecting stdout never writes escape sequences to a file.
 		fmt.Fprint(e.baseOut, "\033[H\033[2J")
@@ -242,6 +301,50 @@ func (e *Engine) runWatchRound(ctx context.Context, header, query string) error 
 	_, err := e.runWatchQuery(ctx, query)
 	scope.finishContext(e, ctx)
 	return err
+}
+
+func (e *Engine) runWatchRoundDiff(ctx context.Context, header, query string, mode watchDiffMode, state *watchDiffState) error {
+	if e.watchShouldClearScreen() {
+		fmt.Fprint(e.baseOut, "\033[H\033[2J")
+	}
+	scope := e.beginPagerCapture()
+	fmt.Fprintln(e.baseOut, header)
+	col := newWatchCollector(e, e.sqlFormat, e.watchColorEnabled())
+	prevCollector := e.watchCollector
+	e.watchCollector = col
+	defer func() { e.watchCollector = prevCollector }()
+	_, err := e.runWatchQuery(ctx, query)
+	e.watchCollector = prevCollector
+	if err != nil {
+		scope.finishContext(e, ctx)
+		state.resetBaseline()
+		return err
+	}
+	col.finish()
+	if col.tooLarge {
+		if col.hasRaw && !col.overflow {
+			e.renderWatchRaw(col, mode, state)
+		} else if !state.disabled {
+			if !state.warned {
+				fmt.Fprintln(e.out, watchDiffDisabledMessage)
+				state.warned = true
+			}
+			state.disabled = true
+			state.resetBaseline()
+		}
+		col.emitTrailing(e)
+		scope.finishContext(e, ctx)
+		return nil
+	}
+	switch {
+	case col.hasRaw:
+		e.renderWatchRaw(col, mode, state)
+	case col.captured:
+		e.renderWatchDocs(col, mode, state)
+	}
+	col.emitTrailing(e)
+	scope.finishContext(e, ctx)
+	return nil
 }
 
 func (e *Engine) runWatchQuery(ctx context.Context, query string) (bool, error) {
