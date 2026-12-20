@@ -351,10 +351,10 @@ mongo-go mydb --shell --eval 'use shop; var threshold = 10'
 Init scripts (`--shell init.js`, `--shell --eval "..."`) can run `\connect <mongodb-uri>` one or more times before the REPL starts, including when the process started with `--nodb`:
 
 ```js
-// init.js
-\connect mongodb://alice:secret@db-b.example.com:27017/shop
-\connect mongodb://bob:secret@db-c.example.com:27017/reporting
-use reporting
+// init.js (separate shell meta-commands with semicolons)
+\connect mongodb://alice:secret@db-b.example.com:27017/shop;
+\connect mongodb://bob:secret@db-c.example.com:27017/reporting;
+use reporting;
 ```
 
 ```bash
@@ -451,6 +451,20 @@ SELECT name, active FROM users WHERE active = true;
 - **State reset scope**: on success the previous-query record used by `\watch` is cleared (so an old query is never replayed against the new server/database), old server cursors are closed, and old cursors plus old `db.getMongo()` / `db` / collection handles throw an explicit `connection switched/closed (连接已切换/已关闭)` error instead of hanging or returning stale data. Ordinary JS variables are preserved by value; client preferences `\limit`, `\timing`, `\format`, and `\pset`/pager are preserved. The REPL prompt updates to the new connection/database.
 - **Safety switches stay bound**: `--readonly`, `--dry-run`, and `--yes` are process-level policies and remain in effect after `\connect` (writes stay blocked under `--readonly` and previewed under `--dry-run`). `--nodb` can be followed by `\connect <uri>` to attach a real connection, after which behavior matches a normal connection. Changing a safety mode requires restarting the process.
 - **Credential redaction & history**: passwords never appear in stdout, stderr, error messages, the connection summary, or the prompt. `\connect` commands containing URI credentials are saved in REPL history **redacted** (for example `mongodb://user:***@host/db`), and existing history entries are cleaned on startup like other credential-bearing commands.
+
+## Task Guides
+
+Step-by-step, copyable guides for common operational tasks:
+
+- [Slow Query Troubleshooting](docs/guides/en/slow-query.md) — `EXPLAIN ANALYZE SELECT` columns, `\format json` fields, `COLLSCAN` advice, and `\watch --diff`.
+- [Continuous Observation with `\watch`](docs/guides/en/watch.md) — interval/count, TTY diff highlighting and `--diff-only`, non-TTY count, `\out` exports, and machine-readable formats.
+- [Init Scripts & Automation](docs/guides/en/init-automation.md) — `--shell init.js` vs `--eval`, failure exit codes, init `\connect`, leftover `\out`, `--readonly`, and `--no-history`.
+- [Multi-Environment Switching (`\connect`)](docs/guides/en/connect.md) — runtime URI switching, failure preservation, TLS URI precedence, redaction, and `\watch` reset.
+- [SQL Mode: Getting Started & Migration](docs/guides/en/sql-migration.md) — mysql/psql-style queries, three-valued `NULL` semantics, equality `JOIN` limits, unsupported syntax, and [SQL Support Matrix](docs/sql-support.md).
+- [REPL Productivity](docs/guides/en/repl-efficiency.md) — Tab completion coverage/cache/sampling, history, `\e`, `\hints`, `\?`, and [mongosh compatibility](docs/mongosh-compat.md).
+- [Shell Completion Installation & Troubleshooting](docs/guides/en/shell-completion.md) — `mongo-go completion bash|zsh|fish` temporary/persistent installs, outer vs REPL completion, and fixes.
+
+Chinese guides: [任务指南](README_zh.md#任务指南).
 
 ## CLI Options
 

@@ -338,10 +338,10 @@ mongo-go mydb --shell --eval 'use shop; var threshold = 10'
 初始化脚本（`--shell init.js`、`--shell --eval "..."`）可在进入 REPL 前执行一次或多次 `\connect <mongodb-uri>`，启动参数为 `--nodb` 时同样可以接入真实连接：
 
 ```js
-// init.js
-\connect mongodb://alice:secret@db-b.example.com:27017/shop
-\connect mongodb://bob:secret@db-c.example.com:27017/reporting
-use reporting
+// init.js（多条 shell 元命令用分号分隔）
+\connect mongodb://alice:secret@db-b.example.com:27017/shop;
+\connect mongodb://bob:secret@db-c.example.com:27017/reporting;
+use reporting;
 ```
 
 ```bash
@@ -438,6 +438,20 @@ SELECT name, active FROM users WHERE active = true;
 - **连接级状态重置范围**：切换成功后清空“上一条查询”记录（避免 `\watch` 把旧连接上的查询重放到新库），关闭旧连接上的游标；旧游标及旧 `db.getMongo()` / `db` / collection 句柄再次调用会抛出明确的 `connection switched/closed (连接已切换/已关闭)` 错误，而不是挂起或返回脏数据。普通 JS 变量按值保留，`\limit`/`\timing`/`\format`/`\pset` 等客户端偏好保留。切换成功后 REPL 提示符同步更新连接/库信息。
 - **安全开关绑定进程**：`--readonly`、`--dry-run`、`--yes` 等进程级安全策略跨 `\connect` 持续生效（切换后写操作仍被 `--readonly` 拒绝、`--dry-run` 仍只预览）；`--nodb` 启动后可用 `\connect <uri>` 接入真实连接，接入后行为与正常连接一致。切换安全模式必须重启进程。
 - **凭据脱敏与历史策略**：密码不会出现在 stdout、stderr、错误信息、连接摘要或提示符中。包含凭证的 `\connect` 命令在 REPL 历史中**脱敏保存**（例如 `mongodb://user:***@host/db`），启动时也会按同样规则清理已有历史中的凭据。
+
+## 任务指南
+
+按常见运维/开发任务整理的步骤化指南，命令可直接复制：
+
+- [慢查询排查](docs/guides/zh/slow-query.md) — `EXPLAIN ANALYZE SELECT` 各列含义、`\format json` 字段、`COLLSCAN` 索引建议与 `\watch --diff`。
+- [持续观察（`\watch`）](docs/guides/zh/watch.md) — 间隔/次数语法、TTY 差异高亮与 `--diff-only`、非 TTY 次数、`\out` 导出与机读格式。
+- [初始化脚本与自动化](docs/guides/zh/init-automation.md) — `--shell init.js` 与 `--eval` 差异、失败退出码、初始化 `\connect`、遗留 `\out`、`--readonly` 与 `--no-history`。
+- [多环境切换（`\connect`）](docs/guides/zh/connect.md) — 运行时 URI 切换、失败保留旧连接、TLS 以 URI 为准、凭据脱敏与 `\watch` 重置。
+- [SQL 模式上手与迁移](docs/guides/zh/sql-migration.md) — mysql/psql 风格查询、三值 `NULL` 语义、等值 `JOIN` 限制、不支持语法与 [SQL 支持矩阵](docs/sql-support.md)。
+- [REPL 效率](docs/guides/zh/repl-efficiency.md) — Tab 补全范围/缓存/采样、history、`\e`、`\hints`、`\?` 与 [mongosh 兼容性差异](docs/mongosh-compat.md)。
+- [Shell 补全安装与排查](docs/guides/zh/shell-completion.md) — `mongo-go completion bash|zsh|fish` 临时/持久安装、外层与 REPL 补全区别、常见不生效排查。
+
+English guides: [Task Guides](README.md#task-guides).
 
 ## 常用命令行参数
 
