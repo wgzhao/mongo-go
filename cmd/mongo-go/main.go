@@ -165,6 +165,44 @@ Pager (PAGER / \pset pager):
   pager with q preserves shell variables, current database, and session settings.
   Pager launch failures fall back to direct output without losing data.
 
+External Editor (\e, interactive REPL only):
+  \e           Open the current input buffer (including accumulated multi-line
+               continuation text) in an external editor. After saving and exiting,
+               the edited content is submitted once as ordinary REPL input (statement
+               splitting, SQL/JS detection, meta-commands, multi-line statements).
+               Arguments or extra content report a usage error without launching an
+               editor. \e itself is never recorded in history; edited content enters
+               history redacted and updates the previous read-only query for \watch.
+               Successful submission clears the buffer/continuation state.
+  Selection    Priority: $VISUAL -> $EDITOR -> platform default (vi on Unix-like
+               systems, notepad on Windows). Empty or whitespace-only values count as
+               unset and fall through. If the selected editor is unavailable, \e reports
+               an error explaining how to set EDITOR (for example export EDITOR="vim"
+               or export EDITOR="code -w"), preserves the buffer, and returns to the
+               prompt without hanging.
+  Arguments    Editor commands may include arguments (code -w, vim -f); commands
+               are split on whitespace respecting quotes and executed directly without
+               a shell on Unix and Windows. The editor reuses the user terminal
+               stdin/stdout/stderr and inherits the environment (TERM unchanged).
+  Terminal     Before launch terminal raw mode is exited and echo/signal handling is
+               restored; after the editor exits the REPL input state is restored even
+               on non-zero exit or crash.
+  Temp file    os.CreateTemp in the system temp directory with mode 0600 and a
+               recognizable mongo-go-edit-*.js or .sql name; only the current buffer
+               is written (no logs/history). Always removed after success, failure, or
+               Ctrl-C. Read-back is capped at 1 MiB; oversized content is rejected with
+               an error and never executed.
+  Cancel/Exit  Newlines are normalized. Empty/whitespace-only or deleted files cancel
+               without executing or changing the previous-query record. A non-zero
+               editor exit prints "Editor exited with status N; nothing executed." and
+               preserves the original buffer without executing or updating history/last
+               query.
+  Execution    Edited content follows normal input rules: --readonly/--dry-run apply
+               (no bypass), \out active writes output to the export file, and password
+               redaction still applies. Scripts, --eval, non-TTY stdin, and --shell init
+               inputs reject \e with an explicit error (non-zero exit in scripts) and
+               never launch an editor.
+
 Runtime Connect (\connect [<mongodb-uri>]):
   \connect <mongodb-uri>
                Reconnect live at runtime. Only mongodb:// and mongodb+srv:// URIs
@@ -330,7 +368,8 @@ Known boundaries:
 Interactive help:
   help() / help("<topic>")     Show overview or topic help
   Topics: sql, find, format, crud, index, describe, cluster, connect, shell, pset, watch
-  Shell history: \history [n] (default 20), \history clear; --no-history disables persistence`)
+  Shell history: \history [n] (default 20), \history clear; --no-history disables persistence
+  External editor: \e (interactive REPL only; $VISUAL/$EDITOR/default; 0600 temp file; 1 MiB read limit)`)
 		return 0
 	}
 

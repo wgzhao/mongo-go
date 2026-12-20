@@ -41,7 +41,7 @@
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
 - **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE`、`EXPLAIN` 及 `EXPLAIN ANALYZE`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
-  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`，以及运行时切换连接 `\connect [<mongodb-uri>]`、`\history [n]`、`\history clear`。
+  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`，以及运行时切换连接 `\connect [<mongodb-uri>]`、`\history [n]`、`\history clear`、`\e`（交互式 REPL 外部编辑器）。
   - BSON 构造函数：`ObjectId()`（同时支持 `new ObjectId()` 与静态 `ObjectId.isValid()`）、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - `mongosh` 兼容辅助 API：`ObjectId.isValid(value)` 严格按 bson 语义判断且永不抛异常；`db.getMongo()` 提供 `getDB(name)` 与 `getDBNames()`；`EJSON.stringify` / `EJSON.parse` 支持 `ObjectId`、`Date`、`Decimal128`、`Long` 等驱动常用类型的 relaxed/canonical 往返。完整支持清单、不支持入口与替代写法见 [mongosh 兼容性差异说明](docs/mongosh-compat.md)。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
@@ -340,6 +340,17 @@ PAGER='less -SR' mongo-go mydb
 - **命令与展示**：`\history [n]` 显示最近 `n` 条（默认 `20`），遵循 `\pset pager`，输出中的凭据保持脱敏。`\history clear` 清空内存与历史文件并给出提示。`\history` 已加入 `\?` 与 `help("shell")` 帮助；`\watch` 循环期间不会重复追加历史，`\out` 等元命令照常记录。
 - **脱敏策略**：写入前与展示时统一复用 `\connect` 脱敏逻辑并替换为 `***`：MongoDB URI 中的用户信息与 `?password=` 查询参数、单行 `db.auth(...)`、`--password`/`-p` 值以及 `MONGO_GO_PASSWORD`。启动时会原子清理已有历史中的明文凭据（权限 `0600`），`\history` 输出同样保持脱敏。
 
+### 外部编辑器（`\e`）
+
+`\e` 在交互式 TTY REPL 中打开当前输入缓冲区到外部编辑器。如果当前处于多行续行状态（例如未闭合的括号或跨行 SQL），初始文件内容就是已累积的缓冲区文本。保存退出后，编辑结果会按一次普通 REPL 输入提交：沿用现有语句拆分、SQL/JS 模式判定、元命令处理与多行语句执行；提交后清空当前缓冲区与续行状态；密码类内容在写入历史前仍按规则脱敏；只读查询会更新供 `\watch` 重放的上一条查询记录。`\e` 命令本身不会单独记入历史，避免上箭头重复。带参数或多余内容（例如 `\e file.js`，保留给后续可能的功能）会给出用法错误且不启动编辑器。
+
+- **编辑器选择**：优先级为 `$VISUAL`，其次 `$EDITOR`，最后是平台默认编辑器（Unix 类系统为 `vi`，Windows 为 `notepad`）。空字符串或纯空白视为未设置并继续下一个。选中的编辑器不可用时会报错并说明如何设置 `EDITOR`（例如 `export EDITOR="vim"` 或 `export EDITOR="code --wait"`），保留当前缓冲区并回到提示符，不会挂起。
+- **参数与引号**：编辑器命令支持带参数（如 `code --wait`、`vim -f`），按空白拆分并支持单引号/双引号，在 Unix 与 Windows 上都直接 `exec` 而不经过 shell。编辑器复用用户终端的 stdin/stdout/stderr，并继承环境变量（`$TERM` 等保持不变）。启动前会退出 raw/raw-mode、恢复回显与信号处理；编辑器退出后恢复 REPL 输入状态，即使编辑器非零退出或崩溃也不会把终端留在异常状态。
+- **临时文件**：使用 `os.CreateTemp` 建在系统临时目录，权限 `0600`，文件名可辨识（`mongo-go-edit-*.js` 或 `mongo-go-edit-*.sql`）。只写入当前缓冲区内容（不写日志、不进历史），无论编辑器成功、失败还是被 Ctrl-C 中止都会清理临时文件。回读上限为 1 MiB（1048576 字节），超限时拒绝执行并提示，不会卡死或耗尽内存。
+- **取消与非零退出**：统一换行符（`\r\n`/`\r` 转为 `\n`）。内容为空或只有空白、以及编辑器删除文件都视为取消：不执行、不修改上一条查询记录。编辑器非零退出时打印 `Editor exited with status N; nothing executed.`，不执行、不更新历史或上一条查询记录，并保留原缓冲区内容便于重新编辑。
+- **安全与输出**：`--readonly` 与 `--dry-run` 对 `\e` 编辑出的内容照常生效（不能成为绕过入口）；`\out` 激活期间允许 `\e`，执行输出按 `\out` 规则写入文件；密码类内容仍遵循脱敏。
+- **非交互拒绝**：脚本、`--eval`、非 TTY stdin/管道以及 `--shell` 初始化脚本调用 `\e` 会明确报错并拒绝启动编辑器（脚本中按失败非零退出）。
+
 ### 实时查询监控（`\watch [interval] [count]`）
 
 `\watch` 按固定间隔重放上一条只读查询，用于持续观察数据变化而无需重复输入。`interval` 单位为秒（默认 `2`，支持 `0.5` 等小数，必须大于 `0`，且转换后的间隔至少为 `1ns`，避免近似 0 的间隔无等待刷屏）；`count` 为正整数。交互 TTY 下省略 `count` 会持续循环直到 Ctrl-C；而管道、重定向、脚本、`--eval`、`--shell` 初始化阶段**必须**显式给出 `count`，否则直接报错说明需要次数，避免无限循环挂住调用方。`0`、负数、非数字、`count` 为 0/负数/小数或多余参数会给出可操作错误并回到提示符（脚本/`--eval` 中非零退出）。
@@ -465,7 +476,7 @@ mongo-go completion fish > ~/.config/fish/completions/mongo-go.fish
 
 REPL 内 Tab 补全在交互式 REPL 提示符按 `Tab` 时触发（仅在 TTY 下启用），可补全：
 
-- **元命令**：行首补全 `\connect`、`\watch`、`\history`、`\pset`、`\format`、`\out`、`\limit`、`\timing`、`\?`、`\d`、`\o`、`\sql`，以及已知参数值（`\format table/json/csv/tsv/markdown/vertical`、`\pset pager on/off/always/default`、`\history clear`、`\timing on/off`、`\limit`）。
+- **元命令**：行首补全 `\connect`、`\watch`、`\history`、`\pset`、`\format`、`\out`、`\limit`、`\timing`、`\e`、`\?`、`\d`、`\o`、`\sql`，以及已知参数值（`\format table/json/csv/tsv/markdown/vertical`、`\pset pager on/off/always/default`、`\history clear`、`\timing on/off`、`\limit`）。
 - **SQL 模式**：关键字大小写不敏感匹配并补全为大写（`SELECT`、`FROM`、`WHERE`、`JOIN` 等），`FROM`/`JOIN`/`INTO`/`UPDATE` 后补集合名，能确定所属集合时补字段名（含 `alias.field` 限定形式）。
 - **JS 模式**：`db.` 后补当前库集合名，`db.<集合>.` 后补方法名（`find`、`findOne`、`aggregate`、`insertOne`、`countDocuments` 等），`use ` 后补库名，`show ` 后补 `dbs`/`collections` 等目标，以及当前会话 JS 变量名。
 

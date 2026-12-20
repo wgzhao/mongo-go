@@ -259,7 +259,7 @@ func TestCompleterMetaCommandsAndArguments(t *testing.T) {
 		full[`\`+suffix] = true
 	}
 	for _, name := range []string{
-		`\connect`, `\watch`, `\history`, `\pset`, `\format`, `\out`, `\limit`, `\timing`, `\?`, `\d`, `\sql`,
+		`\connect`, `\watch`, `\history`, `\pset`, `\format`, `\out`, `\limit`, `\timing`, `\e`, `\?`, `\d`, `\sql`,
 	} {
 		if !full[name] {
 			t.Fatalf("meta completion missing %q in %v", name, got)

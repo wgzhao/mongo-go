@@ -87,6 +87,11 @@ type RunOptions struct {
 	// completionProvider overrides the metadata provider used by Tab
 	// completion in tests; nil uses the engine.
 	completionProvider completionProvider
+
+	// ExternalEditor overrides the external editor executor, temp directory,
+	// and environment lookup used by the REPL \e meta-command. Nil uses the
+	// production defaults (os/exec, os.TempDir, os.LookupEnv, os.Stdin/out/err).
+	ExternalEditor *ExternalEditorOptions
 }
 
 func replIsInteractive(opts RunOptions) bool {
@@ -149,7 +154,6 @@ func RunWithOptions(session *client.Session, eng *engine.Engine, opts RunOptions
 	}
 	eng.SetHistory(store)
 
-	var buf strings.Builder
 	var cachedHighlight atomicHighlightState
 
 	var comp completionProvider = eng
@@ -219,14 +223,58 @@ func RunWithOptions(session *client.Session, eng *engine.Engine, opts RunOptions
 		stopSig()
 	}()
 
+	loopCfg := replLoopConfig{
+		session:         session,
+		eng:             eng,
+		store:           store,
+		stderr:          stderr,
+		interactive:     replIsInteractive(opts),
+		useColor:        opts.UseColor,
+		editor:          opts.ExternalEditor,
+		highlight:       &cachedHighlight,
+		suspendTerminal: func() func() { return suspendREPLTerminal(cfg.FuncExitRaw) },
+	}
+	return runREPLLoop(rl, loopCfg)
+}
+
+type replLineEditor interface {
+	ReadLine() (string, error)
+	SetPrompt(string)
+	SaveToHistory(string) error
+}
+
+type replLoopConfig struct {
+	session         *client.Session
+	eng             *engine.Engine
+	store           *HistoryStore
+	stderr          io.Writer
+	interactive     bool
+	useColor        bool
+	editor          *ExternalEditorOptions
+	highlight       *atomicHighlightState
+	suspendTerminal func() func()
+}
+
+func runREPLLoop(le replLineEditor, cfg replLoopConfig) error {
+	var buf strings.Builder
+	cachedHighlight := cfg.highlight
+	if cachedHighlight == nil {
+		cachedHighlight = &atomicHighlightState{}
+	}
+
+	suspendTerminal := cfg.suspendTerminal
+	if suspendTerminal == nil {
+		suspendTerminal = func() func() { return suspendREPLTerminal(nil) }
+	}
+
 	for {
 		if buf.Len() == 0 {
-			rl.SetPrompt(session.Prompt())
+			le.SetPrompt(cfg.session.Prompt())
 		} else {
-			rl.SetPrompt("... ")
+			le.SetPrompt("... ")
 		}
 
-		line, err := rl.ReadLine()
+		line, err := le.ReadLine()
 		if err != nil {
 			if errors.Is(err, readline.ErrInterrupt) {
 				buf.Reset()
@@ -239,11 +287,20 @@ func RunWithOptions(session *client.Session, eng *engine.Engine, opts RunOptions
 			return err
 		}
 
+		if cfg.interactive {
+			if args, matched := parseEditCommandLine(line); matched {
+				if exit := handleEditCommandLine(le, cfg, &buf, cachedHighlight, args, suspendTerminal); exit {
+					return nil
+				}
+				continue
+			}
+		}
+
 		// Redact credentials before recording in memory/persistent history.
 		// Keep readline's in-memory history in sync only when the store
 		// actually recorded the line (so consecutive duplicates do not appear
 		// twice in up-arrow history).
-		_ = recordHistoryIfNew(store, rl.SaveToHistory, line)
+		_ = recordHistoryIfNew(cfg.store, le.SaveToHistory, line)
 
 		if buf.Len() > 0 {
 			buf.WriteByte('\n')
@@ -252,7 +309,7 @@ func RunWithOptions(session *client.Session, eng *engine.Engine, opts RunOptions
 
 		code := buf.String()
 		if engine.IsIncomplete(code) {
-			if opts.UseColor {
+			if cfg.useColor {
 				cachedHighlight.Store(scanHighlightState(code))
 			}
 			continue
@@ -260,12 +317,120 @@ func RunWithOptions(session *client.Session, eng *engine.Engine, opts RunOptions
 		buf.Reset()
 		cachedHighlight.Store(highlightState{})
 
-		shouldExit, evalErr := eng.Eval(code)
+		shouldExit, evalErr := cfg.eng.Eval(code)
 		if evalErr != nil {
-			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
+			fmt.Fprintf(cfg.stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
 		}
 		if shouldExit {
 			return nil
 		}
 	}
+}
+
+// parseEditCommandLine recognizes a standalone \e meta-command (optionally
+// with trailing semicolons) and returns any extra arguments so callers can
+// report a usage error without launching an editor.
+func parseEditCommandLine(line string) ([]string, bool) {
+	clean := strings.TrimRight(strings.TrimSpace(line), "; ")
+	if clean == "" {
+		return nil, false
+	}
+	fields := strings.Fields(clean)
+	if len(fields) == 0 || !strings.EqualFold(fields[0], `\e`) {
+		return nil, false
+	}
+	return fields[1:], true
+}
+
+func handleEditCommandLine(
+	le replLineEditor,
+	cfg replLoopConfig,
+	buf *strings.Builder,
+	cachedHighlight *atomicHighlightState,
+	args []string,
+	suspendTerminal func() func(),
+) bool {
+	if len(args) > 0 {
+		fmt.Fprintln(cfg.stderr, `Error: usage: \e (opens the current input buffer in an external editor; no arguments are accepted)`)
+		return false
+	}
+	initial := buf.String()
+	restoreTerminal := suspendTerminal()
+	var (
+		result EditResult
+		err    error
+	)
+	func() {
+		defer func() {
+			if restoreTerminal != nil {
+				restoreTerminal()
+			}
+		}()
+		result, err = EditBuffer(initial, cfg.editor)
+	}()
+	if err != nil {
+		fmt.Fprintf(cfg.stderr, "Error: %s\n", config.RedactText(err.Error()))
+		return false
+	}
+	if result.ExitStatus != 0 {
+		fmt.Fprintf(cfg.stderr, "Editor exited with status %d; nothing executed.\n", result.ExitStatus)
+		return false
+	}
+	if result.Canceled {
+		return false
+	}
+
+	// Clear the accumulated buffer only after the editor produced executable
+	// content; failures and cancellation above preserve it for retry.
+	buf.Reset()
+	cachedHighlight.Store(highlightState{})
+
+	// The \e command itself is never recorded; the edited content enters
+	// history (redacted) like ordinary REPL input lines.
+	for _, line := range strings.Split(result.Content, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		_ = recordHistoryIfNew(cfg.store, le.SaveToHistory, line)
+	}
+
+	return evalEditedInput(cfg.eng, result.Content, cfg.stderr)
+}
+
+func evalEditedInput(eng *engine.Engine, content string, stderr io.Writer) bool {
+	var buf strings.Builder
+	for _, line := range strings.Split(content, "\n") {
+		if buf.Len() > 0 {
+			buf.WriteByte('\n')
+		}
+		buf.WriteString(line)
+		code := buf.String()
+		if engine.IsIncomplete(code) {
+			continue
+		}
+		buf.Reset()
+		if strings.TrimSpace(code) == "" {
+			continue
+		}
+		shouldExit, evalErr := eng.Eval(code)
+		if evalErr != nil {
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
+		}
+		if shouldExit {
+			return true
+		}
+	}
+	if buf.Len() > 0 {
+		code := buf.String()
+		if strings.TrimSpace(code) != "" {
+			shouldExit, evalErr := eng.Eval(code)
+			if evalErr != nil {
+				fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
+			}
+			if shouldExit {
+				return true
+			}
+		}
+	}
+	return false
 }
