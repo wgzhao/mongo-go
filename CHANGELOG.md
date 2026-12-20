@@ -5,20 +5,74 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-20
+
+### Highlights
+
+- **Schema & Index Inspection (#20)**: Added `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` field profiling and `SHOW INDEXES [FROM|ON] <coll>` with deterministic table/JSON output, bounded sampling, REPL completion, and consistent error handling.
+- **Error Guidance, Topic Help & Credential Safety (#21)**: Added actionable SQL/JS error hints, focused `help("<topic>")` topics, `MONGO_GO_PASSWORD` resolution, plaintext-free profiles, credential redaction across output/errors/history, and legacy profile/history migration.
+- **Unified WriteGuard (#22)**: Single session-level write guard covering JS, SQL, and raw commands with `--readonly`, `--dry-run`, `-y`/`--yes`, REPL confirmation, and the `0/1/2/3/4` exit-code contract.
 
 ### Added
 
-- **Unified WriteGuard Write Protection (`internal/engine/guard.go`, `internal/engine/collection.go`, `internal/engine/db.go`, `internal/engine/sql_exec.go`, `internal/sql/`, `internal/config/`, `cmd/mongo-go/`)**:
+- **Collection Schema Profiling & Index Inspection (#20) (`internal/engine/describe.go`, `internal/engine/show_indexes.go`, `internal/engine/inspect.go`, `internal/repl/`, `internal/sql/`)**:
+  - Added `DESCRIBE <coll> [LIMIT n]`, `DESC <coll> [LIMIT n]`, and `\d <coll> [n]` with default sample size `100` and valid explicit range `1-10000`. Also supports `SAMPLE`/bare `n` for `\d`.
+  - Sampling uses `EstimatedDocumentCount` and reports estimated totals as `~M`: when `M <= N`, fetches up to `N+1` documents and reports `(full scan)` with an exact `M` **only** when exhausted; when the estimate was too low and `N+1` documents exist, profiles only the first `N` and reports `(partial scan)` with `~M` (never below `N`); when `M > N`, uses `$sample` and reports `Sampled N of ~M documents (random sample)`.
+  - Profiles dotted field paths up to 2 nested levels, tracks BSON type shares, presence percentages, and examples truncated to 80 runes; caps display at 200 fields with a `... N more fields` note.
+  - Deterministic table output (`field`, `types`, `presence`, `example`) and clean structured output: sampling metadata goes to `stderr` for `json`/`csv`/`tsv` and any `\out` file redirection.
+  - Missing arguments and invalid `LIMIT` values report `SQL syntax error at line L, column C: ...` with `near:` and `hint: usage: DESCRIBE <collection> [LIMIT <1-10000>] or \d <coll> [n]`; nonexistent collections return `Collection "<db>.<coll>" not found.` (exit `1`).
+  - Added `SHOW INDEXES [FROM|ON] <coll>` (and `SHOW INDEX`) with columns `name`, `key`, `unique`, `sparse`, `expireAfterSeconds`, `partialFilterExpression`, `v`, `hidden`; exact key declaration order is preserved. JSON output emits stable types (`unique`/`sparse`/`hidden` booleans, `v`/`expireAfterSeconds` number or null, `partialFilterExpression` object or null); table/csv/tsv keep human-readable values. An existing collection with no indexes returns `No indexes found on collection "<db>.<coll>".` (exit `0`); a nonexistent collection errors with the same not-found message as `DESCRIBE` (exit `1`).
+  - Added REPL Tab completion and syntax highlighting for `DESCRIBE`/`DESC`/`\d` and `SHOW INDEXES`, while preserving JS expressions such as `desc = 1`, `desc()`, `desc.x`, `var desc = 1`, `print(desc)`, and `db.desc.find()`.
+
+- **Error Guidance & Help Topics (#21) (`internal/engine/guidance.go`, `internal/engine/help.go`, `internal/sql/errors.go`, `cmd/mongo-go/`)**:
+  - SQL lexer/parser errors now include absolute `line`/`column`, a `near:` snippet, and a `hint:` repair suggestion (including keyword did-you-mean, e.g. `FORM → FROM`); positions are absolute across `-f` files and stdin streams and relative for `--eval` and the REPL.
+  - Unknown JS methods provide did-you-mean candidates, explicit "not supported yet" guidance for common `mongosh` APIs (change streams, sessions/transactions, GridFS), or available-method and `db.runCommand(...)` suggestions, without altering custom property semantics.
+  - Added `help()` overview updates and focused `help("<topic>")` / `help <topic>` topics: `sql`, `find`, `format`, `crud`, `index`, `describe`, `cluster`, `shell`. Unknown topics return a stable sorted topic list (non-interactive exit `1`).
+
+- **Credential Redaction, `MONGO_GO_PASSWORD` & Secure Profiles (#21) (`cmd/mongo-go/auth.go`, `internal/config/`, `internal/repl/`)**:
+  - Added authentication password resolution with strict priority: explicit `-p <value>` / `--password=<value>` > bare `-p` interactive prompt > `MONGO_GO_PASSWORD` > TTY prompt (non-TTY errors with exit `1` before connecting). Bare `-p` in non-TTY mode does not fall back to `MONGO_GO_PASSWORD`.
+  - Disambiguated `-p <value>` from bare `-p`: a `-p` followed by a non-flag token is treated as the password value; use `--` before positional script paths/targets.
+  - `--save-profile` no longer persists plaintext passwords: URI passwords are stripped and the `password` field is omitted; a stderr notice is printed only when a password was actually provided/stripped. Legacy profiles containing plaintext passwords still load but emit a one-time stderr warning, and re-saving removes the secret.
+  - Added credential redaction (`***`) for connection URIs, `db.auth(...)` calls (including `db.getSiblingDB("admin").auth(...)`, `connect(...).auth(...)`, and single-line string-mechanism three-argument calls), profile listings, startup banners, and driver/server errors; sensitive fields in dry-run previews are also masked.
+  - History is redacted before being written, and an existing `~/.mongo_go_history` is atomically rewritten with credentials redacted on startup (mode `0600`, temp file also `0600`).
+
+- **Unified WriteGuard Write Protection (#22) (`internal/engine/guard.go`, `internal/engine/collection.go`, `internal/engine/db.go`, `internal/engine/sql_exec.go`, `internal/sql/`, `internal/config/`, `cmd/mongo-go/`)**:
   - Single session-level decision point `WriteGuard.Check(op, SafetyPolicy)` classifying operations as `OpRead`, `OpWrite`, `OpDestructive`, or `OpUnknown`; policy survives `db.getSiblingDB(...)`, `use`, and reconnects.
   - New CLI flags `--readonly`, `--dry-run`, and `-y` / `--yes` with strict priority `--readonly` > `--dry-run` > destructive confirmation > execute.
   - Fail-closed `runCommand` / `adminCommand` read whitelist with recursive `explain` validation and recursive `aggregate` pipeline / `$unionWith` scanning for `$out` (destructive) and `$merge` (write); `mapReduce` is read-only only for the document form `out: {inline: <truthy>}` with no other keys; string `out` values (including `"inline"`, which targets a collection named `inline`) and falsy/empty/other forms fail closed as write.
-  - Complete JS method coverage: added `save()`, `initializeOrderedBulkOp()` / `initializeUnorderedBulkOp()` (`.insert`, `.find().remove()/removeOne()/update()/updateOne()/replaceOne()`, `.execute()`), `db.createView()`, and `coll.mapReduce()`; all writes routed through WriteGuard. Empty-filter `deleteMany`/`updateMany`/`remove`/`update`/`findOneAnd*`, destructive bulk ops, `drop`/`dropDatabase`/`dropIndexes`/`$out` are destructive and require REPL confirmation or non-REPL `--yes`.
-  - `--dry-run` previews writes on stderr (`[dry-run] NOT EXECUTED: ...` + `DRY-RUN: nothing executed`) while stdout keeps only read-query data; JS writes return `{acknowledged:false, dryRun:true}`; SQL DML previews include the compiled command and `(matched: N)` estimate (or `matched: unavailable (timeout)`).
-  - SQL `UPDATE`/`DELETE` without `WHERE` no longer hard-fail at compile time: they compile to an empty filter and are classified destructive together with tautological `WHERE` forms (`TRUE`, `1`, `1=1` and parenthesized/`AND` combinations); migration requires `--yes` outside the REPL (or confirmation inside the REPL).
-  - Interactive REPL confirmation prompt on stderr (`WARNING: ... Continue? [y/N]: `); only `y`/`yes` executes, anything else cancels with zero changes and returns to the prompt. Non-REPL runs (`-f`, `--eval`, positional scripts, stdin/pipes) refuse destructive operations without `--yes`.
-  - Complete exit-code contract: `0` success, `1` query/syntax/runtime/help/password errors, `2` CLI usage errors, `3` safety refusals, `4` `--dry-run` previewed at least one write.
-- **Credential Redaction (`internal/config/redact.go`)**: `.auth("user", "password", "SCRAM-SHA-256")` three-argument calls now also redact the password argument.
+  - Complete JS method coverage: added `save()`, `initializeOrderedBulkOp()` / `initializeUnorderedBulkOp()` (`.insert`, `.find().remove()/removeOne()/update()/updateOne()/replaceOne()`, `.execute()`), `db.createView()`, and `coll.mapReduce()`; all writes routed through WriteGuard. Empty-filter `deleteMany`/`updateMany`/`remove`/`update`/`findOneAnd*`, destructive bulk ops, `drop`/`dropDatabase`/`dropIndexes`/`$out` are destructive and require REPL confirmation or non-REPL `--yes`. Ordinary writes such as `deleteOne`, `updateOne`, `replaceOne` (even with empty filters), `$merge`, `dropIndex(name)`, `renameCollection`, and `createIndex` do not prompt but remain blocked by `--readonly`/`--dry-run`.
+  - `--dry-run` previews writes on stderr (`[dry-run] NOT EXECUTED: ...` followed by `DRY-RUN: nothing executed`) while stdout keeps only read-query data; JS writes return `{acknowledged:false, dryRun:true}`; skipped aggregate `$out`/`$merge` results implement `toArray()` (returning `[]`) and `hasNext()` (returning `false`) so `aggregate([{$out:...}]).toArray()` no longer throws `TypeError`. SQL DML previews include the compiled command and a `(matched: N)` estimate (or `matched: unavailable (timeout)`).
+  - Destructive confirmation happens only in the interactive REPL (stderr `WARNING: ... Continue? [y/N]: `; only `y`/`yes` executes, anything else/EOF cancels with `Cancelled: no changes were made.`). Non-REPL runs (`-f`, `--eval`, positional scripts, stdin/pipes, even when stdin is a terminal) never prompt and refuse destructive operations without `--yes` (exit `3`). `--yes` only skips confirmation: it never overrides `--readonly` and never makes `--dry-run` execute.
+  - Complete exit-code contract: `0` success (including `--dry-run` with no write previews), `1` query/syntax/runtime/unknown help topic/missing password/nonexistent collection for `DESCRIBE`/`SHOW INDEXES`, `2` CLI usage errors, `3` safety refusals (also preserved in non-interactive JS even when `SecurityError` is caught in `try/catch`), `4` `--dry-run` previewed at least one write.
+
+### Changed
+
+- **SQL `UPDATE`/`DELETE` without `WHERE` (`internal/sql/compile_dml.go`, `internal/sql/where_safety_test.go`, `internal/engine/sql_exec.go`)**: Removed the compile-time hard error. Such statements now compile to an empty filter and are classified as destructive, together with tautological `WHERE` forms (`TRUE`, `1`, `1=1` and parenthesized/`AND` combinations). Non-tautological predicates such as `_id != null`, `a = a`, or `1 OR 0` remain ordinary writes.
+- **Profile storage & command-line password handling**: New profiles never store plaintext passwords; legacy profiles remain loadable with a one-time warning and are scrubbed on re-save. Bare `-p` prompts interactively and no longer falls back to `MONGO_GO_PASSWORD` in non-TTY mode.
+
+### Breaking Changes & Migration Guide
+
+- **SQL `UPDATE`/`DELETE` without `WHERE`**: no longer permanently rejected at compile time; it now compiles to an empty filter and enters the destructive WriteGuard path. Non-REPL runs require `--yes` (or use `--dry-run` to preview); inside the REPL confirm at the prompt (or pass `--yes`).
+- **Destructive confirmation rules**: outside the REPL (including `-f`, `--eval`, positional scripts, stdin, and pipes) destructive operations without `--yes` are refused and exit with code `3`; pass `--yes` / `-y` to execute them. `--yes` only skips confirmation and never overrides `--readonly` or lets `--dry-run` execute. A refused operation makes no change, but statements executed earlier in the same run are not rolled back; only `--dry-run` guarantees zero changes for the entire run.
+- **Plaintext profile passwords**: new profiles no longer save plaintext passwords. Use the `MONGO_GO_PASSWORD` environment variable or pass `-p` on the next connection; `--save-profile` strips any URI password and omits the password field. Existing profiles that still contain a plaintext password remain compatible and load with a one-time stderr warning; re-saving with `--save-profile` removes the plaintext secret.
+- **History redaction & migration**: commands are redacted before being written to history, and any existing `~/.mongo_go_history` is atomically rewritten with credentials redacted (mode `0600`) before the first new write. Single-line `db.auth("u","p")` and string-mechanism `db.auth("u","p","SCRAM-SHA-256")` calls are covered; object-option `db.auth("u","p",{...})` and multi-line `.auth(` calls are not covered (known boundary).
+- **`SHOW INDEXES` missing collections**: `SHOW INDEXES` on a nonexistent collection now writes `Collection "<db>.<coll>" not found.` to stderr and exits with code `1` (matching `DESCRIBE`). A friendly empty result with exit code `0` is returned only when the collection exists but has no indexes.
+- **Fail-closed raw commands & exit codes**: unknown server commands are refused under `--readonly` and `--dry-run` (exit `3`); `--readonly` is a client-side guard and does not replace a server-side read-only database user. Scripts relying on the old bare `-p` + `MONGO_GO_PASSWORD` fallback in non-TTY mode should use `-p <value>` or fix their credential source.
+
+### Known Boundaries
+
+- Single-line `db.auth("u","p",{ mechanism: ... })` (options-object third argument) and `.auth(` calls split across lines are not redacted; string-mechanism `db.auth("u","p","SCRAM-SHA-256")` is redacted.
+- A standalone JS variable/line named `desc` is parsed as the `DESC` command and reports a missing-collection error (confirmed trade-off; use another variable name or `DESCRIBE <coll>`).
+- Empty-filter `findOneAndDelete`/`findOneAndUpdate`/`findOneAndReplace` prompt for confirmation; `$merge` does not prompt; `$out` does prompt.
+- No rollback on refusal: only `--dry-run` guarantees zero changes for the entire run. A refused operation makes no change itself, but statements already executed earlier in the same run are not rolled back.
+- Confirmation only happens in the interactive REPL. `-f`, `--eval`, positional scripts, stdin, and pipes always use non-REPL rules (destructive operations require `--yes`) even when stdin is a terminal; in non-interactive JS runs, catching `SecurityError` in `try/catch` still leaves the process exit code at `3`.
+- `--readonly` is client-side allowlist interception (including recursive `explain`/`aggregate`/`mapReduce` classification) and cannot replace server-side read-only credentials; `mapReduce` is read-only only for `out: {inline: <truthy>}` with no other keys, while string `out` (including `"inline"`) is treated as a write.
+
+### Testing
+
+- Added inspect unit/CLI/integration tests covering DESCRIBE sampling branches (`full scan`, `partial scan`, `random sample`), nested paths, example truncation, 200-field cap, JSON/CSV/TSV and `\out` stderr metadata, invalid `LIMIT`/missing-arg positions, nonexistent collection errors, and `SHOW INDEXES` columns/types/empty results.
+- Added guidance/help/auth/profile/redaction/history tests covering error hints, topic help, password-source priority, legacy profile warnings and re-save scrubbing, credential redaction and redacted output, atomic history cleaning (`0600`), and `-p` argument disambiguation.
+- Added WriteGuard unit/CLI/integration tests covering policy priority, dry-run previews and exit code `4`, `--readonly` fail-closed commands, `mapReduce` out forms, destructive classification and confirmation, `--yes`/`-y`, bulk ops, SQL tautology detection, try/catch exit code `3`, and aggregate cursor compatibility.
 
 ## [0.6.0] - 2026-12-16
 

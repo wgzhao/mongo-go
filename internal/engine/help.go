@@ -48,10 +48,12 @@ var helpTopics = map[string]helpTopic{
 		},
 	},
 	"describe": {
-		summary: "Profile a collection's schema (field types, presence, examples) or inspect its indexes.",
+		summary: "Profile a collection's schema with DESCRIBE / DESC / \\d <coll> [LIMIT n] and inspect indexes with SHOW INDEXES [FROM|ON] <coll>. Default sample limit is 100 (valid range 1-10000). Totals come from EstimatedDocumentCount and are shown as ~M; M<=N is labeled (full scan) with an exact M only when exhausted, an underestimated M truncated at N is labeled (partial scan) with ~M, and M>N uses $sample labeled (random sample). Sampling notes go to stderr for json/csv/tsv and any \\out export. A nonexistent collection prints Collection \"<db>.<coll>\" not found. and exits 1 (an existing collection with no indexes returns a friendly empty result and exits 0). Missing DESCRIBE arguments or invalid LIMIT report line:column with a usage hint. A bare JS variable named desc is treated as the DESCRIBE command and reports a missing-collection error.",
 		examples: []string{
 			"DESCRIBE users",
+			"DESC orders LIMIT 500",
 			"\\d users 200",
+			"SHOW INDEXES FROM users",
 		},
 	},
 	"cluster": {
@@ -62,10 +64,13 @@ var helpTopics = map[string]helpTopic{
 		},
 	},
 	"shell": {
-		summary: "Shell navigation, database switching, profiles, history, and local helpers.",
+		summary: "Shell navigation, database switching, profiles, history, and local helpers. Password priority: explicit -p <value> > bare -p interactive prompt > MONGO_GO_PASSWORD > TTY prompt (non-TTY errors with exit 1; a bare -p in non-TTY does not fall back to MONGO_GO_PASSWORD). Profiles never store plaintext passwords; legacy profiles with plaintext passwords load with a one-time stderr warning and are cleaned by re-saving. History is redacted before writes and old history is atomically rewritten (mode 0600) on startup. Write safety: --readonly blocks all writes client-side (exit 3); --dry-run previews writes on stderr as \"[dry-run] NOT EXECUTED: ...\" plus \"DRY-RUN: nothing executed\" and returns exit 4 if any write was previewed; --yes / -y confirms destructive operations in non-REPL runs and skips REPL prompts (it never overrides --readonly or --dry-run). Priority: --readonly > --dry-run > confirmation (--yes / REPL) > execute. Confirmation only happens in the interactive REPL; -f/--eval/positional scripts/stdin/pipes use non-REPL rules. Destructive operations include empty-filter deleteMany/updateMany/remove/findOneAnd*, empty-filter multi-doc bulk writes, drop/dropDatabase/dropIndexes, aggregate $out, and SQL UPDATE/DELETE without WHERE or with a tautological WHERE. $merge, deleteOne, updateOne, replaceOne, dropIndex(name), renameCollection and createIndex do not prompt. A refused operation changes nothing, but earlier executed statements are not rolled back; only --dry-run guarantees zero changes. Exit codes: 0 success (including --dry-run with no write previews); 1 query/syntax/runtime/unknown help topic/missing password/DESCRIBE or SHOW INDEXES missing collection; 2 CLI usage error; 3 safety refusal (--readonly, unknown command under --dry-run, destructive without --yes; non-interactive JS try/catch still exits 3); 4 --dry-run previewed at least one write.",
 		examples: []string{
 			"show dbs",
 			"use shop",
+			"help(\"describe\")",
+			"mongo-go --readonly --eval 'db.users.find()' (CLI flag)",
+			"mongo-go --dry-run --eval 'db.users.insertOne({a:1})' (CLI flag)",
 		},
 	},
 }

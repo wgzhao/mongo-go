@@ -47,6 +47,7 @@
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
 - **统一写保护（`WriteGuard`）**：会话级唯一判定点将全部 JS/SQL/原始命令归类为只读、写入、破坏性、未知；支持 `--readonly`（拦截全部写入）、`--dry-run`（仅在 stderr 预览写入及 SQL `(matched: N)` 估算，不执行）与 `--yes` / `-y`（非交互模式确认破坏性操作）；交互式 REPL 对破坏性操作弹出确认。完整退出码 `0/1/2/3/4`。
+- **字段画像与索引查看**：`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` 基于有界采样展示字段类型、出现率与示例（默认采样 100，范围 1-10000；估算总数显示为 `~M`，并标注 `(full scan)`、`(partial scan)` 或 `(random sample)`）；`SHOW INDEXES [FROM|ON] <coll>` 输出列类型一致的索引表。不存在的集合返回 `Collection "<db>.<coll>" not found.` 且退出码为 1。
 
 ## 安装
 
@@ -56,7 +57,7 @@
 
 ```bash
 # 示例：Linux amd64（按需替换版本号、系统与架构）
-tar -xzf mongo-go_v0.6.0_linux_amd64.tar.gz
+tar -xzf mongo-go_v0.7.0_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
@@ -269,7 +270,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--host` | MongoDB 服务器地址 | `localhost` |
 | `--port` | MongoDB 端口 | `27017` |
 | `-u, --username` | 认证用户名 | |
-| `-p, --password` | 认证密码（`-p <值>` / `--password=<值>` 显式指定；裸 `-p` 交互提示；未指定时回退 `MONGO_GO_PASSWORD`） | |
+| `-p, --password` | 认证密码（`-p <值>` / `--password=<值>` 显式指定；裸 `-p` 交互提示，非 TTY 下直接退出码 1 且不回退 `MONGO_GO_PASSWORD`；未指定密码来源时回退 `MONGO_GO_PASSWORD`） | |
 | `--authenticationDatabase` | 认证库（`authSource`） | 指定 `-u` 时默认 `admin` |
 | `--authenticationMechanism` | 认证机制（`SCRAM-SHA-256`、`SCRAM-SHA-1`、`X509` 等） | |
 | `--directConnection` | 强制直连单节点 | 单节点 seed 时默认 `true` |
@@ -305,12 +306,12 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 
 - **优先级**：`--readonly` > `--dry-run` > 破坏性确认（`--yes` / REPL）> 执行。
 - **`--readonly`**（仅为客户端保护，不替代服务端只读账号）：所有写入、破坏性操作与未知服务端命令均被拒绝，stderr 包含 `write blocked by --readonly`，退出码 `3`；`--yes` 与 `--dry-run` 均无效。只读查询正常执行。
-- **`--dry-run`**：只读查询正常执行；每条被拦截的写操作向 **stderr** 输出 `[dry-run] NOT EXECUTED: <操作摘要>` 及紧随其后的 `DRY-RUN: nothing executed`（stdout 永远只保留读查询数据）。JS 写方法返回 `{acknowledged:false, dryRun:true}`。SQL DML 预览包含编译后的命令与 `(matched: N)` 行数估算（沿用 `--timeout`，超时/失败输出 `matched: unavailable (timeout)`）。未知服务端命令在 `--dry-run` 下同样拒绝（退出码 `3`），`--yes` 不能绕过 `--dry-run`。
-- **破坏性确认**：仅交互式 REPL 会话弹出确认（stderr 输出 `WARNING: this will DELETE ALL DOCUMENTS in "<db>.<coll>". Continue? [y/N]: `，无时间戳）；仅 `y`/`yes`（不区分大小写）执行，其他输入/空输入/EOF 输出 `Cancelled: no changes were made.` 且零改动。非 REPL 场景（`-f`、`--eval`、位置脚本、stdin/管道）一律不弹确认：破坏性操作无 `--yes` 时直接拒绝并返回退出码 `3`。
+- **`--dry-run`**：只读查询正常执行；每条被拦截的写操作向 **stderr** 输出 `[dry-run] NOT EXECUTED: <操作摘要>` 及紧随其后的 `DRY-RUN: nothing executed`（stdout 永远只保留读查询数据）。JS 写方法返回 `{acknowledged:false, dryRun:true}`；被跳过的聚合 `$out`/`$merge` 结果同样支持 `toArray()`（返回 `[]`）与 `hasNext()`（返回 `false`），因此 `db.c.aggregate([{$out:"bak"}]).toArray()` 不会抛 `TypeError`。SQL DML 预览包含编译后的命令与 `(matched: N)` 行数估算（沿用 `--timeout`，超时/失败输出 `matched: unavailable (timeout)`）。未知服务端命令在 `--dry-run` 下同样拒绝（退出码 `3`），`--yes` 不能绕过 `--dry-run`。
+- **破坏性确认**：仅交互式 REPL 会话弹出确认（stderr 输出 `WARNING: this will DELETE ALL DOCUMENTS in "<db>.<coll>". Continue? [y/N]: `，无时间戳）；仅 `y`/`yes`（不区分大小写）执行，其他输入/空输入/EOF 输出 `Cancelled: no changes were made.` 且零改动。非 REPL 场景（`-f`、`--eval`、位置脚本、stdin/管道）一律不弹确认——即使 stdin 是终端——破坏性操作无 `--yes` 时直接拒绝并返回退出码 `3`。`--yes` 只跳过确认：既不覆盖 `--readonly`，也不让 `--dry-run` 执行。被拒绝的操作本身不产生改动，但同一运行中此前已执行的语句不会回滚；只有 `--dry-run` 保证全程零改动。
 - **服务端命令只读白名单（fail closed）**：放行 `find`、`count`、`distinct`、`explain`（递归校验内部命令）、`aggregate`（递归扫描 pipeline 及 `$unionWith`，无 `$out`/`$merge`）、`mapReduce`（仅文档形式 `out:{inline:<truthy>}` 且不含其他键时为只读；字符串 `out`（含 `"inline"`）代表目标集合名，归 Write）、`listDatabases`、`listCollections`、`listIndexes`、`dbStats`、`collStats`、`dataSize`、`buildInfo`、`hello`、`isMaster`、`ping`、`serverStatus`、`hostInfo`、`replSetGetStatus`、`replSetGetConfig`、`currentOp`、`connectionStatus`、`getParameter`、`getLog`、`getCmdLineOpts`、`usersInfo`、`rolesInfo`、`getMore`、`killCursors` 等；已知写入命令归 Write；`drop`、`dropDatabase`、`dropIndexes`（全删）、含 `$out` 的 `aggregate` 归 Destructive；未知命令归 Unknown，在 `--readonly` 与 `--dry-run` 下拒绝。
 - **破坏性操作精确清单**：无参/`undefined`/`{}` 过滤的 `deleteMany`、`updateMany`、`remove`、`update(..., {multi:true})`；空过滤的 `findOneAndDelete`、`findOneAndUpdate`、`findOneAndReplace`；`bulkWrite` 及 `initializeOrderedBulkOp`/`initializeUnorderedBulkOp` `.execute()` 中含空过滤多文档 `deleteMany`/`updateMany`/`remove`/`update` 操作；`drop()`、`dropDatabase()`、`dropIndexes()` / `dropIndexes("*")`；聚合 `$out`（含 `$unionWith` 子管道）；SQL 无 `WHERE` 或恒真 `WHERE`（`TRUE`、`1`、`1=1` 及其括号/`AND` 组合）。普通写入（`insert*`、`save`、`updateOne`、`replaceOne`、`deleteOne`、带过滤的多文档写删、`$merge`、`createIndex(es)`、`dropIndex(name)`、`renameCollection`、`createView`、`createCollection`、`createUser`/`dropUser`、`setProfilingLevel`、`killOp`、SQL `INSERT`/UPSERT 与带过滤的 `UPDATE`/`DELETE`）不触发确认，但仍受 `--readonly`/`--dry-run` 约束。
 - **SQL 迁移说明**：旧版“无 `WHERE` 直接报错”的硬阻断已移除；无 `WHERE` 的 `UPDATE`/`DELETE` 编译为空 filter 并交由 WriteGuard 按破坏性处理，非交互脚本请加 `--yes`（或 REPL 中确认），亦可用 `--dry-run` 预览。`_id != null`、`a = a`、`1 OR 0` 等非恒真条件仍归普通写入。
-- **退出码规范**：`0` 成功（含 `--dry-run` 全程无写预览）；`1` 查询/语法/运行时/未知 help 主题/缺密码错误；`2` 命令行参数或用法错误；`3` 安全拒绝（`--readonly`、`--dry-run` 未知命令、非 REPL 破坏性操作缺 `--yes`）；`4` `--dry-run` 至少预览过一次写操作。REPL 内单条命令失败或取消不改变进程退出码。
+- **退出码规范**：`0` 成功（含 `--dry-run` 全程无写预览）；`1` 查询/语法/运行时/未知 help 主题/缺密码错误，或 `DESCRIBE`/`SHOW INDEXES` 针对不存在的集合；`2` 命令行参数或用法错误；`3` 安全拒绝（`--readonly`、`--dry-run` 未知命令、非 REPL 破坏性操作缺 `--yes`）；`4` `--dry-run` 至少预览过一次写操作。非交互 JS 即使通过 `try/catch` 捕获 `SecurityError`，进程最终仍返回 `3`（若仅发生 dry-run 预览则为 `4`）。REPL 内单条命令失败或取消不改变进程退出码。
 
 ## 认证、Profile 与凭据安全
 
@@ -321,7 +322,9 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 3. `MONGO_GO_PASSWORD` 环境变量（加载 profile 或指定用户名需要密码时生效）
 4. TTY 交互提示输入；非 TTY 环境下在发起连接前直接报错并返回退出码 `1`
 
-Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 `password` 字段与 URI 密码；仅在确实传入/剥离了密码时才在 stderr 提示使用 `MONGO_GO_PASSWORD` 或下次连接传 `-p`。旧的含明文密码 profile 仍可正常加载使用，但会向 stderr 输出一次性安全警告；重新 `--save-profile` 保存即去除明文密码。连接 URI、`db.auth(...)` / `...auth(...)` 调用（含 `db.getSiblingDB("admin").auth(...)` 与 `connect(...).auth(...)`）、profile 列表、启动横幅与驱动/服务端报错中的凭据统一脱敏为 `***`。启动时会原子清洗已有的 `~/.mongo_go_history`（权限 `0600`），且每条命令写入历史前都会先脱敏。历史脱敏按单行处理：跨行拆分的 `db.auth(` 调用不会被识别为一次完整调用。
+裸 `-p`（第 2 级）明确要求交互式输入密码：在非 TTY 环境下直接报错并返回退出码 `1`，**不会**回退使用 `MONGO_GO_PASSWORD`。
+
+Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 `password` 字段与 URI 密码；仅在确实传入/剥离了密码时才在 stderr 提示使用 `MONGO_GO_PASSWORD` 或下次连接传 `-p`。旧的含明文密码 profile 仍可正常加载使用，但会向 stderr 输出一次性安全警告；重新 `--save-profile` 保存即去除明文密码。凭据脱敏（`***`）覆盖连接 URI、单行 `db.auth("u","p")` 调用（含字符串机制形式 `db.auth("u","p","SCRAM-SHA-256")`，以及 `db.getSiblingDB("admin").auth(...)` / `connect(...).auth(...)`）、profile 列表、启动横幅与驱动/服务端报错。第三参为对象的单行 `db.auth("u","p",{mechanism:...})` 与跨行 `.auth(` 调用尚未覆盖（见「已知边界」）。启动时（首次写入历史前）会将已有的 `~/.mongo_go_history` 原子重写并脱敏（权限 `0600`），且每条命令写入历史前都会先脱敏。历史脱敏按单行处理。
 
 > `-p` 参数说明：`-p` 后紧跟非 flag 参数会被视为密码值（`-p <值>`）。如果同时要传脚本路径或位置参数，请用 `--` 分隔（例如 `mongo-go -u alice -p secret -- script.js`）；不带值的裸 `-p` 会交互提示输入密码。
 
@@ -330,6 +333,15 @@ Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 
 - `help()` 输出总览；`help("<topic>")`（不区分大小写，也支持 `help <topic>`）输出对应主题的简明说明与示例，支持 `sql`、`find`、`format`、`crud`、`index`、`describe`、`cluster`、`shell`。未知主题在 stderr 输出 `Error: unknown help topic "<topic>"` 及稳定排序的可用主题列表（非交互退出码 `1`，REPL 回到提示符继续）。
 - SQL 词法/语法错误统一输出 `Error: SQL syntax error at line L, column C: ...`，附带 `near:` 片段与 `hint:` 修复建议（包含关键字拼写纠错，如 `FORM → FROM`）。`-f` 文件与 stdin 使用整个文件/流的绝对行列号（多语句切分后叠加每条语句起始偏移），`--eval` 与 REPL 从当前字符串/语句块的 `1:1` 起算。
 - 未知 JS 方法会给出拼写纠错候选（如 `Did you mean findOne?`）、对暂不支持的高频 `mongosh` API（change stream/watch、session/事务、GridFS）明确提示“暂不支持”及替代方案，或给出候选方法与 `db.runCommand(...)` 提示。`db.users.x = 1`、`typeof db.users.nonExistent` 等自定义属性保持正常 JS 语义。
+
+## 已知边界
+
+- **凭据脱敏**：单行 `db.auth("u","p")` 与 `db.auth("u","p","SCRAM-SHA-256")`（第三参为字符串机制）已脱敏，但第三参为对象的 `db.auth("u","p",{ mechanism: "SCRAM-SHA-256" })` 以及跨行拆分的 `.auth(` 调用尚未覆盖；请避免将这类调用写入持久历史，或改用环境变量传递凭据。
+- **独立 `desc` 标识符**：裸 `desc` 语句（或独占一行的 JS 变量 `desc`）会被解析为 `DESC` 查看命令并报缺少集合名的语法错误。查看集合请用 `DESCRIBE <coll>`，JS 变量请换名；`desc = 1`、`desc()`、`desc.x`、`var desc = 1`、`print(desc)`、`db.desc.find()` 等表达式仍按 JavaScript 执行。
+- **破坏性确认覆盖范围**：空过滤的 `findOneAndDelete` / `findOneAndUpdate` / `findOneAndReplace` 触发确认；`$merge` **不**触发确认（按普通写入处理）；聚合 `$out` **会**触发确认。`deleteOne`、`updateOne`、`replaceOne`（即使过滤为空）、`dropIndex(name)`、`renameCollection`、`createIndex` 都是普通写入，不触发确认。
+- **拒绝不回滚**：只有 `--dry-run` 保证全程零改动。被拒绝的操作本身不会产生改动，但同一脚本/会话中此前已执行的语句不会回滚。
+- **`--readonly` 只是客户端拦截**：它是会话级白名单保护（含 `explain`/`aggregate`/`mapReduce` 递归判定），不替代服务端只读 MongoDB 账号。`runCommand`/`adminCommand` 采用 fail-closed 只读白名单；`mapReduce` 仅文档形式 `out: {inline: <truthy>}` 且无其他键时为只读，字符串 `out`（包括代表集合名的 `"inline"`）一律按写处理。
+- **确认仅限 REPL**：只有交互式 REPL 才会弹出确认；`-f`、`--eval`、位置脚本、stdin 与管道始终按非 REPL 规则处理（破坏性操作需要 `--yes`），即使 stdin 是终端。非交互 JS 即使通过 `try/catch` 捕获 `SecurityError`，进程退出码仍为 `3`。
 
 ## 目录结构
 
