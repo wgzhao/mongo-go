@@ -101,8 +101,11 @@ func (e *Engine) handleShellCommandAt(line string, baseLine, baseCol int) (bool,
 		if len(fields) < 2 {
 			return true, fmt.Errorf("usage: use <database>")
 		}
-		dbName := fields[1]
 		rest := strings.TrimSpace(clean[len(fields[0]):])
+		if rest == "" {
+			return true, fmt.Errorf("usage: use <database>")
+		}
+		dbName := rest
 		if len(rest) >= 2 && ((rest[0] == '"' && rest[len(rest)-1] == '"') || (rest[0] == '\'' && rest[len(rest)-1] == '\'')) {
 			dbName = rest[1 : len(rest)-1]
 		}
@@ -502,12 +505,18 @@ REPL Tab completion (interactive TTY prompt only):
                  collection is unambiguous. JS completes db. collections,
                  db.<collection>. methods, use databases, show dbs/collections, and current
                  session JS variables.
-  Source & cache Read-only catalog queries only (listDatabases/listCollections, listIndexes,
-                 and a bounded 40-document field sample when needed); 30s metadata cache
-                 invalidated after successful use or \connect (failed \connect keeps the
-                 old cache); works under --readonly with no writes; \connect lines never
-                 connect or query the old connection; candidates/errors never contain
-                 passwords or URI credentials.
+  Source & cache Field candidates prefer listIndexes index keys; when index information is
+                 insufficient, each collection may be sampled at most once per 30s cache
+                 period with a bounded read-only sample of at most 20 documents using
+                 maxTimeMS within the 200ms completion budget, extracting field names only
+                 and immediately discarding contents (document bodies never cached/logged/
+                 displayed; system.* collections skipped). Timeout/failure/insufficient
+                 budget silently drops field candidates without affecting static candidates.
+                 Sampling works under --readonly, executes no user queries, and never writes.
+                 Catalog metadata (listDatabases/listCollections/listIndexes) is cached for
+                 30s and invalidated after successful use or \connect (failed \connect keeps
+                 the old cache); \connect lines trigger no queries at all; candidates/errors
+                 never contain passwords or URI credentials.
   Timeout        Catalog lookups cap at 200ms; timeout/failure silently degrades to static
                  candidates (meta commands, keywords, methods, variables); concurrent
                  lookups of the same dataset share one query.

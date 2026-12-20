@@ -11,13 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
-	"go.mongodb.org/mongo-driver/v2/mongo"
-
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/engine"
 	"github.com/wgzhao/mongo-go/internal/output"
+	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 )
 
 func TestIntegrationCompletionRealMongoDB(t *testing.T) {
@@ -54,7 +53,13 @@ func TestIntegrationCompletionRealMongoDB(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert users: %v", err)
 	}
-	if _, err := sess.SiblingDB(db1).Collection("users").Indexes().CreateOne(ctx, indexModelName()); err != nil {
+	if _, err := sess.SiblingDB(db1).Collection("indexed").InsertOne(ctx, bson.D{
+		{Key: "title", Value: "Indexed"},
+		{Key: "unindexed_field", Value: 1},
+	}); err != nil {
+		t.Fatalf("insert indexed: %v", err)
+	}
+	if _, err := sess.SiblingDB(db1).Collection("indexed").Indexes().CreateOne(ctx, mongoIndexModelTitle()); err != nil {
 		t.Fatalf("create index: %v", err)
 	}
 	if _, err := sess.SiblingDB(db2).Collection("orders").InsertOne(ctx, bson.D{{Key: "total", Value: 10}}); err != nil {
@@ -91,8 +96,25 @@ func TestIntegrationCompletionRealMongoDB(t *testing.T) {
 	}
 	for _, want := range []string{"name", "age"} {
 		if !containsString(got, want) {
-			t.Fatalf("field completion missing %q in %v", want, got)
+			t.Fatalf("sampled field completion missing %q in %v", want, got)
 		}
+	}
+
+	// Indexed collection prefers listIndexes index keys without sampling.
+	got, _, elapsed = run("SELECT * FROM indexed WHERE ")
+	if elapsed > time.Second {
+		t.Fatalf("indexed field completion took %v", elapsed)
+	}
+	if !containsString(got, "title") {
+		t.Fatalf("indexed field completion missing title in %v", got)
+	}
+	if containsString(got, "unindexed_field") {
+		t.Fatalf("indexed field completion sampled despite usable index fields: %v", got)
+	}
+
+	// system.* collections are skipped by field completion.
+	if fields, err := eng.CompletionFields(ctx, db1, "system.profile"); err != nil || len(fields) != 0 {
+		t.Fatalf("system collection fields = %v, %v; want nil, nil", fields, err)
 	}
 
 	// JS db/collection/method and db catalog completion.
@@ -145,6 +167,6 @@ func containsString(values []string, want string) bool {
 	return false
 }
 
-func indexModelName() mongo.IndexModel {
-	return mongo.IndexModel{Keys: bson.D{{Key: "name", Value: 1}}}
+func mongoIndexModelTitle() mongo.IndexModel {
+	return mongo.IndexModel{Keys: bson.D{{Key: "title", Value: 1}}}
 }

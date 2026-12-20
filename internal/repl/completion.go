@@ -241,6 +241,10 @@ func (c *completer) invalidate() {
 }
 
 func (c *completer) get(key string, fetch func(context.Context) ([]string, error)) []string {
+	return c.getWithOptions(key, fetch, false)
+}
+
+func (c *completer) getWithOptions(key string, fetch func(context.Context) ([]string, error), cacheFailure bool) []string {
 	src := c.sourceFor()
 	if src == nil || fetch == nil {
 		return nil
@@ -283,9 +287,13 @@ func (c *completer) get(key string, fetch func(context.Context) ([]string, error
 			}
 			nowDone := c.nowFn()()
 			c.mu.Lock()
-			if err == nil && c.cacheCtx == ctxKey && c.entries != nil {
+			if (err == nil || cacheFailure) && c.cacheCtx == ctxKey && c.entries != nil {
+				cachedValues := values
+				if err != nil {
+					cachedValues = nil
+				}
 				c.entries[key] = completionCacheEntry{
-					values:    append([]string(nil), values...),
+					values:    append([]string(nil), cachedValues...),
 					fetchedAt: nowDone,
 				}
 			}
@@ -342,9 +350,12 @@ func (c *completer) fieldNames(coll string) []string {
 	}
 	db := c.currentDB()
 	key := "fields:" + db + "\x00" + coll
-	return sortedNames(c.get(key, func(ctx context.Context) ([]string, error) {
+	// Cache failed/empty field attempts too: each collection may be sampled at
+	// most once per cache TTL, and failures degrade to no field candidates
+	// without retrying on every Tab press.
+	return sortedNames(c.getWithOptions(key, func(ctx context.Context) ([]string, error) {
 		return src.CompletionFields(ctx, db, coll)
-	}))
+	}, true))
 }
 
 func sortedNames(in []string) []string {
@@ -643,7 +654,7 @@ func (c *completer) completeMetaCommand(trimmedLeft string) ([][]rune, int) {
 		if after, ok := trimKeywordPrefix(rest, "pager"); ok {
 			return matchCandidates(psetPagerTargets, after, true)
 		}
-		return matchCandidates([]string{"pager"}, rest, true)
+		return matchCandidates([]string{"pager "}, rest, true)
 	case "\\history":
 		return matchCandidates([]string{"clear"}, rest, true)
 	case "\\?":
@@ -674,25 +685,59 @@ func (c *completer) completeUse(rest string) ([][]rune, int) {
 		return nil, len([]rune(rest))
 	}
 	items := make([]completionItem, 0, len(names))
+
+	// Quoted database name: complete inside the opening quote and close it.
+	if rest != "" && (rest[0] == '"' || rest[0] == '\'') {
+		quote := rest[0]
+		inner := rest[1:]
+		if strings.HasSuffix(inner, string(quote)) {
+			return nil, len([]rune(rest))
+		}
+		innerRunes := []rune(inner)
+		for _, name := range names {
+			if !strings.HasPrefix(name, inner) || strings.ContainsRune(name, rune(quote)) {
+				continue
+			}
+			items = append(items, completionItem{
+				display: string(quote) + name + string(quote),
+				suffix:  string([]rune(name)[len(innerRunes):]) + string(quote),
+				sortKey: name,
+			})
+		}
+		return finishItems(items, len([]rune(rest)))
+	}
+
 	prefixRunes := []rune(rest)
 	for _, name := range names {
 		if !strings.HasPrefix(name, rest) {
 			continue
 		}
+		if rest == "" {
+			encoded := encodeShellArg(name)
+			if encoded == "" {
+				continue
+			}
+			items = append(items, completionItem{display: encoded, suffix: encoded, sortKey: name})
+			continue
+		}
+		// Names with quotes/backslashes cannot be safely quoted after an
+		// already-typed unquoted prefix; skip them rather than emit invalid text.
+		if strings.ContainsAny(name, "\"'\\") {
+			continue
+		}
+		// For names containing spaces, append the remaining raw characters; the
+		// shell `use` handler accepts the full remainder as the database name.
 		encoded := encodeShellArg(name)
 		if encoded == "" {
 			continue
 		}
-		if rest == "" {
-			items = append(items, completionItem{display: encoded, suffix: encoded, sortKey: name})
-			continue
-		}
-		if strings.ContainsAny(name, " \t\"'") {
-			continue
+		suffixSource := encoded
+		if strings.ContainsAny(name, " \t") {
+			suffixSource = name
 		}
 		items = append(items, completionItem{
-			display: encoded,
-			suffix:  string([]rune(encoded)[len(prefixRunes):]),
+			display: name,
+			suffix:  string([]rune(suffixSource)[len(prefixRunes):]),
 			sortKey: name,
 		})
 	}

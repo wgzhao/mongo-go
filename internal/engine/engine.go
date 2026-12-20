@@ -643,6 +643,7 @@ func (e *Engine) EvalFile(path string) error {
 		err = enrichJSError(err, content)
 		return sanitizeEngineError(err)
 	}
+	e.recordJSVariables(content)
 	return nil
 }
 

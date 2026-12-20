@@ -3,17 +3,24 @@ package engine
 import (
 	"context"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/dop251/goja/ast"
 	"github.com/dop251/goja/parser"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 const (
-	completionSampleLimit = 40
-	completionFieldCap    = 200
+	// completionSampleLimit is the hard upper bound on documents read when
+	// listIndexes is insufficient to provide field-name candidates.
+	completionSampleLimit = 20
+	// completionSampleMaxTimeMS keeps the bounded field sample within the REPL's
+	// 200ms completion budget; it is further reduced to the remaining context
+	// deadline when one is present.
+	completionSampleMaxTimeMS = 200
+	completionFieldCap        = 200
 )
 
 var errCompletionDisconnected = errCompletionNotConnected{}
@@ -57,14 +64,18 @@ func (e *Engine) CompletionCollectionNames(ctx context.Context, dbName string) (
 	return sortedUniqueStrings(names), nil
 }
 
-// CompletionFields discovers field name candidates for a collection using
-// bounded catalog reads only: listIndexes plus a small document sample (up to
-// 40 documents). It never performs writes and never executes user queries.
+// CompletionFields discovers field name candidates for a collection. Index key
+// fields from listIndexes are preferred; only when index information is
+// insufficient does it fall back to a bounded, read-only sample of at most 20
+// documents with maxTimeMS. The sample is used solely to extract field names:
+// document contents are discarded immediately and are never cached, logged, or
+// displayed. system.* collections are skipped. It never performs writes and
+// never executes user queries.
 func (e *Engine) CompletionFields(ctx context.Context, dbName, collName string) ([]string, error) {
 	if !e.session.Connected() {
 		return nil, errCompletionDisconnected
 	}
-	if collName == "" {
+	if collName == "" || strings.HasPrefix(collName, "system.") {
 		return nil, nil
 	}
 	db := e.session.Database()
@@ -77,21 +88,49 @@ func (e *Engine) CompletionFields(ctx context.Context, dbName, collName string) 
 	coll := db.Collection(collName)
 
 	indexFields, indexErr := completionIndexFields(ctx, coll)
-	sampleFields, sampleErr := completionSampleFields(ctx, coll)
-	fields := sortedUniqueStrings(append(indexFields, sampleFields...))
-	if len(fields) > completionFieldCap {
-		fields = fields[:completionFieldCap]
+	if hasUsableIndexFields(indexFields) {
+		return capCompletionFields(indexFields), nil
 	}
+
+	// Index information is insufficient (missing/only the default _id key):
+	// fall back to one bounded read-only sample. Timeout, failure, or exhausted
+	// budget returns an error so the completer degrades to no field candidates.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	sampleFields, sampleErr := completionSampleFields(ctx, coll)
+	if sampleErr != nil {
+		return nil, sampleErr
+	}
+	fields := capCompletionFields(sampleFields)
 	if len(fields) > 0 {
 		return fields, nil
+	}
+	if len(indexFields) > 0 {
+		return capCompletionFields(indexFields), nil
 	}
 	if indexErr != nil {
 		return nil, indexErr
 	}
-	if sampleErr != nil {
-		return nil, sampleErr
+	return nil, nil
+}
+
+func hasUsableIndexFields(fields []string) bool {
+	for _, field := range fields {
+		if field == "" || field == "_id" || strings.HasPrefix(field, "_id.") {
+			continue
+		}
+		return true
 	}
-	return fields, nil
+	return false
+}
+
+func capCompletionFields(fields []string) []string {
+	fields = sortedUniqueStrings(fields)
+	if len(fields) > completionFieldCap {
+		fields = fields[:completionFieldCap]
+	}
+	return fields
 }
 
 func completionIndexFields(ctx context.Context, coll *mongo.Collection) ([]string, error) {
@@ -152,24 +191,49 @@ func collectKeyPaths(v any, prefix string, depth int, out *[]string) {
 }
 
 func completionSampleFields(ctx context.Context, coll *mongo.Collection) ([]string, error) {
-	cur, err := coll.Find(ctx, bson.D{}, options.Find().SetLimit(completionSampleLimit))
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	defer cur.Close(ctx)
-	var fields []string
-	for cur.Next(ctx) {
-		var doc bson.D
-		if err := cur.Decode(&doc); err != nil {
-			continue
+	maxTimeMS := int64(completionSampleMaxTimeMS)
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, context.DeadlineExceeded
 		}
+		ms := remaining.Milliseconds()
+		if ms < 1 {
+			ms = 1
+		}
+		if ms < maxTimeMS {
+			maxTimeMS = ms
+		}
+	}
+	// Use a single-batch raw find command so maxTimeMS and the 20-document
+	// limit are enforced server-side too. Projection only omits _id; values are
+	// decoded transiently to collect field names and immediately discarded.
+	cmd := bson.D{
+		{Key: "find", Value: coll.Name()},
+		{Key: "filter", Value: bson.D{}},
+		{Key: "projection", Value: bson.D{{Key: "_id", Value: 0}}},
+		{Key: "limit", Value: int64(completionSampleLimit)},
+		{Key: "batchSize", Value: int64(completionSampleLimit)},
+		{Key: "singleBatch", Value: true},
+		{Key: "maxTimeMS", Value: maxTimeMS},
+	}
+	var res struct {
+		Cursor struct {
+			FirstBatch []bson.D `bson:"firstBatch"`
+		} `bson:"cursor"`
+	}
+	if err := coll.Database().RunCommand(ctx, cmd).Decode(&res); err != nil {
+		return nil, err
+	}
+	var fields []string
+	for _, doc := range res.Cursor.FirstBatch {
 		collectDocumentFields(doc, "", 0, &fields)
 		if len(fields) >= completionFieldCap*4 {
 			break
 		}
-	}
-	if err := cur.Err(); err != nil {
-		return sortedUniqueStrings(fields), err
 	}
 	return sortedUniqueStrings(fields), nil
 }

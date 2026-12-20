@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"reflect"
 	"sort"
 	"strings"
@@ -290,6 +292,14 @@ func TestCompleterMetaCommandsAndArguments(t *testing.T) {
 	if !reflect.DeepEqual(got, []string{"lear"}) {
 		t.Fatalf(`\history c = %v`, got)
 	}
+	got, length = completeSuffixes(t, c, `\pset `)
+	if length != 0 || !reflect.DeepEqual(got, []string{"pager "}) {
+		t.Fatalf(`\pset completion = %v len=%d`, got, length)
+	}
+	got, _ = completeSuffixes(t, c, `\pset p`)
+	if !reflect.DeepEqual(got, []string{"ager "}) {
+		t.Fatalf(`\pset p = %v`, got)
+	}
 
 	f.resetCalls()
 	if got, length := completeSuffixes(t, c, `\connect `); len(got) != 0 || length != 0 {
@@ -430,6 +440,14 @@ func TestCompleterJSContextsAndVariables(t *testing.T) {
 
 	got, _ = completeSuffixes(t, c, "use ")
 	assertContainsAll(t, got, "admin", "app", `"my db"`)
+	got, length = completeSuffixes(t, c, "use my")
+	if length != 2 || !reflect.DeepEqual(got, []string{" db"}) {
+		t.Fatalf("use my completion = %v len=%d", got, length)
+	}
+	got, length = completeSuffixes(t, c, `use "my`)
+	if length != 3 || !reflect.DeepEqual(got, []string{` db"`}) {
+		t.Fatalf("quoted use completion = %v len=%d", got, length)
+	}
 
 	got, _ = completeSuffixes(t, c, "show ")
 	assertContainsAll(t, got, "dbs", "collections")
@@ -504,6 +522,34 @@ func TestCompleterCommonPrefixSortingAndLimit(t *testing.T) {
 
 func twoDigits(n int) string {
 	return string([]byte{byte('0' + n/10), byte('0' + n%10)})
+}
+
+func TestCompleterFieldSamplingOncePerCachePeriod(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(1700000000, 0)}
+	f := newCompletionFake()
+	f.collections["app"] = []string{"users"}
+	f.fields["app\x00users"] = []string{"name"}
+	f.setFailure("fields", true)
+	c := newTestCompleter(f, clock)
+
+	completeSuffixes(t, c, "SELECT * FROM users WHERE ")
+	if _, _, fields := f.calls(); fields != 1 {
+		t.Fatalf("field attempts = %d after first call, want 1", fields)
+	}
+	completeSuffixes(t, c, "SELECT * FROM users WHERE ")
+	if _, _, fields := f.calls(); fields != 1 {
+		t.Fatalf("failed field lookup retried within TTL: calls = %d", fields)
+	}
+	clock.Advance(29 * time.Second)
+	completeSuffixes(t, c, "SELECT * FROM users WHERE ")
+	if _, _, fields := f.calls(); fields != 1 {
+		t.Fatalf("failed field lookup retried before TTL: calls = %d", fields)
+	}
+	clock.Advance(2 * time.Second)
+	completeSuffixes(t, c, "SELECT * FROM users WHERE ")
+	if _, _, fields := f.calls(); fields != 2 {
+		t.Fatalf("field lookup did not retry after cache period: calls = %d", fields)
+	}
 }
 
 func TestCompleterEmptyLineAndNoMutation(t *testing.T) {
@@ -678,6 +724,45 @@ func (p *countingCompletionProvider) DatabaseNames() []string {
 func (p *countingCompletionProvider) CollectionNames() []string {
 	p.calls.Add(1)
 	return []string{"users"}
+}
+
+func TestCompleterEvalFileAndLoadVariables(t *testing.T) {
+	var out bytes.Buffer
+	sess, eng := newHistoryRunFixture(t, &out)
+	defer sess.Close(context.Background())
+	dir := t.TempDir()
+	file1 := dir + "/init.js"
+	if err := os.WriteFile(file1, []byte("let alpha = 1; const beta = 2; var gamma = 3; function delta() {}"), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := eng.EvalFile(file1); err != nil {
+		t.Fatalf("EvalFile: %v", err)
+	}
+	c := newCompleter(eng)
+	got, length := completeSuffixes(t, c, "al")
+	if length != 2 || !reflect.DeepEqual(got, []string{"pha"}) {
+		t.Fatalf("EvalFile variable completion = %v len=%d", got, length)
+	}
+	got, _ = completeSuffixes(t, c, "be")
+	if !reflect.DeepEqual(got, []string{"ta"}) {
+		t.Fatalf("EvalFile const completion = %v", got)
+	}
+
+	file2 := dir + "/loaded.js"
+	if err := os.WriteFile(file2, []byte("let loadedAlpha = 7; const loadedBeta = 8;"), 0600); err != nil {
+		t.Fatalf("WriteFile loaded: %v", err)
+	}
+	if _, err := eng.Eval(fmt.Sprintf("load(%q)", file2)); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got, _ = completeSuffixes(t, c, "loadedA")
+	if !reflect.DeepEqual(got, []string{"lpha"}) {
+		t.Fatalf("load() variable completion = %v", got)
+	}
+	got, _ = completeSuffixes(t, c, "loadedB")
+	if !reflect.DeepEqual(got, []string{"eta"}) {
+		t.Fatalf("load() const completion = %v", got)
+	}
 }
 
 func TestCompletionWiringIsInteractiveOnly(t *testing.T) {

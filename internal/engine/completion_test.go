@@ -3,6 +3,8 @@ package engine
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"os"
 	"testing"
 
 	"github.com/wgzhao/mongo-go/internal/client"
@@ -46,6 +48,77 @@ func TestCompletionJSVariablesTracksDeclarations(t *testing.T) {
 				t.Fatalf("CompletionJSVariables() included builtin %q in %v", builtin, got)
 			}
 		}
+	}
+}
+
+func TestCompletionVariablesFromEvalFileAndLoad(t *testing.T) {
+	eng := newNoDBCompletionEngine(t)
+	dir := t.TempDir()
+	initFile := dir + "/init.js"
+	if err := os.WriteFile(initFile, []byte("let alpha=1; const beta=2; var gamma=3; function delta(){}"), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if err := eng.EvalFile(initFile); err != nil {
+		t.Fatalf("EvalFile: %v", err)
+	}
+	got := eng.CompletionJSVariables()
+	for _, want := range []string{"alpha", "beta", "gamma", "delta"} {
+		found := false
+		for _, name := range got {
+			if name == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("EvalFile CompletionJSVariables() = %v missing %q", got, want)
+		}
+	}
+
+	loadFile := dir + "/loaded.js"
+	if err := os.WriteFile(loadFile, []byte("let loadedOne = 1; const loadedTwo = 2; var loadedThree = 3; function loadedFour(){}"), 0600); err != nil {
+		t.Fatalf("WriteFile loaded: %v", err)
+	}
+	if _, err := eng.Eval(fmt.Sprintf("load(%q)", loadFile)); err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got = eng.CompletionJSVariables()
+	for _, want := range []string{"loadedOne", "loadedTwo", "loadedThree", "loadedFour"} {
+		found := false
+		for _, name := range got {
+			if name == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("load CompletionJSVariables() = %v missing %q", got, want)
+		}
+	}
+}
+
+func TestCompletionFieldsSamplingBounds(t *testing.T) {
+	if completionSampleLimit != 20 {
+		t.Fatalf("completionSampleLimit = %d, want 20", completionSampleLimit)
+	}
+	if completionSampleMaxTimeMS <= 0 || completionSampleMaxTimeMS > 200 {
+		t.Fatalf("completionSampleMaxTimeMS = %d, want within 200ms budget", completionSampleMaxTimeMS)
+	}
+}
+
+func TestUseAcceptsFullRestDatabaseName(t *testing.T) {
+	eng := newNoDBCompletionEngine(t)
+	if _, err := eng.Eval(`use "my db"`); err != nil {
+		t.Fatalf("use quoted: %v", err)
+	}
+	if eng.CompletionCurrentDB() != "my db" {
+		t.Fatalf("quoted use db = %q", eng.CompletionCurrentDB())
+	}
+	if _, err := eng.Eval(`use my db`); err != nil {
+		t.Fatalf("use unquoted spaces: %v", err)
+	}
+	if eng.CompletionCurrentDB() != "my db" {
+		t.Fatalf("unquoted use db = %q", eng.CompletionCurrentDB())
 	}
 }
 
