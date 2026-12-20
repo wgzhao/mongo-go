@@ -9,8 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ergochat/readline"
-
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/engine"
@@ -31,7 +29,7 @@ func main() {
 func run() int {
 	opts, fs, err := config.Parse(os.Args[1:])
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error: %s\n", config.RedactText(err.Error()))
 		return 2
 	}
 
@@ -39,6 +37,18 @@ func run() int {
 		fmt.Println("Usage: mongo-go [options] [connection string or db] [file.js ...]")
 		fmt.Println("\nOptions:")
 		fs.PrintDefaults()
+		fmt.Println(`
+Authentication & password priority:
+  1. Explicit -p <value> / --password=<value>
+  2. Bare -p (prompts for a password interactively)
+  3. MONGO_GO_PASSWORD environment variable (when a profile/username needs a password)
+  4. Interactive prompt on a TTY; non-TTY exits with code 1 without connecting
+
+Profiles never store plaintext passwords. Use MONGO_GO_PASSWORD or -p when connecting.
+
+Interactive help:
+  help() / help("<topic>")     Show overview or topic help
+  Topics: sql, find, format, crud, index, describe, cluster, shell`)
 		return 0
 	}
 
@@ -47,21 +57,25 @@ func run() int {
 		return 0
 	}
 
+	for _, warning := range opts.SecurityWarnings {
+		fmt.Fprintf(os.Stderr, "Warning: %s\n", warning)
+	}
+
 	if handled, code := handleProfileActions(opts); handled {
 		return code
 	}
 
-	if !opts.NoDB && opts.PromptPassword && isTerminal(os.Stdin) {
-		rl, err := readline.New("")
-		if err == nil {
-			pw, perr := rl.ReadPassword("Enter password: ")
-			_ = rl.Close()
-			if perr != nil {
-				fmt.Fprintf(os.Stderr, "Error reading password: %v\n", perr)
-				return 1
-			}
-			opts.Password = string(pw)
+	// Scrub legacy plaintext credentials from the persistent history file before
+	// any new commands are written.
+	if histPath := repl.HistoryPath(); histPath != "" {
+		if _, cerr := config.CleanHistoryFile(histPath); cerr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to clean history file: %s\n", config.RedactText(cerr.Error()))
 		}
+	}
+
+	if err := resolveAuth(opts, os.Getenv, promptPassword, isTerminal(os.Stdin)); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", config.RedactText(err.Error()))
+		return 1
 	}
 
 	nonInteractive := len(opts.Eval) > 0 || len(opts.Files) > 0 || !isTerminal(os.Stdin)
@@ -69,7 +83,7 @@ func run() int {
 	ctx := context.Background()
 	session, err := client.Connect(ctx, opts)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error: %s\n", config.RedactText(err.Error()))
 		return 1
 	}
 	defer session.Close(context.Background())
@@ -119,7 +133,7 @@ func run() int {
 	}
 
 	if err := repl.Run(session, eng, useColor); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error: %s\n", config.RedactText(err.Error()))
 		return 1
 	}
 	return eng.ExitCode()
@@ -137,14 +151,23 @@ func isTerminal(f *os.File) bool {
 	if err != nil {
 		return false
 	}
-	return (fi.Mode() & os.ModeCharDevice) != 0
+	if (fi.Mode() & os.ModeCharDevice) == 0 {
+		return false
+	}
+	// /dev/null (and the Windows NUL device) is a character device but is not
+	// an interactive terminal; treat it as non-TTY so redirected/empty stdin
+	// never hangs waiting for a password prompt.
+	if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(fi, devNull) {
+		return false
+	}
+	return true
 }
 
 func evalExprsTo(eng *engine.Engine, exprs []string, stderr io.Writer) (int, bool) {
 	for _, expr := range exprs {
 		exit, err := eng.Eval(expr)
 		if err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 			return 1, true
 		}
 		if exit {
@@ -157,7 +180,7 @@ func evalExprsTo(eng *engine.Engine, exprs []string, stderr io.Writer) (int, boo
 func evalFilesTo(eng *engine.Engine, files []string, stderr io.Writer) (int, bool) {
 	for _, path := range files {
 		if err := eng.EvalFile(path); err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 			return 1, true
 		}
 		if eng.ExitRequested() {
@@ -176,6 +199,7 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 
 	type stdinLine struct {
 		text string
+		line int
 		err  error
 	}
 
@@ -200,6 +224,7 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 		defer close(readerDone)
 		defer close(lineCh)
 		br := bufio.NewReader(r)
+		lineNo := 0
 		for {
 			line, err := br.ReadString('\n')
 			if err != nil && err != io.EOF {
@@ -210,10 +235,11 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 				return
 			}
 			if len(line) > 0 {
+				lineNo++
 				line = strings.TrimSuffix(line, "\n")
 				line = strings.TrimSuffix(line, "\r")
 				select {
-				case lineCh <- stdinLine{text: line}:
+				case lineCh <- stdinLine{text: line, line: lineNo}:
 				case <-doneCh:
 					return
 				}
@@ -224,48 +250,53 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 		}
 	}()
 
-	var pending []string
-	nextLine := func() (string, bool, error) {
+	type pendingLine struct {
+		text string
+		line int
+	}
+	var pending []pendingLine
+	nextLine := func() (string, int, bool, error) {
 		if len(pending) > 0 {
 			l := pending[0]
 			pending = pending[1:]
-			return l, true, nil
+			return l.text, l.line, true, nil
 		}
 		item, ok := <-lineCh
 		if !ok {
-			return "", false, nil
+			return "", 0, false, nil
 		}
 		if item.err != nil {
-			return "", false, item.err
+			return "", 0, false, item.err
 		}
-		return item.text, true, nil
+		return item.text, item.line, true, nil
 	}
 
-	peekLine := func(timeout time.Duration) (string, bool, bool, error) {
+	peekLine := func(timeout time.Duration) (string, int, bool, bool, error) {
 		if len(pending) > 0 {
 			l := pending[0]
 			pending = pending[1:]
-			return l, true, true, nil
+			return l.text, l.line, true, true, nil
 		}
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
 		select {
 		case item, ok := <-lineCh:
 			if !ok {
-				return "", false, true, nil
+				return "", 0, false, true, nil
 			}
 			if item.err != nil {
-				return "", false, true, item.err
+				return "", 0, false, true, item.err
 			}
-			return item.text, true, true, nil
+			return item.text, item.line, true, true, nil
 		case <-timer.C:
-			return "", false, false, nil
+			return "", 0, false, false, nil
 		}
 	}
 
 	var buf strings.Builder
+	stmtLine := 0
 	for {
-		line, ok, err := nextLine()
+		line, lineNo, ok, err := nextLine()
 		if err != nil {
 			fmt.Fprintf(stderr, "Error reading stdin: %v\n", err)
 			return 1
@@ -276,7 +307,9 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 		if buf.Len() == 0 && engine.IsSQLCommentOrBlank(line) {
 			continue
 		}
-		if buf.Len() > 0 {
+		if buf.Len() == 0 {
+			stmtLine = lineNo
+		} else {
 			buf.WriteByte('\n')
 		}
 		buf.WriteString(line)
@@ -289,7 +322,7 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 			var skipped []string
 			continued := false
 			for {
-				next, hasNext, ready, perr := peekLine(sqlLookaheadTimeout)
+				next, nextLineNo, hasNext, ready, perr := peekLine(sqlLookaheadTimeout)
 				if perr != nil {
 					fmt.Fprintf(stderr, "Error reading stdin: %v\n", perr)
 					return 1
@@ -310,7 +343,7 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 					buf.WriteString(next)
 					continued = true
 				} else {
-					pending = append([]string{next}, pending...)
+					pending = append([]pendingLine{{text: next, line: nextLineNo}}, pending...)
 				}
 				break
 			}
@@ -322,11 +355,13 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 		stmt := buf.String()
 		buf.Reset()
 		if engine.IsSQLCommentOrBlank(stmt) {
+			stmtLine = 0
 			continue
 		}
-		exit, err := eng.Eval(stmt)
+		exit, err := eng.EvalAt(stmt, stmtLine, 1)
+		stmtLine = 0
 		if err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 			return 1
 		}
 		if exit {
@@ -337,9 +372,12 @@ func evalStdinTo(r io.Reader, eng *engine.Engine, stderr io.Writer) int {
 	if buf.Len() > 0 {
 		stmt := buf.String()
 		if !engine.IsSQLCommentOrBlank(stmt) {
-			exit, err := eng.Eval(stmt)
+			if stmtLine == 0 {
+				stmtLine = 1
+			}
+			exit, err := eng.EvalAt(stmt, stmtLine, 1)
 			if err != nil {
-				fmt.Fprintf(stderr, "Error: %v\n", err)
+				fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 				return 1
 			}
 			if exit {
@@ -361,14 +399,14 @@ func handleProfileActionsTo(opts *config.Options, stdout, stderr io.Writer) (boo
 
 	cfgPath, err := config.ResolveProfilePath(opts.ConfigFile)
 	if err != nil {
-		fmt.Fprintf(stderr, "Error: %v\n", err)
+		fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 		return true, 1
 	}
 
 	if opts.ListProfiles {
 		store, err := config.LoadProfileStore(cfgPath)
 		if err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 			return true, 1
 		}
 		names := store.Names()
@@ -390,28 +428,31 @@ func handleProfileActionsTo(opts *config.Options, stdout, stderr io.Writer) (boo
 
 	if opts.SaveProfile != "" {
 		if err := config.ValidateProfileName(opts.SaveProfile); err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 			return true, 2
 		}
 		store, err := config.LoadProfileStore(cfgPath)
 		if err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 			return true, 1
 		}
 		p := config.ProfileFromOptions(opts)
 		store.Profiles[opts.SaveProfile] = p
 		if err := config.SaveProfileStore(cfgPath, store); err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 			return true, 1
 		}
 		fmt.Fprintf(stdout, "Saved profile %q (%s) to %s\n", opts.SaveProfile, p.RedactedSummary(), cfgPath)
+		if opts.HasPasswordToStrip() {
+			fmt.Fprintln(stderr, "Warning: password was not saved to profile; set the MONGO_GO_PASSWORD environment variable or pass -p when connecting.")
+		}
 		return true, 0
 	}
 
 	if opts.DeleteProfile != "" {
 		store, err := config.LoadProfileStore(cfgPath)
 		if err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 			return true, 1
 		}
 		if _, ok := store.Profiles[opts.DeleteProfile]; !ok {
@@ -420,7 +461,7 @@ func handleProfileActionsTo(opts *config.Options, stdout, stderr io.Writer) (boo
 		}
 		delete(store.Profiles, opts.DeleteProfile)
 		if err := config.SaveProfileStore(cfgPath, store); err != nil {
-			fmt.Fprintf(stderr, "Error: %v\n", err)
+			fmt.Fprintf(stderr, "Error: %s\n", config.RedactText(err.Error()))
 			return true, 1
 		}
 		fmt.Fprintf(stdout, "Deleted profile %q from %s\n", opts.DeleteProfile, cfgPath)

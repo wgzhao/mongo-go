@@ -41,7 +41,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
 - **Embedded JavaScript Engine**: Powered by `github.com/dop251/goja` with `db.<collection>` dynamic proxies, supporting native JS expressions, variables, regex literals (`/pattern/i`), and chained cursors.
 - **Built-in SQL-Like Query Engine**: Run `SELECT`, `WITH` CTEs, subqueries, `UNNEST`, `CASE WHEN` & scalar functions, `INSERT` / `ON CONFLICT` UPSERT, `UPDATE`, `DELETE`, and `EXPLAIN` directly in the shell—with `table`, `json`, `csv`, `tsv`, `markdown`, and `vertical` (MySQL `\G` style) output formats (`\format`), file export (`\out`), and execution timing (`\timing`).
 - **Familiar `mongosh` Experience**:
-  - Shell commands: `show dbs`, `show collections`, `show indexes [from|on] <coll>`, `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help`, `exit`/`quit`.
+  - Shell commands: `show dbs`, `show collections`, `show indexes [from|on] <coll>`, `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`, `show users`, `show roles`, `show profile`, `show log`, `use <db>`, `it` (20-doc pagination), `cls`, `help` / `help("<topic>")`, `exit`/`quit`.
   - BSON helpers: `ObjectId()`, `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
   - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
 - **Interactive REPL**: Powered by `github.com/ergochat/readline` with real-time JS/SQL/shell syntax highlighting, persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
@@ -270,7 +270,7 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--host` | Server hostname to connect to | `localhost` |
 | `--port` | Server port to connect to | `27017` |
 | `-u, --username` | Username for authentication | |
-| `-p, --password` | Password (omit value to prompt interactively) | |
+| `-p, --password` | Password (`-p <value>` / `--password=<value>` explicit; bare `-p` prompts; falls back to `MONGO_GO_PASSWORD`) | |
 | `--authenticationDatabase` | Authentication database (`authSource`) | `admin` (when `-u` is set) |
 | `--authenticationMechanism` | Auth mechanism (`SCRAM-SHA-256`, `SCRAM-SHA-1`, `X509`, etc.) | |
 | `--directConnection` | Force direct connection to a single host | `true` for single-host seeds |
@@ -285,8 +285,8 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `--nodb` | Start shell without connecting to a server | `false` |
 | `--json[=mode]` | Output Extended JSON (`relaxed` or `canonical`) | |
 | `--no-color` | Disable ANSI colors for output and REPL syntax highlighting (also honors `NO_COLOR`) | `false` |
-| `--profile` | Load connection settings from a saved profile | |
-| `--save-profile` | Save current connection settings under a profile name and exit | |
+| `--profile` | Load connection settings from a saved profile (password via `MONGO_GO_PASSWORD` or `-p`) | |
+| `--save-profile` | Save current connection settings (never plaintext passwords) under a profile name and exit | |
 | `--list-profiles` | List all saved connection profiles (redacted) and exit | |
 | `--delete-profile` | Delete a saved connection profile and exit | |
 | `--config` | Path to profiles JSON file (also honors `MONGO_GO_CONFIG`) | `~/.mongo-go/profiles.json` |
@@ -297,9 +297,28 @@ echo 'db.users.findOne()' | mongo-go mydb --quiet
 | `-v, --version` | Show version information | |
 | `-h, --help` | Show help message | |
 
+## Authentication, Profiles & Secrets
+
+Password sources are resolved in this priority order:
+
+1. Explicit `-p <value>` / `--password=<value>`
+2. Bare `-p` (explicitly requests an interactive password prompt)
+3. `MONGO_GO_PASSWORD` environment variable (used when a loaded profile or username needs a password)
+4. Interactive prompt on a TTY; in non-TTY mode the CLI exits with code `1` before connecting
+
+Profiles never store plaintext passwords: `--save-profile` strips passwords from URIs and omits the `password` field, printing a warning on stderr when a password was provided/stripped (use `MONGO_GO_PASSWORD` or `-p` when connecting). Legacy profiles that still contain plaintext passwords keep working but emit a one-time warning, and re-saving removes the secret. Passwords embedded in connection URIs, `db.auth(...)` / `...auth(...)` calls (including `db.getSiblingDB("admin").auth(...)` and `connect(...).auth(...)`), profile listings, banners, and driver/server errors are masked as `***`. `~/.mongo_go_history` is scrubbed atomically on startup (mode `0600`) and every command is redacted before being written to history. History redaction is applied per line: a `db.auth(` call split across multiple history lines is not redacted as a single call.
+
+> Note on `-p`: a `-p` immediately followed by a non-flag argument is treated as the password value (`-p <value>`). To pass a script path or positional target after the password, separate flags from positionals with `--` (for example, `mongo-go -u alice -p secret -- script.js`). A bare `-p` with no value prompts interactively.
+
+## Help & Error Guidance
+
+- `help()` prints the command overview; `help("<topic>")` (case-insensitive, also `help <topic>`) prints focused help and examples for `sql`, `find`, `format`, `crud`, `index`, `describe`, `cluster`, and `shell`. Unknown topics are reported on stderr with the sorted topic list (non-interactive exit code `1`; the REPL returns to the prompt).
+- SQL lexer/parser errors report `Error: SQL syntax error at line L, column C: ...` with a `near:` snippet and a `hint:` fix suggestion (including did-you-mean for mistyped keywords such as `FORM → FROM`). Positions are absolute across `-f` files and stdin streams, and relative to the string/block for `--eval` and the REPL.
+- Unknown JS methods provide did-you-mean candidates (e.g. `Did you mean findOne?`), clearly mark unsupported high-frequency `mongosh` APIs (change streams, sessions/transactions, GridFS), or suggest `db.runCommand(...)`. Custom properties such as `db.users.x = 1` keep normal JS semantics.
+
 ## Supported Shell API
 
-- **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it` (paginate JS & interactive SQL cursors), `cls`, `help`, `exit`, `quit`, `\format [table|json|csv|tsv|markdown|vertical]`, `\limit [N|off]`, `\timing [on|off]`, `\out [file]` / `\o [file]`, `\sql`
+- **Shell Commands**: `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it` (paginate JS & interactive SQL cursors), `cls`, `help` / `help("<topic>")`, `exit`, `quit`, `\format [table|json|csv|tsv|markdown|vertical]`, `\limit [N|off]`, `\timing [on|off]`, `\out [file]` / `\o [file]`, `\sql`
 - **SQL Queries**: `WITH ... AS (...)` CTEs, `SELECT [DISTINCT]`, `FROM` (collections, CTEs, or `(SELECT ...)` derived tables), `INNER JOIN` / `LEFT JOIN ... ON` (collections, CTEs, or derived tables), `UNNEST(array_expr)` (comma, `CROSS JOIN`, `INNER JOIN`, `LEFT JOIN`, `WITH ORDINALITY` / `WITH OFFSET`), `WHERE` (`AND`/`OR`/`NOT`, `[NOT] IN (values | SELECT ...)`, `BETWEEN`, `LIKE`/`ILIKE`, `IS NULL`), `CASE WHEN ... THEN ... ELSE ... END`, string/date/null/math scalar functions (`LOWER`/`UPPER`/`TRIM`/`LENGTH`/`CONCAT`/`SUBSTR`/`LEFT`/`RIGHT`/`REPLACE`/`SPLIT`/`STRPOS`, `YEAR`/`MONTH`/`DAY`/`HOUR`/`MINUTE`/`SECOND`/`DATE_FORMAT` (MongoDB `$dateToString` format specifiers, e.g. `%Y-%m-%d %H:%M:%S`)/`DATE_TRUNC`/`DATE_ADD`/`DATE_SUB`/`DATE_DIFF`/`NOW`/`TO_DATE`, `COALESCE`/`IFNULL`/`NULLIF`/`ABS`/`CEIL`/`FLOOR`/`ROUND`), `GROUP BY` (columns, expressions, or aliases), `HAVING`, `COUNT`/`SUM`/`AVG`/`MIN`/`MAX`, `ORDER BY`, `LIMIT`/`OFFSET`, `INSERT ... [ON CONFLICT ... DO NOTHING | DO UPDATE SET ...]`, `UPDATE`, `DELETE`, `EXPLAIN`
 - **Global Helpers**: `ObjectId`, `ISODate`, `NumberInt`, `NumberLong`/`Long`, `NumberDecimal`/`Decimal128`, `UUID`, `BinData`, `Timestamp`, `print`, `printjson`, `sleep`, `load`, `pwd`, `ls`, `cat`, `version`
 - **Database (`db.*`)**: `getName`, `getSiblingDB`, `getCollection`, `getCollectionNames`, `getCollectionInfos`, `createCollection`, `dropDatabase`, `runCommand`, `adminCommand`, `stats`, `version`, `serverStatus`, `hostInfo`, `hello`, `currentOp`, `killOp`, `getProfilingStatus`, `setProfilingLevel`, `getUsers`, `createUser`, `dropUser`

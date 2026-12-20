@@ -384,7 +384,7 @@ func TestShowIndexesEmptyMissingAndErrors(t *testing.T) {
 		if strings.Contains(msg, "topSecret") {
 			t.Fatalf("error leaked credentials: %q", msg)
 		}
-		if !strings.Contains(msg, "bob:****@") || !strings.Contains(msg, `show indexes on "users" failed:`) {
+		if !strings.Contains(msg, "bob:***@") || !strings.Contains(msg, `show indexes on "users" failed:`) {
 			t.Fatalf("unexpected error message: %q", msg)
 		}
 	})

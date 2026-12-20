@@ -16,6 +16,7 @@ import (
 
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/output"
+	"github.com/wgzhao/mongo-go/internal/sql"
 )
 
 const (
@@ -255,7 +256,7 @@ func sanitizeInspectError(err error) string {
 }
 
 const (
-	describeUsageHint    = "usage: DESCRIBE <collection> [LIMIT <1-10000>]"
+	describeUsageHint    = "usage: DESCRIBE <collection> [LIMIT <1-10000>] or \\d <coll> [n]"
 	showIndexesUsageHint = "usage: SHOW INDEXES [FROM|ON] <collection>"
 )
 
@@ -266,25 +267,26 @@ type inspectSyntaxError struct {
 	line       int
 	column     int
 	msg        string
+	near       string
 	hint       string
 	missingArg bool
 }
 
 func (e *inspectSyntaxError) Error() string {
 	if e.hint != "" {
-		return fmt.Sprintf("SQL syntax error at line %d, column %d: %s\nhint: %s", e.line, e.column, e.msg, e.hint)
+		return fmt.Sprintf("SQL syntax error at line %d, column %d: %s\nnear: %s\nhint: %s", e.line, e.column, e.msg, e.near, e.hint)
 	}
-	return fmt.Sprintf("SQL syntax error at line %d, column %d: %s", e.line, e.column, e.msg)
+	return fmt.Sprintf("SQL syntax error at line %d, column %d: %s\nnear: %s", e.line, e.column, e.msg, e.near)
 }
 
 func newInspectSyntaxError(input string, offset int, msg, hint string) error {
 	line, column := lineColumnAt(input, offset)
-	return &inspectSyntaxError{line: line, column: column, msg: msg, hint: hint}
+	return &inspectSyntaxError{line: line, column: column, msg: msg, near: sql.NearSnippet(input, offset), hint: hint}
 }
 
 func newInspectMissingArgError(input string, offset int, msg, hint string) error {
 	line, column := lineColumnAt(input, offset)
-	return &inspectSyntaxError{line: line, column: column, msg: msg, hint: hint, missingArg: true}
+	return &inspectSyntaxError{line: line, column: column, msg: msg, near: sql.NearSnippet(input, offset), hint: hint, missingArg: true}
 }
 
 // lineColumnAt converts a byte offset in input into a 1-based line and rune

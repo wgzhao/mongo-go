@@ -13,13 +13,25 @@ import (
 
 // Options holds CLI configuration compatible with mongosh / mongo.
 type Options struct {
-	URI              string
-	Host             string
-	Port             int
-	Database         string
-	Username         string
-	Password         string
-	PromptPassword   bool
+	URI            string
+	Host           string
+	Port           int
+	Database       string
+	Username       string
+	Password       string
+	PromptPassword bool
+	// PasswordPromptExplicit is true when the user passed a bare -p/--password
+	// that explicitly requests an interactive prompt (priority 2).
+	PasswordPromptExplicit bool
+	// PasswordExplicit is true when the user supplied an explicit password value
+	// via -p <value> / --password=<value> (priority 1).
+	PasswordExplicit bool
+	// PasswordFromProfile is true when a legacy profile supplied a stored
+	// plaintext password (kept for backward compatibility).
+	PasswordFromProfile bool
+	// SecurityWarnings collects one-time warnings emitted to stderr by the CLI
+	// (for example when a legacy profile contains a plaintext password).
+	SecurityWarnings []string
 	AuthDB           string
 	AuthMech         string
 	DirectConnection *bool
@@ -51,6 +63,33 @@ type Options struct {
 	Help    bool
 }
 
+// normalizePasswordArgs disambiguates "-p <value>" / "--password <value>" from
+// the bare prompt form "-p" / "--password". pflag's NoOptDefVal makes a bare
+// -p stop consuming arguments, which would otherwise turn "-p secret" into a
+// prompt plus a positional database named "secret". A following non-flag token
+// is rewritten into the "--password=value" form; a bare -p at the end (or
+// followed by another flag) still requests an interactive prompt.
+func normalizePasswordArgs(args []string) []string {
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "-p" || a == "--password" {
+			if i+1 < len(args) {
+				next := args[i+1]
+				if next != "--" && !strings.HasPrefix(next, "-") {
+					out = append(out, a+"="+next)
+					i++
+					continue
+				}
+			}
+			out = append(out, a)
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 // Parse parses command-line arguments in mongosh-compatible style.
 func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	opts := &Options{
@@ -69,14 +108,14 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	fs.StringVar(&opts.Host, "host", opts.Host, "Server to connect to")
 	fs.IntVar(&opts.Port, "port", opts.Port, "Port to connect to")
 	fs.StringVarP(&opts.Username, "username", "u", "", "Username for authentication")
-	fs.StringVarP(&opts.Password, "password", "p", "", "Password for authentication (omit value to prompt)")
+	fs.StringVarP(&opts.Password, "password", "p", "", "Password for authentication (omit value to prompt; falls back to MONGO_GO_PASSWORD)")
 	fs.Lookup("password").NoOptDefVal = "__PROMPT__"
 	fs.StringVar(&opts.AuthDB, "authenticationDatabase", "", "User source database for authentication")
 	fs.StringVar(&opts.AuthMech, "authenticationMechanism", "", "Authentication mechanism (SCRAM-SHA-256, SCRAM-SHA-1, X509, etc.)")
 	fs.BoolVar(&directFlag, "directConnection", false, "Force direct connection to a single host")
 
-	fs.StringVar(&opts.Profile, "profile", "", "Load connection settings from a saved profile")
-	fs.StringVar(&opts.SaveProfile, "save-profile", "", "Save current connection settings under a profile name and exit")
+	fs.StringVar(&opts.Profile, "profile", "", "Load connection settings from a saved profile (password via MONGO_GO_PASSWORD or -p)")
+	fs.StringVar(&opts.SaveProfile, "save-profile", "", "Save current connection settings (never plaintext passwords) under a profile name and exit")
 	fs.StringVar(&opts.DeleteProfile, "delete-profile", "", "Delete a saved connection profile and exit")
 	fs.BoolVar(&opts.ListProfiles, "list-profiles", false, "List all saved connection profiles and exit")
 	fs.StringVar(&opts.ConfigFile, "config", "", "Path to profiles config file (default ~/.mongo-go/profiles.json)")
@@ -101,7 +140,7 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	fs.BoolVarP(&opts.Version, "version", "v", false, "Show version information")
 	fs.BoolVarP(&opts.Help, "help", "h", false, "Show help message")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(normalizePasswordArgs(args)); err != nil {
 		return nil, fs, err
 	}
 
@@ -125,6 +164,9 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 	if opts.Password == "__PROMPT__" {
 		opts.Password = ""
 		opts.PromptPassword = true
+		opts.PasswordPromptExplicit = true
+	} else if fs.Changed("password") {
+		opts.PasswordExplicit = true
 	} else if opts.Username != "" && opts.Password == "" && !fs.Changed("password") {
 		opts.PromptPassword = true
 	}
@@ -164,6 +206,10 @@ func (o *Options) applySavedProfile(fs *pflag.FlagSet) error {
 	if !ok {
 		return fmt.Errorf("profile %q not found in %s", o.Profile, cfgPath)
 	}
+	if p.Password != "" || URIHasPassword(p.URI) {
+		o.SecurityWarnings = append(o.SecurityWarnings,
+			fmt.Sprintf("profile %q contains a plaintext password; move it to the MONGO_GO_PASSWORD environment variable and re-save with --save-profile", o.Profile))
+	}
 
 	if p.URI != "" {
 		if err := o.applyURIWithOverrides(p.URI, fs); err != nil {
@@ -179,11 +225,12 @@ func (o *Options) applySavedProfile(fs *pflag.FlagSet) error {
 	if p.Database != "" {
 		o.Database = p.Database
 	}
-	if p.Username != "" && !fs.Changed("username") {
+	if p.Username != "" && !fs.Changed("username") && o.Username == "" && !URIHasPassword(o.URI) {
 		o.Username = p.Username
 	}
 	if p.Password != "" && !fs.Changed("password") {
 		o.Password = p.Password
+		o.PasswordFromProfile = true
 		o.PromptPassword = false
 	}
 	if p.AuthDB != "" && !fs.Changed("authenticationDatabase") {
@@ -567,4 +614,76 @@ func (o *Options) buildURI() string {
 // RedactedURI returns the connection URI with password masked for safe display.
 func (o *Options) RedactedURI() string {
 	return RedactURI(o.URI)
+}
+
+// HasPasswordToStrip reports whether the parsed options carry a plaintext
+// password (explicit -p value, legacy profile password, or a URI password)
+// that must be stripped when saving a profile. Bare -p without a value and
+// password-free connections return false.
+func (o *Options) HasPasswordToStrip() bool {
+	return o.Password != "" || o.PasswordExplicit || o.PasswordFromProfile || URIHasPassword(o.URI)
+}
+
+// ApplyResolvedPassword stores a password obtained from MONGO_GO_PASSWORD or an
+// interactive prompt so client.Connect can build authentication credentials.
+// For a username-only URI (for example a saved profile whose password was
+// stripped), the username and authSource/authMechanism are derived from the URI.
+func (o *Options) ApplyResolvedPassword(password string) {
+	o.Password = password
+	o.PromptPassword = false
+	extractedUser := false
+	if o.Username == "" {
+		if username := URIUsername(o.URI); username != "" {
+			o.Username = username
+			extractedUser = true
+		}
+	}
+	// Only derive authSource/authMechanism from the URI when the username came
+	// from a username-only URI (e.g. a saved profile). Flag-based -u credentials
+	// keep their existing default authSource behavior in client.buildClientOptions.
+	if extractedUser && o.Username != "" && o.URI != "" && (o.AuthDB == "" || o.AuthMech == "") {
+		if u, err := url.Parse(o.URI); err == nil {
+			if o.AuthDB == "" {
+				if src := u.Query().Get("authSource"); src != "" {
+					o.AuthDB = src
+				} else if db := strings.TrimPrefix(u.Path, "/"); db != "" {
+					o.AuthDB = db
+				} else if !strings.EqualFold(o.AuthMech, "MONGODB-X509") {
+					o.AuthDB = "admin"
+				}
+			}
+			if o.AuthMech == "" {
+				if mech := u.Query().Get("authMechanism"); mech != "" {
+					o.AuthMech = mech
+				}
+			}
+		}
+	}
+}
+
+// NeedsPassword reports whether authentication requires a password that has not
+// yet been supplied. Username-only URIs and X.509 URIs are handled correctly.
+func (o *Options) NeedsPassword() bool {
+	if o.NoDB || o.Password != "" {
+		return false
+	}
+	if o.Username != "" {
+		if strings.EqualFold(o.AuthMech, "MONGODB-X509") {
+			return false
+		}
+		return true
+	}
+	if o.URI != "" && URIUsernameNeedsPassword(o.URI) {
+		mech := o.AuthMech
+		if u, err := url.Parse(o.URI); err == nil {
+			if mech == "" {
+				mech = u.Query().Get("authMechanism")
+			}
+		}
+		if strings.EqualFold(mech, "MONGODB-X509") {
+			return false
+		}
+		return true
+	}
+	return false
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/ergochat/readline"
 
 	"github.com/wgzhao/mongo-go/internal/client"
+	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/engine"
 )
 
@@ -406,24 +407,47 @@ func startInterruptHandler(sigCh <-chan os.Signal, session *client.Session, errO
 	}
 }
 
+// HistoryPath returns the default persistent shell history file path
+// (~/.mongo_go_history), or "" when the home directory cannot be resolved.
+func HistoryPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".mongo_go_history")
+}
+
+// recordHistory redacts a command line before forwarding it to the history
+// writer. It is a separate helper so unit tests can inject a fake saver.
+func recordHistory(save func(string) error, line string) error {
+	return save(config.RedactCommand(line))
+}
+
 func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
-	histFile := ""
-	if home, err := os.UserHomeDir(); err == nil {
-		histFile = filepath.Join(home, ".mongo_go_history")
+	histFile := HistoryPath()
+	if histFile != "" {
+		if _, cerr := config.CleanHistoryFile(histFile); cerr != nil {
+			fmt.Fprintf(os.Stderr, "Warning: failed to clean history file: %s\n", config.RedactText(cerr.Error()))
+		}
+		// Ensure a newly created history file starts with restrictive permissions.
+		if f, oerr := os.OpenFile(histFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600); oerr == nil {
+			_ = f.Close()
+		}
 	}
 
 	var buf strings.Builder
 	var cachedHighlight atomicHighlightState
 
 	cfg := &readline.Config{
-		Prompt:            session.Prompt(),
-		HistoryFile:       histFile,
-		HistoryLimit:      1000,
-		HistorySearchFold: true,
-		AutoComplete:      &completer{provider: eng},
-		Undo:              true,
-		InterruptPrompt:   "^C",
-		EOFPrompt:         "exit",
+		Prompt:                 session.Prompt(),
+		HistoryFile:            histFile,
+		HistoryLimit:           1000,
+		HistorySearchFold:      true,
+		DisableAutoSaveHistory: true,
+		AutoComplete:           &completer{provider: eng},
+		Undo:                   true,
+		InterruptPrompt:        "^C",
+		EOFPrompt:              "exit",
 	}
 	if useColor {
 		cfg.Painter = func(line []rune, _ int) []rune {
@@ -470,6 +494,9 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 			return err
 		}
 
+		// Redact credentials before appending to persistent history.
+		_ = recordHistory(rl.SaveToHistory, line)
+
 		if buf.Len() > 0 {
 			buf.WriteByte('\n')
 		}
@@ -487,7 +514,7 @@ func Run(session *client.Session, eng *engine.Engine, useColor bool) error {
 
 		shouldExit, evalErr := eng.Eval(code)
 		if evalErr != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", evalErr)
+			fmt.Fprintf(os.Stderr, "Error: %s\n", config.RedactText(evalErr.Error()))
 		}
 		if shouldExit {
 			return nil

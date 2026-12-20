@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/dop251/goja"
 	"go.mongodb.org/mongo-driver/v2/bson"
@@ -289,6 +291,16 @@ func (e *Engine) registerGlobals() {
 	}
 	_ = vm.Set("quit", exitFn)
 	_ = vm.Set("exit", exitFn)
+	_ = vm.Set("help", func(call goja.FunctionCall) goja.Value {
+		topic := ""
+		if len(call.Arguments) > 0 && !goja.IsUndefined(call.Arguments[0]) && !goja.IsNull(call.Arguments[0]) {
+			topic = call.Arguments[0].String()
+		}
+		if err := e.printHelpTopic(topic); err != nil {
+			panic(vm.NewGoError(err))
+		}
+		return goja.Undefined()
+	})
 }
 
 // ExitRequested reports whether quit() or exit() has been invoked.
@@ -302,35 +314,73 @@ func (e *Engine) ExitCode() int {
 }
 
 func (e *Engine) Eval(input string) (bool, error) {
-	trimmed := strings.TrimSpace(input)
+	return e.EvalAt(input, 1, 1)
+}
+
+// EvalAt evaluates input whose first rune is at 1-based (baseLine, baseCol) in
+// the original source. SQL syntax errors report absolute line/column positions
+// combining that base with the offset inside input (for multi-statement files,
+// stdin, and scripts).
+func (e *Engine) EvalAt(input string, baseLine, baseCol int) (bool, error) {
+	start := 0
+	for start < len(input) {
+		r, size := utf8.DecodeRuneInString(input[start:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		start += size
+	}
+	end := len(input)
+	for end > start {
+		r, size := utf8.DecodeLastRuneInString(input[:end])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		end -= size
+	}
+	trimmed := input[start:end]
 	if trimmed == "" {
 		return false, nil
 	}
+	relLine, relCol := sql.LineColumnAt(input, start)
+	effLine, effCol := sql.CombineLineCol(baseLine, baseCol, relLine, relCol)
 
 	// Support multiple semicolon-separated statements on one line when a shell
 	// command (e.g. `show dbs; print("after")` or `use db; db.getName()`) is present.
-	if stmts := splitTopLevelStatements(trimmed); len(stmts) > 1 && containsShellCommand(stmts) {
-		sawSQL := false
-		for _, stmt := range stmts {
-			if sawSQL && sql.IsSQLCommentOrBlank(stmt) {
-				continue
-			}
-			if sql.IsSQLQuery(stmt) || IsDescribeCommand(stmt) || IsShowIndexesCommand(stmt) {
-				sawSQL = true
-			}
-			exit, err := e.evalSingle(stmt)
-			if err != nil || exit {
-				return exit, err
-			}
+	spans := sql.SplitMixedWithSpans(trimmed)
+	if len(spans) > 1 {
+		stmts := make([]string, len(spans))
+		for i, sp := range spans {
+			stmts[i] = sp.Text
 		}
-		return false, nil
+		if containsShellCommand(stmts) {
+			sawSQL := false
+			for _, sp := range spans {
+				stmt := sp.Text
+				if sawSQL && sql.IsSQLCommentOrBlank(stmt) {
+					continue
+				}
+				if sql.IsSQLQuery(stmt) || sql.LooksLikeMisspelledSQL(stmt) || IsDescribeCommand(stmt) || IsShowIndexesCommand(stmt) {
+					sawSQL = true
+				}
+				line, col := sql.CombineLineCol(effLine, effCol, sp.Line, sp.Column)
+				exit, err := e.evalSingleAt(stmt, line, col)
+				if err != nil || exit {
+					return exit, err
+				}
+			}
+			return false, nil
+		}
 	}
 
-	return e.evalSingle(trimmed)
+	return e.evalSingleAt(trimmed, effLine, effCol)
 }
 
 func (e *Engine) evalSingle(trimmed string) (bool, error) {
-	trimmed = strings.TrimSpace(trimmed)
+	return e.evalSingleAt(strings.TrimSpace(trimmed), 1, 1)
+}
+
+func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (bool, error) {
 	if trimmed == "" {
 		return false, nil
 	}
@@ -360,7 +410,10 @@ func (e *Engine) evalSingle(trimmed string) (bool, error) {
 		}
 	}
 
-	if handled, err := e.handleShellCommand(trimmed); handled {
+	if handled, err := e.handleShellCommandAt(trimmed, baseLine, baseCol); handled {
+		if err != nil {
+			err = sanitizeEngineError(err)
+		}
 		if err == nil && !e.exitReq {
 			printTiming()
 		}
@@ -369,7 +422,8 @@ func (e *Engine) evalSingle(trimmed string) (bool, error) {
 
 	val, err := e.vm.RunString(trimmed)
 	if err != nil {
-		return false, err
+		err = enrichJSError(err, trimmed)
+		return false, sanitizeEngineError(err)
 	}
 	if e.exitReq {
 		return true, nil
@@ -412,20 +466,18 @@ func (e *Engine) EvalFile(path string) error {
 	content := string(data)
 	lowerPath := strings.ToLower(path)
 	isSQLFile := strings.HasSuffix(lowerPath, ".sql")
-	if !isSQLFile && !strings.HasSuffix(lowerPath, ".js") {
-		if stmts := sql.SplitStatements(content); len(stmts) > 0 {
-			if sql.IsSQLQuery(stmts[0]) {
-				if _, perr := sql.ParseStmt(stmts[0]); perr == nil {
-					isSQLFile = true
-				}
-			} else if IsDescribeCommand(stmts[0]) || IsShowIndexesCommand(stmts[0]) {
-				isSQLFile = true
-			}
+	spans := sql.SplitStatementsWithSpans(content)
+	if !isSQLFile && len(spans) > 0 {
+		first := spans[0].Text
+		if sql.IsSQLQuery(first) || sql.LooksLikeMisspelledSQL(first) {
+			isSQLFile = true
+		} else if !strings.HasSuffix(lowerPath, ".js") && (IsDescribeCommand(first) || IsShowIndexesCommand(first)) {
+			isSQLFile = true
 		}
 	}
 	if isSQLFile {
-		for _, stmt := range sql.SplitStatements(content) {
-			exit, err := e.Eval(stmt)
+		for _, span := range spans {
+			exit, err := e.EvalAt(span.Text, span.Line, span.Column)
 			if err != nil {
 				return err
 			}
@@ -436,7 +488,11 @@ func (e *Engine) EvalFile(path string) error {
 		return nil
 	}
 	_, err = e.vm.RunString(content)
-	return err
+	if err != nil {
+		err = enrichJSError(err, content)
+		return sanitizeEngineError(err)
+	}
+	return nil
 }
 
 func (e *Engine) printCursorBatch(cur *ShellCursor) error {

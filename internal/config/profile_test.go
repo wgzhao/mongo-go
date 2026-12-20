@@ -55,7 +55,7 @@ func TestProfileStoreSaveLoadAndRedaction(t *testing.T) {
 		t.Fatalf("unexpected sorted names: %v", names)
 	}
 	summary := loaded.Profiles["prod"].RedactedSummary()
-	if strings.Contains(summary, "s3cr3t") || !strings.Contains(summary, "admin:****@") {
+	if strings.Contains(summary, "s3cr3t") || !strings.Contains(summary, "admin:***@") {
 		t.Fatalf("expected redacted password in summary, got %q", summary)
 	}
 }

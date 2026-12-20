@@ -26,7 +26,7 @@ func TestParseURIRedacted(t *testing.T) {
 	if opts.Database != "app" {
 		t.Fatalf("expected db=app, got %s", opts.Database)
 	}
-	if got := opts.RedactedURI(); got != "mongodb://alice:****@db.example.com:27017/app?authSource=admin" {
+	if got := opts.RedactedURI(); got != "mongodb://alice:***@db.example.com:27017/app?authSource=admin" {
 		t.Fatalf("unexpected redacted URI: %s", got)
 	}
 }
@@ -154,7 +154,7 @@ func TestParseIPv6TargetsAndRedactedSummary(t *testing.T) {
 	}
 
 	p := Profile{Host: "::1", Port: 27018, Database: "app", Username: "alice", Password: "secret"}
-	wantSummary := "mongodb://alice:****@[::1]:27018/app"
+	wantSummary := "mongodb://alice:***@[::1]:27018/app"
 	if got := p.RedactedSummary(); got != wantSummary {
 		t.Fatalf("Profile.RedactedSummary() = %q, want %q", got, wantSummary)
 	}
