@@ -50,6 +50,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
 - **Live Query Watch (`\watch [interval] [count]`)**: Re-run the previous read-only query every `interval` seconds (default 2, decimals like 0.5 allowed) with optional positive `count`. TTY rounds clear the screen and print a header; non-TTY prints one header line plus results and requires an explicit count. Only SQL `SELECT`, `find`/`findOne`/`aggregate`/`count`, and `EXPLAIN` are replayed; writes, DDL, and `$out`/`$merge` are rejected. Ctrl-C stops back to the prompt, `\format`/`\limit`/`\timing` apply every round, and `\out` active or non-TTY count misuse fails cleanly.
 - **Runtime Connection Switching (`\connect [<mongodb-uri>]`)**: Switch the live connection or database with `\connect mongodb://...` / `mongodb+srv://...` (same startup URI parser; auth/TLS options in the URI apply; profiles/aliases are not accepted by `\connect`). Without arguments prints a password-masked connection summary. New connections are pinged before swapping; failures and Ctrl-C keep the old connection, database, variables, and settings untouched. `\connect` is refused while `\out` is active; on success it clears the previous-query record for `\watch`, invalidates old cursors/handles with a clear connection-switched/closed error, and preserves `--readonly`/`--dry-run`/`--nodb` safety semantics across reconnects.
 - **Scripting, Profiles & Observability**: Supports `--eval`, `-f` / `--file`, positional `.js`/`.sql` scripts, `--shell` (run init script/eval, then enter the REPL on the same connection and context), stdin piping, `load("script.js")`, `--nodb` mode, saved connection profiles (`--profile`), `--connect-timeout`, `--slow-query` warnings, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
+- **Outer Shell Completion (`mongo-go completion bash|zsh|fish`)**: Prints a deterministic outer-shell completion script for CLI flags, enum values, file/path flags, the `completion` subcommand, and positional `.js`/`.sql` files or MongoDB URI prefixes to stdout and exits 0. Works completely offline (no profile loading, URI parsing, connection, banner, or `--nodb` requirement), never edits shell rc files, and does not replace the REPL's built-in Tab completion/highlighting (see [Shell Completion](#shell-completion-outer-cli-arguments)).
 - **Write Safety Guard (`WriteGuard`)**: A single session-level decision point classifies every JS/SQL/raw-command operation as read, write, destructive, or unknown. Use `--readonly` (block all writes), `--dry-run` (preview writes on stderr without executing, with SQL `(matched: N)` estimates), and `--yes` / `-y` for non-interactive destructive operations; the interactive REPL prompts before destructive operations. Full exit-code contract (`0/1/2/3/4`).
 - **Schema & Index Inspection**: `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` profiles field types, presence, and examples from a bounded sample (default 100, range 1-10000; estimated totals shown as `~M`, with `(full scan)`, `(partial scan)`, or `(random sample)` labels), and `SHOW INDEXES [FROM|ON] <coll>` renders a typed, consistent index table. Nonexistent collections return `Collection "<db>.<coll>" not found.` with exit code 1.
 
@@ -399,6 +400,53 @@ SELECT name, active FROM users WHERE active = true;
 | `-v, --version` | Show version information | |
 | `-h, --help` | Show help message | |
 
+### Shell Completion (Outer CLI Arguments)
+
+`mongo-go completion bash|zsh|fish` writes a completion script for the **outer shell command line** to stdout and exits `0`. It is safe to run offline: it does not parse or connect to MongoDB, does not read URIs or connection settings from the environment, does not load profiles, does not print a banner, and does not require `--nodb`. The same arguments always produce identical output. A missing or unsupported shell name (for example `powershell` or `fishh`) is a usage error: stderr receives the message, exit status is `2`, and stdout stays empty. The command never modifies `~/.bashrc`, `~/.zshrc`, or fish configuration files and never defines a `mongo-go` wrapper function/alias or enables interactive, pager, or `--shell` behavior.
+
+The generated scripts complete all top-level flags from `--help` (including short flags), support both `--flag=value` and `--flag value`, complete static enum values (`--json relaxed|canonical`, `--authenticationMechanism ...`), use file completion for path flags (`--tlsCAFile`, `--tlsCertificateKeyFile`, `-f`/`--file`, `--config`), and complete `completion bash|zsh|fish`. The first positional argument completes `.js`/`.sql` files plus `mongodb://`, `mongodb+srv://`, and `completion`; later positionals complete files without guessing hosts or database names. Flag candidates are generated from the same flag definitions as `--help`, so a new flag cannot drift out of the completion scripts.
+
+This is separate from the REPL's built-in Tab completion and syntax highlighting (commands, databases, collections, JavaScript/SQL methods), which keeps working unchanged. The outer script only completes arguments typed in your interactive shell before `mongo-go` starts.
+
+Bash installation:
+
+```bash
+# Try it in the current shell
+source <(mongo-go completion bash)
+
+# Or write the completion file into the bash-completion directory
+mkdir -p ~/.local/share/bash-completion/completions
+mongo-go completion bash > ~/.local/share/bash-completion/completions/mongo-go
+# macOS Homebrew example:
+# mongo-go completion bash > "$(brew --prefix)/etc/bash_completion.d/mongo-go"
+```
+
+Zsh installation:
+
+```zsh
+# Try it in the current shell (after compinit)
+autoload -Uz compinit && compinit
+source <(mongo-go completion zsh)
+
+# Or write the completion file into a directory on $fpath (named _mongo-go)
+mkdir -p ~/.zsh/completions
+mongo-go completion zsh > ~/.zsh/completions/_mongo-go
+# Add once to ~/.zshrc before compinit:
+# fpath=(~/.zsh/completions $fpath)
+# autoload -Uz compinit && compinit
+```
+
+Fish installation:
+
+```fish
+# Try it in the current shell
+mongo-go completion fish | source
+
+# Or write the completion file into fish's completion directory
+mkdir -p ~/.config/fish/completions
+mongo-go completion fish > ~/.config/fish/completions/mongo-go.fish
+```
+
 ## Write Safety (`WriteGuard`)
 
 All write protection is decided in one place (`WriteGuard.Check(op, policy)`) using a session-level policy that stays active across `db.getSiblingDB(...)`, `use`, and reconnects:
@@ -461,6 +509,7 @@ mongo-go/
 ├── internal/
 │   ├── bsonconv/       # JS <-> BSON conversion & BSON shell constructors
 │   ├── client/         # MongoDB driver v2 session, TLS, auth & prompt state
+│   ├── completion/     # Outer-shell completion script generator (bash/zsh/fish)
 │   ├── config/         # mongosh-compatible CLI flag & URI parser
 │   ├── engine/         # Goja JS runtime, shell preprocessor, db/collection/cursor/rs/sh
 │   ├── output/         # Colored pretty-printer, Extended JSON & ASCII table formatter

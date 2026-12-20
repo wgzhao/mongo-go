@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/wgzhao/mongo-go/internal/client"
+	"github.com/wgzhao/mongo-go/internal/completion"
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/engine"
 	"github.com/wgzhao/mongo-go/internal/output"
@@ -27,6 +28,10 @@ func main() {
 }
 
 func run() int {
+	if compArgs, ok := config.CompletionCommandArgs(os.Args[1:]); ok {
+		return handleCompletionArgs(compArgs, os.Stdout, os.Stderr)
+	}
+
 	opts, fs, err := config.Parse(os.Args[1:])
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %s\n", config.RedactText(err.Error()))
@@ -152,6 +157,21 @@ Runtime Connect (\connect [<mongodb-uri>]):
                masked in all output/errors/summary/prompt; \connect URIs are saved
                to history redacted (user:***@host); passwords go directly to the
                driver without a shell.
+
+Shell completion (outer CLI arguments only; REPL completion is unchanged):
+  mongo-go completion bash|zsh|fish
+               Print a completion script for mongo-go CLI flags/arguments to stdout
+               and exit 0 without loading profiles, reading connection settings, or
+               connecting to MongoDB. Missing or unsupported shell names print usage
+               to stderr and exit 2 with empty stdout. The scripts never edit rc files,
+               define mongo-go wrappers/aliases, or invoke interactive/--shell modes.
+               bash: source <(mongo-go completion bash)
+                     or write to ~/.local/share/bash-completion/completions/mongo-go
+               zsh:  source <(mongo-go completion zsh)
+                     or write to a $fpath dir as _mongo-go, e.g.
+                     ~/.zsh/completions/_mongo-go
+               fish: mongo-go completion fish | source
+                     or mongo-go completion fish > ~/.config/fish/completions/mongo-go.fish
 
 Watch (\watch [interval] [count]):
   \watch [interval] [count]
@@ -405,6 +425,24 @@ func exitCodeForError(err error) int {
 		return 3
 	}
 	return 1
+}
+
+func handleCompletionArgs(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintln(stderr, "Error: usage: mongo-go completion <bash|zsh|fish>")
+		return 2
+	}
+	script, err := completion.Generate(args[0])
+	if err != nil {
+		fmt.Fprintf(stderr, "Error: %s\n", err.Error())
+		fmt.Fprintln(stderr, "Usage: mongo-go completion <bash|zsh|fish>")
+		return 2
+	}
+	if _, err := io.WriteString(stdout, script); err != nil {
+		fmt.Fprintf(stderr, "Error: failed to write completion script: %s\n", err.Error())
+		return 1
+	}
+	return 0
 }
 
 func shouldUseColor(noColorFlag bool, stdoutIsTTY bool, noColorEnv string) bool {
