@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **REPL History Persistence (`internal/repl/`, `internal/engine/`, `internal/config/`, `cmd/mongo-go/`)**:
+  - Interactive REPL history now persists to `~/.mongo-go_history` by default (override with `MONGO_GO_HISTORY=<path>`), with parent directories created `0700` and the history file `0600`. Only interactive REPL inputs are recorded: non-TTY stdin, pipes, `--eval`, `-f`/script files, positional scripts, and `--shell` init scripts are never written.
+  - Retains the latest `1000` entries (oldest dropped) and collapses consecutive duplicate commands. Appends use `O_APPEND` + `fsync` with a lock so concurrent `mongo-go` processes never truncate or corrupt the file and Ctrl-C/exit preserves existing history.
+  - Startup skips corrupt/oversized (>64 KiB) lines or degrades to empty history with a one-time warning; read/write failures (read-only directory, disk full, permission denied) warn once and continue with in-memory history.
+  - Added `\history [n]` (default 20, follows `\pset pager`/color/format and stays redacted) and `\history clear` (clears memory, readline history, and the file). `\watch` loops do not append duplicate entries; `\out` and other meta-commands are recorded normally; `\history` is listed in `\?` and `help("shell")`.
+  - Credential redaction (`***`) now also covers URI `?password=` query parameters, `--password`/`-p` values, and `MONGO_GO_PASSWORD`, alongside URI userinfo and single-line `db.auth(...)`; existing history is atomically scrubbed on startup. Added `--no-history` to disable both reading and writing the history file (in-memory session history remains) and included it in `--help` and outer completion flag candidates.
+  - Added unit/CLI tests covering `0600` file and `0700` directory permissions, cross-session persistence, consecutive dedupe, over-limit eviction, corrupt/large-line degradation with one warning, write failure resilience with one warning, credential redaction (including URI `?password=` and `-p`/`--password`), `--no-history`, non-TTY/script/eval non-recording, concurrent append integrity, `\history` output/pager/clear, and documentation/control-character checks. Updated `--help`, `help("shell")`, `\?`, English/Chinese READMEs, and CHANGELOG with path, permissions, limit, disable method, and redaction policy.
+
 ## [0.8.0] - 2026-12-20
 
 ### Added
@@ -120,7 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Disambiguated `-p <value>` from bare `-p`: a `-p` followed by a non-flag token is treated as the password value; use `--` before positional script paths/targets.
   - `--save-profile` no longer persists plaintext passwords: URI passwords are stripped and the `password` field is omitted; a stderr notice is printed only when a password was actually provided/stripped. Legacy profiles containing plaintext passwords still load but emit a one-time stderr warning, and re-saving removes the secret.
   - Added credential redaction (`***`) for connection URIs, `db.auth(...)` calls (including `db.getSiblingDB("admin").auth(...)`, `connect(...).auth(...)`, and single-line string-mechanism three-argument calls), profile listings, startup banners, and driver/server errors; sensitive fields in dry-run previews are also masked.
-  - History is redacted before being written, and an existing `~/.mongo_go_history` is atomically rewritten with credentials redacted on startup (mode `0600`, temp file also `0600`).
+  - History is redacted before being written, and an existing `~/.mongo-go_history` is atomically rewritten with credentials redacted on startup (mode `0600`, temp file also `0600`).
 
 - **Unified WriteGuard Write Protection (#22) (`internal/engine/guard.go`, `internal/engine/collection.go`, `internal/engine/db.go`, `internal/engine/sql_exec.go`, `internal/sql/`, `internal/config/`, `cmd/mongo-go/`)**:
   - Single session-level decision point `WriteGuard.Check(op, SafetyPolicy)` classifying operations as `OpRead`, `OpWrite`, `OpDestructive`, or `OpUnknown`; policy survives `db.getSiblingDB(...)`, `use`, and reconnects.
@@ -141,7 +153,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SQL `UPDATE`/`DELETE` without `WHERE`**: no longer permanently rejected at compile time; it now compiles to an empty filter and enters the destructive WriteGuard path. Non-REPL runs require `--yes` (or use `--dry-run` to preview); inside the REPL confirm at the prompt (or pass `--yes`).
 - **Destructive confirmation rules**: outside the REPL (including `-f`, `--eval`, positional scripts, stdin, and pipes) destructive operations without `--yes` are refused and exit with code `3`; pass `--yes` / `-y` to execute them. `--yes` only skips confirmation and never overrides `--readonly` or lets `--dry-run` execute. A refused operation makes no change, but statements executed earlier in the same run are not rolled back; only `--dry-run` guarantees zero changes for the entire run.
 - **Plaintext profile passwords**: new profiles no longer save plaintext passwords. Use the `MONGO_GO_PASSWORD` environment variable or pass `-p` on the next connection; `--save-profile` strips any URI password and omits the password field. Existing profiles that still contain a plaintext password remain compatible and load with a one-time stderr warning; re-saving with `--save-profile` removes the plaintext secret.
-- **History redaction & migration**: commands are redacted before being written to history, and any existing `~/.mongo_go_history` is atomically rewritten with credentials redacted (mode `0600`) before the first new write. Single-line `db.auth("u","p")` and string-mechanism `db.auth("u","p","SCRAM-SHA-256")` calls are covered; object-option `db.auth("u","p",{...})` and multi-line `.auth(` calls are not covered (known boundary).
+- **History redaction & migration**: commands are redacted before being written to history, and any existing `~/.mongo-go_history` is atomically rewritten with credentials redacted (mode `0600`) before the first new write. Single-line `db.auth("u","p")` and string-mechanism `db.auth("u","p","SCRAM-SHA-256")` calls are covered; object-option `db.auth("u","p",{...})` and multi-line `.auth(` calls are not covered (known boundary).
 - **`SHOW INDEXES` missing collections**: `SHOW INDEXES` on a nonexistent collection now writes `Collection "<db>.<coll>" not found.` to stderr and exits with code `1` (matching `DESCRIBE`). A friendly empty result with exit code `0` is returned only when the collection exists but has no indexes.
 - **Fail-closed raw commands & exit codes**: unknown server commands are refused under `--readonly` and `--dry-run` (exit `3`); `--readonly` is a client-side guard and does not replace a server-side read-only database user. Scripts relying on the old bare `-p` + `MONGO_GO_PASSWORD` fallback in non-TTY mode should use `-p <value>` or fix their credential source.
 
@@ -335,7 +347,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Embedded JavaScript engine powered by `github.com/dop251/goja` with `db.<collection>` dynamic proxy, BSON constructors (`ObjectId`, `ISODate`, `NumberInt`, `NumberLong`/`Long`, `NumberDecimal`/`Decimal128`, `UUID`, `BinData`, `Timestamp`), and chained cursors (`.sort()`, `.skip()`, `.limit()`, `.projection()`, `.toArray()`, `.forEach()`, `.map()`, `.explain()`, etc.).
   - Shell command preprocessor supporting `show dbs|databases|collections|tables|users|roles|profile|log`, `use <db>`, `it` (20-document pagination), `cls`, `help`, and `exit`/`quit`.
   - Database, collection, replica set (`rs.*`), and sharding (`sh.*`) methods.
-  - Interactive REPL powered by `github.com/ergochat/readline` with persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation, Tab completion for commands/databases/collections/methods, and topology-aware prompts (`rs0 [primary] db>`, `[mongos] db>`).
+  - Interactive REPL powered by `github.com/ergochat/readline` with persistent history (`~/.mongo-go_history`), multi-line bracket/quote continuation, Tab completion for commands/databases/collections/methods, and topology-aware prompts (`rs0 [primary] db>`, `[mongos] db>`).
   - Colored pretty-printer and Extended JSON output modes (`--json=relaxed`, `--json=canonical`).
   - Scripting support via `--eval`, `-f`/`--file`, positional `.js` files, stdin piping, and `load()`.
 - **CI & Automated Release**:

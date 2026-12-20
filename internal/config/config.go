@@ -55,14 +55,15 @@ type Options struct {
 	TLSAllowInvalidCerts     bool
 	TLSAllowInvalidHostnames bool
 
-	Eval    []string
-	Files   []string
-	Shell   bool
-	Quiet   bool
-	JSON    string // "", "relaxed", "canonical"
-	NoColor bool
-	Version bool
-	Help    bool
+	Eval      []string
+	Files     []string
+	Shell     bool
+	Quiet     bool
+	NoHistory bool
+	JSON      string // "", "relaxed", "canonical"
+	NoColor   bool
+	Version   bool
+	Help      bool
 
 	// Write safety (WriteGuard).
 	ReadOnly bool
@@ -163,6 +164,7 @@ func newFlagSet(opts *Options, directFlag *bool) *pflag.FlagSet {
 	fs.StringArrayVarP(&opts.Files, "file", "f", nil, "JavaScript file(s) to execute")
 	fs.BoolVar(&opts.Shell, "shell", false, "Run --eval/file scripts first, then enter the interactive REPL on the same connection and context (non-TTY stdin stays non-interactive)")
 	fs.BoolVar(&opts.Quiet, "quiet", false, "Silence startup banner and non-essential output")
+	fs.BoolVar(&opts.NoHistory, "no-history", false, "Disable REPL history loading and saving (default ~/.mongo-go_history or MONGO_GO_HISTORY)")
 	fs.BoolVar(&opts.NoDB, "nodb", false, "Start shell without connecting to a database")
 	fs.StringVar(&opts.JSON, "json", "", "Format output as Extended JSON (relaxed or canonical)")
 	fs.Lookup("json").NoOptDefVal = "relaxed"

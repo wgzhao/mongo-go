@@ -41,11 +41,11 @@
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
 - **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE`、`EXPLAIN` 及 `EXPLAIN ANALYZE`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
-  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`，以及运行时切换连接 `\connect [<mongodb-uri>]`。
+  - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`，以及运行时切换连接 `\connect [<mongodb-uri>]`、`\history [n]`、`\history clear`。
   - BSON 构造函数：`ObjectId()`（同时支持 `new ObjectId()` 与静态 `ObjectId.isValid()`）、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - `mongosh` 兼容辅助 API：`ObjectId.isValid(value)` 严格按 bson 语义判断且永不抛异常；`db.getMongo()` 提供 `getDB(name)` 与 `getDBNames()`；`EJSON.stringify` / `EJSON.parse` 支持 `ObjectId`、`Date`、`Decimal128`、`Long` 等驱动常用类型的 relaxed/canonical 往返。完整支持清单、不支持入口与替代写法见 [mongosh 兼容性差异说明](docs/mongosh-compat.md)。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
-- **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
+- **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo-go_history`，脱敏、权限 `0600`、保留 1000 条）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **交互式分页器（`PAGER` / `\pset pager`）**：REPL 中的长输出或宽表通过 `PAGER`（默认 `less -SR`，支持带参数如 `less -S`）或 `\pset pager on|off|always|default|<命令>` 分页展示。仅在 TTY 交互模式下默认启用；管道/重定向/脚本/`--eval`/`-f`/非交互 stdin 自动禁用；不影响 `\out` 文件导出（纯数据）；pager 启动失败或异常退出会回退直出不丢数据；用 `q` 退出 pager 后会话状态保持。
 - **实时查询监控（`\watch [interval] [count]`）**：按固定间隔重放上一条只读查询，`interval` 为秒（默认 2，支持 0.5 等小数，必须大于 0），`count` 为正整数。交互 TTY 每轮清屏并打印头部；非 TTY 不清屏、每轮输出一行头部加结果且必须显式给出 `count`。仅重放 SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`、`EXPLAIN`；写操作、DDL、`$out`/`$merge` 一律拒绝。Ctrl-C 中断返回提示符，`\format`/`\limit`/`\timing` 每轮生效，`\out` 激活期间拒绝使用。
 - **运行时切换连接（`\connect [<mongodb-uri>]`）**：使用 `\connect mongodb://...` 或 `mongodb+srv://...` 运行时切换连接/数据库（复用启动 URI 解析，URI 内认证/TLS 选项照常生效；不接受 profile/别名）。无参数打印脱敏连接摘要。新连接先 ping 校验再原子替换；失败或 Ctrl-C 保持旧连接、当前库、变量与设置不变。`\out` 激活时拒绝；成功后清空 `\watch` 上一条查询记录，旧游标/句柄调用给出明确“连接已切换/已关闭”错误；`--readonly`/`--dry-run` 等安全开关跨切换持续生效，`--nodb` 后可直接 `\connect` 接入真实连接。
@@ -328,6 +328,17 @@ PAGER='less -SR' mongo-go mydb
 - pager 命令不存在或异常退出时回退为直接输出，不丢数据、不崩溃。
 - 分页阈值从 `LINES` / `COLUMNS` 读取终端尺寸；未设置或无效时回退为 24 行 × 80 列。
 
+### REPL 历史持久化（`\history`）
+
+交互式 REPL 的输入默认保存到 `~/.mongo-go_history`（可用 `MONGO_GO_HISTORY=<路径>` 覆盖）。只记录交互式 REPL 的输入：非 TTY stdin、管道、`--eval`、`-f`/脚本文件、位置脚本以及 `--shell` 初始化脚本都不会写入历史；进入 REPL 后的交互输入正常保存。
+
+- **路径与权限**：父目录不存在时自动创建（权限 `0700`），历史文件权限 `0600`；文件不存在或为空可正常启动。
+- **上限与安全写入**：默认保留最近 `1000` 条（超出丢弃最旧），连续重复命令只记录一次。追加写入使用 `O_APPEND` 并 `fsync`，同时用锁串行化更新，两个 `mongo-go` 同时打开同一历史文件也不会互相截断或写坏；中途 Ctrl-C 或进程退出不损坏已有历史文件。
+- **损坏与写失败降级**：启动时跳过损坏行（非法 UTF-8/乱码）和超长行（>64 KiB）并只给一次警告；文件无法读取时降级为空历史并给一次警告。写失败（只读目录、磁盘满、权限被拒）同样只提示一次并继续可用（保留内存历史）。`MONGO_GO_HISTORY` 指向不可写路径时按同样方式降级，不阻塞启动。
+- **关闭方式**：`--no-history` 同时关闭持久历史文件的读取与写入（会话内内存历史仍可使用）。
+- **命令与展示**：`\history [n]` 显示最近 `n` 条（默认 `20`），遵循 `\pset pager` 与当前颜色/格式，输出中的凭据保持脱敏。`\history clear` 清空内存与历史文件并给出提示。`\history` 已加入 `\?` 与 `help("shell")` 帮助；`\watch` 循环期间不会重复追加历史，`\out` 等元命令照常记录。
+- **脱敏策略**：写入前与展示时统一复用 `\connect` 脱敏逻辑并替换为 `***`：MongoDB URI 中的用户信息与 `?password=` 查询参数、单行 `db.auth(...)`、`--password`/`-p` 值以及 `MONGO_GO_PASSWORD`。启动时会原子清理已有历史中的明文凭据（权限 `0600`），`\history` 输出同样保持脱敏。
+
 ### 实时查询监控（`\watch [interval] [count]`）
 
 `\watch` 按固定间隔重放上一条只读查询，用于持续观察数据变化而无需重复输入。`interval` 单位为秒（默认 `2`，支持 `0.5` 等小数，必须大于 `0`，且转换后的间隔至少为 `1ns`，避免近似 0 的间隔无等待刷屏）；`count` 为正整数。交互 TTY 下省略 `count` 会持续循环直到 Ctrl-C；而管道、重定向、脚本、`--eval`、`--shell` 初始化阶段**必须**显式给出 `count`，否则直接报错说明需要次数，避免无限循环挂住调用方。`0`、负数、非数字、`count` 为 0/负数/小数或多余参数会给出可操作错误并回到提示符（脚本/`--eval` 中非零退出）。
@@ -473,7 +484,7 @@ mongo-go completion fish > ~/.config/fish/completions/mongo-go.fish
 
 裸 `-p`（第 2 级）明确要求交互式输入密码：在非 TTY 环境下直接报错并返回退出码 `1`，**不会**回退使用 `MONGO_GO_PASSWORD`。
 
-Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 `password` 字段与 URI 密码；仅在确实传入/剥离了密码时才在 stderr 提示使用 `MONGO_GO_PASSWORD` 或下次连接传 `-p`。旧的含明文密码 profile 仍可正常加载使用，但会向 stderr 输出一次性安全警告；重新 `--save-profile` 保存即去除明文密码。凭据脱敏（`***`）覆盖连接 URI、单行 `db.auth("u","p")` 调用（含字符串机制形式 `db.auth("u","p","SCRAM-SHA-256")`，以及 `db.getSiblingDB("admin").auth(...)` / `connect(...).auth(...)`）、profile 列表、启动横幅与驱动/服务端报错。第三参为对象的单行 `db.auth("u","p",{mechanism:...})` 与跨行 `.auth(` 调用尚未覆盖（见「已知边界」）。启动时（首次写入历史前）会将已有的 `~/.mongo_go_history` 原子重写并脱敏（权限 `0600`），且每条命令写入历史前都会先脱敏。历史脱敏按单行处理。
+Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 `password` 字段与 URI 密码；仅在确实传入/剥离了密码时才在 stderr 提示使用 `MONGO_GO_PASSWORD` 或下次连接传 `-p`。旧的含明文密码 profile 仍可正常加载使用，但会向 stderr 输出一次性安全警告；重新 `--save-profile` 保存即去除明文密码。凭据脱敏（`***`）覆盖连接 URI、单行 `db.auth("u","p")` 调用（含字符串机制形式 `db.auth("u","p","SCRAM-SHA-256")`，以及 `db.getSiblingDB("admin").auth(...)` / `connect(...).auth(...)`）、profile 列表、启动横幅与驱动/服务端报错。第三参为对象的单行 `db.auth("u","p",{mechanism:...})` 与跨行 `.auth(` 调用尚未覆盖（见「已知边界」）。启动时（需要时）会将已有的 `~/.mongo-go_history`（或 `MONGO_GO_HISTORY` 指定路径）原子重写并脱敏（权限 `0600`），且每条 REPL 命令写入历史前都会先脱敏，覆盖 URI 用户信息、`?password=` 查询参数、`db.auth(...)`、`--password`/`-p` 与 `MONGO_GO_PASSWORD`。历史目录/文件权限（`0700`/`0600`）、1000 条上限、连续去重、`--no-history` 与 `\history` 行为详见 [REPL 历史持久化](#repl-历史持久化history)。历史脱敏按单行处理。
 
 > `-p` 参数说明：`-p` 后紧跟非 flag 参数会被视为密码值（`-p <值>`）。如果同时要传脚本路径或位置参数，请用 `--` 分隔（例如 `mongo-go -u alice -p secret -- script.js`）；不带值的裸 `-p` 会交互提示输入密码。
 

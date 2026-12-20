@@ -66,6 +66,8 @@ func (e *Engine) handleShellCommandAt(line string, baseLine, baseCol int) (bool,
 		return true, e.handleWatchCommand(fields[1:])
 	case "\\connect":
 		return true, e.handleConnectCommand(strings.TrimSpace(clean[len(fields[0]):]))
+	case "\\history":
+		return true, e.handleHistoryCommand(fields[1:])
 	case "\\?":
 		topic := ""
 		if len(fields) >= 2 {
@@ -385,6 +387,7 @@ SQL Queries & DML:
   \limit [N|off]               Set default row cap for SQL SELECT without LIMIT (0/off = unlimited)
   \timing [on|off]             Toggle execution timing for queries and commands
   \out [file] / \o [file]      Redirect query output to a file (omit file to restore stdout)
+  \history [n]                Show the last n REPL history entries (default 20, max retained 1000); \history clear empties memory and the history file. Entries are redacted (credentials masked as ***).
   \connect [<mongodb-uri>]    Switch the live connection at runtime (mongodb:// or mongodb+srv:// only, parsed with the startup URI parser; profiles/aliases unsupported). No argument prints the current connection summary (scheme, host:port, database, username; password masked) without reconnecting. URI without database defaults to test; same URI reconnect is idempotent. New connection is pinged before swapping: failures or Ctrl-C keep the old connection/db/variables/format/paging unchanged (errors on stderr, REPL continues; scripts/--eval/--shell init abort non-zero). Refused while \out is active. Success clears the previous-query record used by \watch, closes old cursors, and invalidates old db.getMongo()/db/collection/cursor handles with a connection switched/closed (连接已切换/已关闭) error; JS variables and \limit/\timing/\format/\pset are preserved. --readonly/--dry-run/--yes persist across \connect; --nodb can \connect to attach a real connection; restart the process to change safety mode. Credentials are masked in output/errors/summary/prompt; \connect URIs are saved to history redacted (user:***@host); passwords go directly to the driver without a shell.
   \watch [interval] [count]    Re-run the previous read-only query every interval seconds (default 2; decimals like 0.5 allowed, minimum effective 1ns; count is a positive integer). Non-TTY/scripts/--eval/--shell init must pass count. Replays only SQL SELECT, find/findOne/aggregate/count, or EXPLAIN; writes, DDL, $out/$merge are rejected (\watch 只重放只读查询). First run is immediate, then waits interval after each run; Ctrl-C stops and returns to the prompt with db/variables/\limit/\timing preserved. TTY (stdin+stdout terminals) clears screen and prints a header each iteration; non-TTY (including redirected stdout) prints one header line plus results and requires count. \format/\limit/\timing apply every round; JSON rounds are separated by the [watch] header line (not merged into one array). Refused while \out is active. TTY rounds page via PAGER/\pset pager: q skips the current round and continues, Ctrl-C exits the loop; non-TTY/\pset pager off print directly.
   \pset / \pset pager          Show current pager status (view status)
@@ -423,10 +426,18 @@ Authentication, Profiles & Secrets:
                                Legacy profiles with plaintext passwords load with a one-time
                                stderr warning; re-saving removes the secret.
   --list-profiles              Redacted summaries only.
-                               History is redacted before saving and old history is atomically
-                               rewritten (mode 0600) on startup. Single-line db.auth("u","p")
-                               and db.auth("u","p","SCRAM-SHA-256") are masked; object-option
-                               db.auth("u","p",{mechanism:...}) and multi-line .auth( are not covered.
+                               REPL history persists in ~/.mongo-go_history (override with
+                               MONGO_GO_HISTORY; directory 0700, file 0600, default limit 1000,
+                               consecutive duplicates collapsed; --no-history disables both
+                               reading and writing). Only interactive REPL inputs are recorded
+                               (pipes, scripts, --eval and --shell init are never saved).
+                               Credentials are redacted before saving (***) - URI userinfo and
+                               ?password= query parameters, db.auth(...), --password/-p and
+                               MONGO_GO_PASSWORD. Existing history is cleaned on startup; corrupt
+                               lines are skipped with one warning and write failures warn once.
+                               Single-line db.auth("u","p") and db.auth("u","p","SCRAM-SHA-256")
+                               are masked; object-option db.auth("u","p",{mechanism:...}) and
+                               multi-line .auth( are not covered.
 
 Write Safety:
   --readonly                   Block all writes client-side (exit 3); reads still work. Client-side
@@ -476,6 +487,8 @@ Line Editing Shortcuts (Readline):
 Topic Help:
   help("<topic>")              Focused help with examples (also: help <topic>)
   Topics: cluster, connect, crud, describe, find, format, index, pset, shell, sql, watch
+  \history [n] / \history clear  Show recent REPL history (default 20) or clear memory and file
+  --no-history                 Disable REPL history loading and saving (also MONGO_GO_HISTORY path)
   \? [topic]                   Alias for help / help("<topic>")
 `)
 }
