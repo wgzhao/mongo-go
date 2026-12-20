@@ -258,7 +258,7 @@ REPL Tab completion (interactive TTY prompt only):
   Trigger        Press Tab at the interactive REPL prompt (REPL Tab completion). Disabled for non-TTY stdin,
                  pipes, scripts, --eval, --shell init scripts, the pager, and \watch
                  loops; completion never performs database writes (works under --readonly).
-  Coverage       Meta-command names at line start (\connect, \watch, \history, \pset,
+  Coverage       Meta-command names at line start (\connect, \watch, \history, \hints, \pset,
                  \format, \out, \limit, \timing, \?, \d, \o, \sql) and known args
                  (\format table/json/csv/tsv/markdown/vertical, \pset pager
                  on/off/always/default, \history clear, \timing on/off, \limit). SQL

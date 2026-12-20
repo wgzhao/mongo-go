@@ -119,16 +119,14 @@ mongo-go --nodb
 
 ### 首次连接提示（首次使用引导）
 
-首次进入交互式 REPL 时，mongo-go 会在 banner 之后、提示符之前展示一次简短的“下一步试试”引导（纯文本、无 ANSI 颜色、不含任何连接凭据或 host 细节）：
+首次进入交互式 REPL 时，mongo-go 会在 banner 之后、提示符之前展示一次简短的五行的“下一步试试”引导（纯文本、无 ANSI 颜色、不含任何连接凭据或 host 细节）：
 
 ```text
 Next steps (下一步试试):
-  \?                              Show all shell commands
-  \connect <uri>                  Connect to MongoDB (attach a connection in --nodb mode)
-  SELECT * FROM users LIMIT 5;    Run SQL (replace users with a collection)
-  EXPLAIN ANALYZE SELECT * FROM users LIMIT 5;   Show execution stats and index advice
+  \? / \hints                     Show all shell commands / this guide again
+  SELECT * FROM users LIMIT 5;    Run SQL; EXPLAIN ANALYZE SELECT ... shows execution stats
   \watch 2 5                      Re-run the last read-only query every 2s, 5 times
-  Tab completes; \e edits input; \history shows history; \hints shows these hints again
+  Tab completes; \e edits input; \history shows history
 ```
 
 - 随时可用 `\hints` 重新显示这份引导。

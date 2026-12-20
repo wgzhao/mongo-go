@@ -119,22 +119,20 @@ mongo-go --nodb
 
 ### First-run hints
 
-The first interactive REPL startup prints a short "Next steps" guide once, after the banner and before the prompt (plain text, no ANSI colors, no credentials or host details):
+The first interactive REPL startup prints a short, five-line "Next steps" guide once, after the banner and before the prompt (plain text, no ANSI colors, no credentials or host details):
 
 ```text
 Next steps (下一步试试):
-  \?                              Show all shell commands
-  \connect <uri>                  Connect to MongoDB (attach a connection in --nodb mode)
-  SELECT * FROM users LIMIT 5;    Run SQL (replace users with a collection)
-  EXPLAIN ANALYZE SELECT * FROM users LIMIT 5;   Show execution stats and index advice
+  \? / \hints                     Show all shell commands / this guide again
+  SELECT * FROM users LIMIT 5;    Run SQL; EXPLAIN ANALYZE SELECT ... shows execution stats
   \watch 2 5                      Re-run the last read-only query every 2s, 5 times
-  Tab completes; \e edits input; \history shows history; \hints shows these hints again
+  Tab completes; \e edits input; \history shows history
 ```
 
 - Re-display the guide at any time with `\hints`.
 - Disable the automatic first-run guide with `--quiet` (which also silences the banner). It is also suppressed for non-TTY/piped stdin, scripts, `--eval`, `--shell` init scripts, and the `completion` subcommands; a `--shell` run that successfully enters the interactive REPL counts as a normal startup.
 - `--nodb` interactive startup includes the `\connect <uri>` line. The guide never repeats on runtime `\connect`, `use`, `\watch`, or inside the pager, works normally under `--readonly`/`--dry-run`, is never written to REPL history, bypasses an active `\out` export and the pager, and uses no ANSI color under `--no-color`/`NO_COLOR`.
-- The guide is shown once per user: mongo-go remembers it in `os.UserConfigDir()/mongo-go/seen-hints` (directory `0700`, file `0600`). If the state file cannot be written, the guide still shows once silently without blocking startup.
+- The five-line guide is shown once per user: mongo-go remembers it in `os.UserConfigDir()/mongo-go/seen-hints` (directory `0700`, file `0600`). If the state file cannot be written, the guide still shows once silently without blocking startup.
 - `\hints` is listed in `\?`, `help("shell")`, and `--help`, and is recognized as a timing-skipped shell meta-command.
 
 ### Interactive Usage

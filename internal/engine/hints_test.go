@@ -30,6 +30,9 @@ func TestHintsTextMentionsOnlyExistingCapabilities(t *testing.T) {
 				t.Fatalf("HintsText(connected=%v) contains %q:\n%s", connected, forbidden, text)
 			}
 		}
+		if lines := strings.Count(text, "\n"); lines > 5 {
+			t.Fatalf("HintsText(connected=%v) has %d lines, want <= 5:\n%s", connected, lines, text)
+		}
 		for _, r := range text {
 			if r == '\n' || r == '\t' {
 				continue
@@ -98,6 +101,9 @@ func TestHintsCommandListedAndRepeatable(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), `\hints`) {
 			t.Fatalf("%s output missing \\hints:\n%s", expr, out.String())
+		}
+		if expr == `help("shell")` && !strings.Contains(out.String(), `meta-command names (\connect, \watch, \history, \hints,`) {
+			t.Fatalf("help(\"shell\") meta-command coverage list missing \\hints:\n%s", out.String())
 		}
 	}
 }

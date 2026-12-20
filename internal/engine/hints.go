@@ -13,14 +13,14 @@ import (
 func HintsText(connected bool) string {
 	var b strings.Builder
 	b.WriteString("Next steps (下一步试试):\n")
-	b.WriteString("  \\?                              Show all shell commands\n")
-	if !connected {
-		b.WriteString("  \\connect <uri>                  Connect to MongoDB (attach a connection in --nodb mode)\n")
+	if connected {
+		b.WriteString("  \\? / \\hints                     Show all shell commands / this guide again\n")
+	} else {
+		b.WriteString("  \\connect <uri>                  Connect to MongoDB (or \\? for all commands; \\hints repeats this guide)\n")
 	}
-	b.WriteString("  SELECT * FROM users LIMIT 5;    Run SQL (replace users with a collection)\n")
-	b.WriteString("  EXPLAIN ANALYZE SELECT * FROM users LIMIT 5;   Show execution stats and index advice\n")
+	b.WriteString("  SELECT * FROM users LIMIT 5;    Run SQL; EXPLAIN ANALYZE SELECT ... shows execution stats\n")
 	b.WriteString("  \\watch 2 5                      Re-run the last read-only query every 2s, 5 times\n")
-	b.WriteString("  Tab completes; \\e edits input; \\history shows history; \\hints shows these hints again\n")
+	b.WriteString("  Tab completes; \\e edits input; \\history shows history\n")
 	return b.String()
 }
 
