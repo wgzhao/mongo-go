@@ -45,7 +45,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
   - BSON helpers: `ObjectId()`, `ISODate()`, `NumberInt()`, `NumberLong()` / `Long()`, `NumberDecimal()` / `Decimal128()`, `UUID()`, `BinData()`, `Timestamp()`.
   - Full CRUD, aggregation, bulk write, index management, `rs.*` replica set helpers, and `sh.*` sharding helpers.
 - **Interactive REPL**: Powered by `github.com/ergochat/readline` with real-time JS/SQL/shell syntax highlighting, persistent history (`~/.mongo_go_history`), multi-line bracket/quote continuation (`... `), Tab completion for commands/databases/collections/methods, `Ctrl+C` in-flight query cancellation, and cluster-aware prompts (`rs0 [primary] test>`, `[mongos] test>`).
-- **Interactive Pager (`PAGER` / `\pset pager`)**: Long or wide REPL output is paginated through `PAGER` (default `less -S`, arguments like `less -S` supported) or `\pset pager on|off|always|default|<command>`. Paging is enabled by default only on a TTY, automatically disabled for pipes/redirection/scripts/`--eval`/`-f`/non-interactive stdin, never affects `\out` file exports, and falls back to direct output if the pager cannot start or exits abnormally; quitting with `q` preserves shell state.
+- **Interactive Pager (`PAGER` / `\pset pager`)**: Long or wide REPL output is paginated through `PAGER` (default `less -SR`, arguments like `less -S` supported) or `\pset pager on|off|always|default|<command>`. Paging is enabled by default only on a TTY, automatically disabled for pipes/redirection/scripts/`--eval`/`-f`/non-interactive stdin, never affects `\out` file exports, and falls back to direct output if the pager cannot start or exits abnormally; quitting with `q` preserves shell state.
 - **Scripting, Profiles & Observability**: Supports `--eval`, `-f` / `--file`, positional `.js`/`.sql` scripts, `--shell` (run init script/eval, then enter the REPL on the same connection and context), stdin piping, `load("script.js")`, `--nodb` mode, saved connection profiles (`--profile`), `--connect-timeout`, `--slow-query` warnings, and Extended JSON output (`--json=relaxed` / `--json=canonical`).
 - **Write Safety Guard (`WriteGuard`)**: A single session-level decision point classifies every JS/SQL/raw-command operation as read, write, destructive, or unknown. Use `--readonly` (block all writes), `--dry-run` (preview writes on stderr without executing, with SQL `(matched: N)` estimates), and `--yes` / `-y` for non-interactive destructive operations; the interactive REPL prompts before destructive operations. Full exit-code contract (`0/1/2/3/4`).
 - **Schema & Index Inspection**: `DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` profiles field types, presence, and examples from a bounded sample (default 100, range 1-10000; estimated totals shown as `~M`, with `(full scan)`, `(partial scan)`, or `(random sample)` labels), and `SHOW INDEXES [FROM|ON] <coll>` renders a typed, consistent index table. Nonexistent collections return `Collection "<db>.<coll>" not found.` with exit code 1.
@@ -311,15 +311,16 @@ In the interactive REPL on a TTY, output that is longer than the terminal height
 
 ```bash
 # Environment variable (arguments allowed; split on whitespace, quotes supported)
-PAGER='less -S' mongo-go mydb
+PAGER='less -SR' mongo-go mydb
 ```
 
-- `PAGER` unset defaults to `less -S`; a set but empty value (or `off`/`none`/`false`) disables paging. Non-empty values are parsed into an executable plus arguments and invoked directly without a shell, so `PAGER='less -S'` runs `less` with `-S`.
+- `PAGER` unset defaults to `less -SR` (`-S` keeps wide tables on one line and `-R` preserves ANSI colors from the default colored REPL output); a set but empty value (or `off`/`none`/`false`) disables paging. Non-empty values are parsed into an executable plus arguments and invoked directly without a shell, so `PAGER='less -S'` runs `less` with `-S`.
 - `\pset` or `\pset pager` shows the current pager status.
-- `\pset pager on|off` enables automatic paging or disables it; `\pset pager always` always uses the pager; `\pset pager default` restores the `PAGER`-derived command; `\pset pager <command>` sets a command with arguments (for example `\pset pager less -S`).
+- `\pset pager on|off` enables automatic paging or disables it; `\pset pager always` always uses the pager; `\pset pager default` restores the initial `PAGER`-derived command **and enabled state** (so `PAGER=""` or `PAGER=off` resets to disabled); `\pset pager <command>` sets a command with arguments (for example `\pset pager less -S`).
 - Quitting the pager with `q` returns to the REPL with variables, the current database, and session settings (`\format`, `\timing`, `\limit`, ...) preserved.
 - `\out <file>` exports remain pure data: no pager, no pagination control characters, and no status text mixed into the file. All `\format` outputs (`table`, `json`, `csv`, `tsv`, `markdown`, `vertical`) follow the same paging rule: long/wide results page, short results print directly.
 - If the pager command cannot be started or exits abnormally, output falls back to direct printing without losing data or crashing the shell.
+- The paging threshold reads terminal size from `LINES` and `COLUMNS`; when unset or invalid it falls back to 24 lines × 80 columns.
 
 ## CLI Options
 

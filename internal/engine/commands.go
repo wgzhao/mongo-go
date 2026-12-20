@@ -377,9 +377,10 @@ SQL Queries & DML:
   \out [file] / \o [file]      Redirect query output to a file (omit file to restore stdout)
   \pset / \pset pager          Show current pager status (view status)
   \pset pager on|off|always     Enable auto paging, disable paging, or always page
-  \pset pager default           Restore the PAGER-derived pager command
+  \pset pager default           Restore initial PAGER-derived state (off if PAGER empty/off)
   \pset pager <command>         Set pager command with arguments (e.g. \pset pager less -S)
-                               PAGER env supported; disabled on non-TTY and for \out
+                               Default less -SR; PAGER env supported; disabled on non-TTY
+                               and for \out; size uses LINES/COLUMNS or falls back to 24x80
 
 Common DB / Collection / Cluster Methods:
   db / db.getName()            Current database name

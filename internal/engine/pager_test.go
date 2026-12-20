@@ -416,3 +416,88 @@ func TestPagerCaptureAcrossFormats(t *testing.T) {
 		})
 	}
 }
+
+func TestPagerDefaultCommandWithColorOutputUsesRendererFlag(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	var out, errOut bytes.Buffer
+	eng := New(sess, output.New(&out, "", true))
+	t.Cleanup(func() {
+		_ = eng.Close()
+		_ = sess.Close(context.Background())
+	})
+	eng.SetErrOut(&errOut)
+	eng.SetPager(output.NewPager(func(string) (string, bool) { return "", false }, true))
+	eng.SetInteractive(true)
+	p := eng.Pager()
+	p.SetSize(2, 80)
+	var gotCmd string
+	var gotData []byte
+	p.SetRunner(func(command string, data []byte, stdout, stderr io.Writer) error {
+		gotCmd = command
+		gotData = append([]byte(nil), data...)
+		_, _ = stdout.Write(data)
+		return nil
+	})
+
+	if _, err := eng.Eval(`for (let i = 0; i < 5; i++) printjson({a: i, b: "color-value"})`); err != nil {
+		t.Fatalf("colored eval: %v", err)
+	}
+	if gotCmd != output.DefaultPagerCommand {
+		t.Fatalf("default pager command = %q, want %q", gotCmd, output.DefaultPagerCommand)
+	}
+	args, err := output.SplitPagerCommand(gotCmd)
+	if err != nil || len(args) == 0 || args[0] != "less" {
+		t.Fatalf("default pager command = %q (args=%v err=%v), want less", gotCmd, args, err)
+	}
+	hasColorFlag := false
+	for _, arg := range args[1:] {
+		if strings.HasPrefix(arg, "-") && strings.ContainsRune(arg, 'R') {
+			hasColorFlag = true
+		}
+	}
+	if !hasColorFlag {
+		t.Fatalf("default pager command %q must preserve ANSI colors (-R)", gotCmd)
+	}
+	if !strings.Contains(string(gotData), "\x1b[") {
+		t.Fatalf("expected ANSI color escapes in paged colored output, got %q", string(gotData))
+	}
+}
+
+func TestPagerPsetDefaultRestoresDisabledFromEmptyPager(t *testing.T) {
+	eng, _, out, _ := newPagerTestEngine(t, map[string]string{"PAGER": ""}, true)
+	eng.SetInteractive(true)
+	p := eng.Pager()
+	p.SetSize(2, 20)
+	called := false
+	p.SetRunner(func(string, []byte, io.Writer, io.Writer) error {
+		called = true
+		return nil
+	})
+	if _, err := eng.Eval(`\pset pager on`); err != nil {
+		t.Fatalf("pset pager on: %v", err)
+	}
+	out.Reset()
+	if _, err := eng.Eval(`\pset pager default`); err != nil {
+		t.Fatalf("pset pager default: %v", err)
+	}
+	if !strings.Contains(out.String(), "off (command: "+output.DefaultPagerCommand+")") {
+		t.Fatalf("default status after PAGER=\"\" = %q", out.String())
+	}
+	out.Reset()
+	if _, err := eng.Eval(longPrintCommand()); err != nil {
+		t.Fatalf("eval after default: %v", err)
+	}
+	if called {
+		t.Fatal("pager should stay disabled after pset pager default when PAGER was empty")
+	}
+	if !strings.Contains(out.String(), "line-9") {
+		t.Fatalf("direct output missing data: %q", out.String())
+	}
+}

@@ -45,7 +45,7 @@
   - BSON 构造函数：`ObjectId()`、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
-- **交互式分页器（`PAGER` / `\pset pager`）**：REPL 中的长输出或宽表通过 `PAGER`（默认 `less -S`，支持带参数如 `less -S`）或 `\pset pager on|off|always|default|<命令>` 分页展示。仅在 TTY 交互模式下默认启用；管道/重定向/脚本/`--eval`/`-f`/非交互 stdin 自动禁用；不影响 `\out` 文件导出（纯数据）；pager 启动失败或异常退出会回退直出不丢数据；用 `q` 退出 pager 后会话状态保持。
+- **交互式分页器（`PAGER` / `\pset pager`）**：REPL 中的长输出或宽表通过 `PAGER`（默认 `less -SR`，支持带参数如 `less -S`）或 `\pset pager on|off|always|default|<命令>` 分页展示。仅在 TTY 交互模式下默认启用；管道/重定向/脚本/`--eval`/`-f`/非交互 stdin 自动禁用；不影响 `\out` 文件导出（纯数据）；pager 启动失败或异常退出会回退直出不丢数据；用 `q` 退出 pager 后会话状态保持。
 - **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、`--shell`（执行初始化脚本/eval 后在同一连接与上下文中进入 REPL）、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
 - **统一写保护（`WriteGuard`）**：会话级唯一判定点将全部 JS/SQL/原始命令归类为只读、写入、破坏性、未知；支持 `--readonly`（拦截全部写入）、`--dry-run`（仅在 stderr 预览写入及 SQL `(matched: N)` 估算，不执行）与 `--yes` / `-y`（非交互模式确认破坏性操作）；交互式 REPL 对破坏性操作弹出确认。完整退出码 `0/1/2/3/4`。
 - **字段画像与索引查看**：`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` 基于有界采样展示字段类型、出现率与示例（默认采样 100，范围 1-10000；估算总数显示为 `~M`，并标注 `(full scan)`、`(partial scan)` 或 `(random sample)`）；`SHOW INDEXES [FROM|ON] <coll>` 输出列类型一致的索引表。不存在的集合返回 `Collection "<db>.<coll>" not found.` 且退出码为 1。
@@ -300,15 +300,16 @@ mongo-go mydb --shell --eval 'use shop; var threshold = 10'
 
 ```bash
 # 环境变量（支持参数；按空白拆分，支持引号）
-PAGER='less -S' mongo-go mydb
+PAGER='less -SR' mongo-go mydb
 ```
 
-- `PAGER` 未设置时默认使用 `less -S`；设置为空字符串（或 `off`/`none`/`false`）表示关闭分页并直出。非空值会按空白拆分为可执行文件及参数并直接调用（不经过 shell），因此 `PAGER='less -S'` 会以 `-S` 参数运行 `less`。
+- `PAGER` 未设置时默认使用 `less -SR`（`-S` 让宽表不折行，`-R` 保留默认彩色 REPL 输出中的 ANSI 颜色）；设置为空字符串（或 `off`/`none`/`false`）表示关闭分页并直出。非空值会按空白拆分为可执行文件及参数并直接调用（不经过 shell），因此 `PAGER='less -S'` 会以 `-S` 参数运行 `less`。
 - `\pset` 或 `\pset pager` 查看当前分页状态。
-- `\pset pager on|off` 开启/关闭自动分页；`\pset pager always` 总是分页；`\pset pager default` 恢复由 `PAGER` 得到的默认命令；`\pset pager <命令>` 指定命令及参数（例如 `\pset pager less -S`）。
+- `\pset pager on|off` 开启/关闭自动分页；`\pset pager always` 总是分页；`\pset pager default` 恢复由 `PAGER` 得到的初始命令**与启用状态**（因此 `PAGER=""` 或 `PAGER=off` 时执行后仍为关闭）；`\pset pager <命令>` 指定命令及参数（例如 `\pset pager less -S`）。
 - 用 `q` 退出 pager 后回到 REPL，变量、当前数据库以及会话设置（`\format`、`\timing`、`\limit` 等）均保持不变。
 - `\out <文件>` 导出保持纯数据：不分页、不包含分页控制字符，也不会把状态文本混入文件。所有 `\format` 格式（`table`、`json`、`csv`、`tsv`、`markdown`、`vertical`）遵循同一规则：长/宽结果才分页，短结果直接输出。
 - pager 命令不存在或异常退出时回退为直接输出，不丢数据、不崩溃。
+- 分页阈值从 `LINES` / `COLUMNS` 读取终端尺寸；未设置或无效时回退为 24 行 × 80 列。
 
 ## 常用命令行参数
 

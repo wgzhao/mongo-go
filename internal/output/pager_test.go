@@ -70,6 +70,70 @@ func TestNewPagerEnvAndDefaults(t *testing.T) {
 	})
 }
 
+func TestDefaultPagerCommandPreservesColor(t *testing.T) {
+	args, err := SplitPagerCommand(DefaultPagerCommand)
+	if err != nil {
+		t.Fatalf("SplitPagerCommand(%q): %v", DefaultPagerCommand, err)
+	}
+	hasFlag := func(flag rune) bool {
+		for _, arg := range args[1:] {
+			if strings.HasPrefix(arg, "-") && strings.ContainsRune(arg, flag) {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasFlag('R') {
+		t.Fatalf("DefaultPagerCommand = %q must enable -R to preserve ANSI colors", DefaultPagerCommand)
+	}
+	if !hasFlag('S') {
+		t.Fatalf("DefaultPagerCommand = %q must include -S for wide tables", DefaultPagerCommand)
+	}
+}
+
+func TestPagerResetDefaultRestoresInitialState(t *testing.T) {
+	t.Run("empty_pager_stays_disabled", func(t *testing.T) {
+		p := NewPager(envLookup(map[string]string{"PAGER": ""}), true)
+		p.EnableAuto()
+		if !p.Enabled() {
+			t.Fatal("EnableAuto should enable paging")
+		}
+		p.SetCommand("mypager -X")
+		p.ResetDefault()
+		if p.Enabled() {
+			t.Fatal("ResetDefault after PAGER=\"\" must restore disabled state")
+		}
+		if p.Command() != DefaultPagerCommand {
+			t.Fatalf("ResetDefault command = %q, want %q", p.Command(), DefaultPagerCommand)
+		}
+	})
+	t.Run("off_pager_stays_disabled", func(t *testing.T) {
+		p := NewPager(envLookup(map[string]string{"PAGER": "off"}), true)
+		p.EnableAuto()
+		p.ResetDefault()
+		if p.Enabled() {
+			t.Fatal("ResetDefault after PAGER=off must restore disabled state")
+		}
+	})
+	t.Run("custom_pager_restored", func(t *testing.T) {
+		p := NewPager(envLookup(map[string]string{"PAGER": "cat -n"}), true)
+		p.Disable()
+		p.SetCommand("other")
+		p.ResetDefault()
+		if !p.Enabled() || p.Command() != "cat -n" {
+			t.Fatalf("ResetDefault = enabled:%v command:%q, want enabled true command cat -n", p.Enabled(), p.Command())
+		}
+	})
+	t.Run("unset_pager_restored", func(t *testing.T) {
+		p := NewPager(envLookup(nil), true)
+		p.Disable()
+		p.ResetDefault()
+		if !p.Enabled() || p.Command() != DefaultPagerCommand {
+			t.Fatalf("ResetDefault = enabled:%v command:%q, want enabled true command %q", p.Enabled(), p.Command(), DefaultPagerCommand)
+		}
+	})
+}
+
 func TestPagerShouldPageThresholds(t *testing.T) {
 	p := NewPager(envLookup(map[string]string{"PAGER": "less -S"}), true)
 	p.SetSize(5, 20)

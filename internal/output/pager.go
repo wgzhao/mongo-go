@@ -13,7 +13,9 @@ import (
 
 const (
 	// DefaultPagerCommand is used when PAGER is unset and paging is enabled.
-	DefaultPagerCommand = "less -S"
+	// -S keeps wide tables on one line and -R preserves ANSI colors emitted by
+	// the colored interactive formatter.
+	DefaultPagerCommand = "less -SR"
 	// DefaultPagerHeight is the fallback terminal height used to decide
 	// whether output is long enough to invoke the pager.
 	DefaultPagerHeight = 24
@@ -37,10 +39,11 @@ type Pager struct {
 	lookupEnv EnvLookup
 	isTTY     bool
 
-	enabled    bool
-	always     bool
-	command    string
-	defaultCmd string
+	enabled        bool
+	initialEnabled bool
+	always         bool
+	command        string
+	defaultCmd     string
 
 	height int
 	width  int
@@ -77,6 +80,7 @@ func NewPager(lookupEnv EnvLookup, isTTY bool) *Pager {
 			p.defaultCmd = trimmed
 		}
 	}
+	p.initialEnabled = p.enabled
 	p.height = envPositiveInt(lookupEnv, "LINES", DefaultPagerHeight)
 	p.width = envPositiveInt(lookupEnv, "COLUMNS", DefaultPagerWidth)
 	return p
@@ -160,9 +164,10 @@ func (p *Pager) Disable() {
 	p.always = false
 }
 
-// ResetDefault restores the PAGER-derived default command and auto mode.
+// ResetDefault restores the initial PAGER-derived command, enabled state, and
+// auto mode (so PAGER="" or PAGER=off resets to disabled).
 func (p *Pager) ResetDefault() {
-	p.enabled = true
+	p.enabled = p.initialEnabled
 	p.always = false
 	p.command = p.defaultCmd
 }

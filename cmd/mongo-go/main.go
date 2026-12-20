@@ -107,16 +107,19 @@ Init scripts & --shell:
                or stdin, so scripted calls never hang.
 
 Pager (PAGER / \pset pager):
-  PAGER env      Pager command with optional arguments (for example PAGER='less -S').
-                 Unset defaults to 'less -S'; an empty value or off/none/false disables
-                 paging. Commands are split on whitespace (quotes supported) and invoked
-                 directly without a shell.
+  PAGER env      Pager command with optional arguments (for example PAGER='less -SR').
+                 Unset defaults to 'less -SR' (-S wide lines, -R passes ANSI color
+                 through). An empty value or off/none/false disables paging. Commands
+                 are split on whitespace (quotes supported) and invoked directly without
+                 a shell.
   \pset          Show current pager status (same as \pset pager).
   \pset pager    Show current pager status.
   \pset pager on | off | always | default | <command>
                  Enable auto paging (long/wide output), disable, always page, restore the
-                 PAGER-derived command, or set a command with arguments (for example
-                 \pset pager less -S).
+                 initial PAGER-derived state (including disabled when PAGER is empty/off),
+                 or set a command with arguments (for example \pset pager less -S).
+  Terminal size  Pagination threshold uses LINES/COLUMNS when set, otherwise falls
+                 back to 24x80.
   Paging is enabled by default only in the interactive REPL on a TTY; pipes,
   redirection, scripts, --eval, -f, and non-interactive stdin never page (even if
   \pset pager on). \out file exports stay pure data and are never paged. Quitting the
