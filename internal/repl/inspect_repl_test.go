@@ -50,7 +50,7 @@ func TestCompleterDescribeAndShowIndexes(t *testing.T) {
 		{
 			name:       "DESC lowercase LIMIT prefix",
 			line:       "desc users li",
-			want:       []string{"MIT "},
+			want:       []string{"mit "},
 			wantLength: 2,
 		},
 		{

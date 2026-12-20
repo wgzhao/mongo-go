@@ -383,7 +383,8 @@ func (c *completer) completeTopLevel(trimmedLeft string) ([][]rune, int) {
 			if !strings.HasPrefix(strings.ToLower(cand), strings.ToLower(trimmedLeft)) {
 				continue
 			}
-			candRunes := []rune(upper)
+			cased := sqlKeywordCase(cand, trimmedLeft)
+			candRunes := []rune(cased)
 			if len(prefixRunes) > len(candRunes) {
 				continue
 			}
@@ -392,7 +393,7 @@ func (c *completer) completeTopLevel(trimmedLeft string) ([][]rune, int) {
 				rank = 0
 			}
 			items = append(items, completionItem{
-				display: upper,
+				display: cased,
 				suffix:  string(candRunes[len(prefixRunes):]),
 				sortKey: upper,
 				rank:    rank,
@@ -403,7 +404,8 @@ func (c *completer) completeTopLevel(trimmedLeft string) ([][]rune, int) {
 			if !strings.HasPrefix(strings.ToLower(cand), strings.ToLower(trimmedLeft)) {
 				continue
 			}
-			candRunes := []rune(upper)
+			cased := sqlKeywordCase(cand, trimmedLeft)
+			candRunes := []rune(cased)
 			if len(prefixRunes) > len(candRunes) {
 				continue
 			}
@@ -412,7 +414,7 @@ func (c *completer) completeTopLevel(trimmedLeft string) ([][]rune, int) {
 				rank = 0
 			}
 			items = append(items, completionItem{
-				display: upper,
+				display: cased,
 				suffix:  string(candRunes[len(prefixRunes):]),
 				sortKey: upper,
 				rank:    rank,

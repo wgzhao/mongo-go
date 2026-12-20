@@ -415,7 +415,8 @@ func sqlKeywordItems(candidates []string, matchPrefix string) ([]completionItem,
 		if !strings.HasPrefix(strings.ToLower(cand), lowerPrefix) {
 			continue
 		}
-		candRunes := []rune(upper)
+		cased := sqlKeywordCase(cand, matchPrefix)
+		candRunes := []rune(cased)
 		if len(prefixRunes) > len(candRunes) {
 			continue
 		}
@@ -424,7 +425,7 @@ func sqlKeywordItems(candidates []string, matchPrefix string) ([]completionItem,
 			rank = 0
 		}
 		items = append(items, completionItem{
-			display: upper,
+			display: cased,
 			suffix:  string(candRunes[len(prefixRunes):]),
 			sortKey: upper,
 			rank:    rank,
