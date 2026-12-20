@@ -787,3 +787,107 @@ func TestWatchPlainNonTTYOutputByteIdenticalAndNoDiffEqual(t *testing.T) {
 		t.Fatalf("plain non-TTY output contains extra content: %q", plain)
 	}
 }
+
+func TestWatchDiffExplainAnalyzeBaselineAndDiffOnly(t *testing.T) {
+	raw := func(nReturned int32) bson.D {
+		return bson.D{
+			{Key: "queryPlanner", Value: bson.D{
+				{Key: "winningPlan", Value: bson.D{{Key: "stage", Value: "COLLSCAN"}}},
+			}},
+			{Key: "executionStats", Value: bson.D{
+				{Key: "executionSuccess", Value: true},
+				{Key: "nReturned", Value: nReturned},
+				{Key: "executionTimeMillis", Value: int32(7)},
+				{Key: "totalKeysExamined", Value: int32(0)},
+				{Key: "totalDocsExamined", Value: int32(120)},
+				{Key: "executionStages", Value: bson.D{{Key: "stage", Value: "COLLSCAN"}}},
+			}},
+		}
+	}
+	const explainQuery = `EXPLAIN ANALYZE SELECT name FROM users WHERE age = 30`
+
+	t.Run("diff_first_baseline_then_content_change", func(t *testing.T) {
+		eng, out, _ := newWatchDiffTestEngine(t, true)
+		round := 0
+		eng.watchNow = func() time.Time { return time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC) }
+		eng.watchWait = func(ctx context.Context, d time.Duration) bool {
+			round++
+			return ctx.Err() == nil
+		}
+		eng.explainAnalyzeFn = func(ctx context.Context, cmd bson.D) (bson.D, error) {
+			if round == 0 {
+				return raw(2), nil
+			}
+			return raw(3), nil
+		}
+		if _, err := eng.Eval(explainQuery); err != nil {
+			t.Fatalf("initial EXPLAIN ANALYZE: %v", err)
+		}
+		out.Reset()
+		if _, err := eng.Eval(`\watch --diff 0.01 2`); err != nil {
+			t.Fatalf("watch --diff EXPLAIN ANALYZE: %v", err)
+		}
+		got := removeWatchClearScreen(out.String())
+		parts := strings.Split(got, "[watch] interval=0.01s |")
+		if len(parts) != 3 {
+			t.Fatalf("expected 2 rounds, got %d:\n%s", len(parts)-1, got)
+		}
+		if strings.Contains(parts[1], "\x1b[") || strings.Contains(parts[1], "Added ") {
+			t.Fatalf("first watch round must be an unhighlighted baseline: %q", parts[1])
+		}
+		if !strings.Contains(parts[1], "nReturned") || !strings.Contains(parts[1], "COLLSCAN") {
+			t.Fatalf("first round missing EXPLAIN ANALYZE table row: %q", parts[1])
+		}
+		round2 := parts[2]
+		if !strings.Contains(round2, "Added 1, Changed 0, Removed 1") {
+			t.Fatalf("second round did not diff EXPLAIN ANALYZE output: %q", round2)
+		}
+		if !strings.Contains(round2, "\x1b[32m") || !strings.Contains(stripWatchANSI(round2), "| 3") {
+			t.Fatalf("second round missing new highlighted EXPLAIN ANALYZE row: %q", round2)
+		}
+		if !strings.Contains(round2, "Removed:") || !strings.Contains(round2, "nReturned=2") {
+			t.Fatalf("second round missing removed previous EXPLAIN ANALYZE row: %q", round2)
+		}
+		if n := strings.Count(got, "| executionTimeMillis"); n != 2 {
+			t.Fatalf("expected one table per round (no duplicate direct output), got %d:\n%s", n, got)
+		}
+	})
+
+	t.Run("diff_only_no_changes_and_change", func(t *testing.T) {
+		eng, out, _ := newWatchDiffTestEngine(t, true)
+		round := 0
+		eng.watchNow = func() time.Time { return time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC) }
+		eng.watchWait = func(ctx context.Context, d time.Duration) bool {
+			round++
+			return ctx.Err() == nil
+		}
+		eng.explainAnalyzeFn = func(ctx context.Context, cmd bson.D) (bson.D, error) {
+			if round <= 1 {
+				return raw(2), nil
+			}
+			return raw(3), nil
+		}
+		if _, err := eng.Eval(explainQuery); err != nil {
+			t.Fatalf("initial EXPLAIN ANALYZE: %v", err)
+		}
+		out.Reset()
+		if _, err := eng.Eval(`\watch --diff-only 0.01 3`); err != nil {
+			t.Fatalf("watch --diff-only EXPLAIN ANALYZE: %v", err)
+		}
+		got := removeWatchClearScreen(out.String())
+		parts := strings.Split(got, "[watch] interval=0.01s |")
+		if len(parts) != 4 {
+			t.Fatalf("expected 3 rounds, got %d:\n%s", len(parts)-1, got)
+		}
+		if !strings.Contains(parts[1], "nReturned") || strings.Contains(parts[1], "No changes.") {
+			t.Fatalf("first --diff-only round must show full baseline: %q", parts[1])
+		}
+		if !strings.Contains(parts[2], "No changes.") {
+			t.Fatalf("unchanged EXPLAIN ANALYZE --diff-only round must print No changes.: %q", parts[2])
+		}
+		if !strings.Contains(parts[3], "Added 1, Changed 0, Removed 1") ||
+			!strings.Contains(parts[3], "\x1b[32m") {
+			t.Fatalf("changed EXPLAIN ANALYZE --diff-only round wrong: %q", parts[3])
+		}
+	})
+}
