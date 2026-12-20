@@ -359,9 +359,12 @@ func TestHistoryStoreConcurrentAppendsDoNotCorrupt(t *testing.T) {
 		}
 		seen[e] = true
 	}
-	if _, err := os.Stat(path + ".lock"); !os.IsNotExist(err) {
-		t.Fatalf("history lock file left behind: %v", err)
+	// Verify the advisory lock is cleanly released (acquiring it immediately succeeds).
+	unlock, err := acquireHistoryLock(path + ".lock")
+	if err != nil {
+		t.Fatalf("history lock still held after concurrent appends: %v", err)
 	}
+	unlock()
 }
 
 func itoa(n int) string {

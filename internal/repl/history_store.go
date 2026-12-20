@@ -456,31 +456,6 @@ func rewriteHistoryFile(path string, entries []string) error {
 	return os.Chmod(path, 0600)
 }
 
-// acquireHistoryLock serializes mutating history-file operations across
-// processes using an exclusive lock file. Stale locks older than
-// historyLockStale are reclaimed.
-func acquireHistoryLock(lockPath string) (func(), error) {
-	deadline := time.Now().Add(historyLockTimeout)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err == nil {
-			_ = f.Close()
-			return func() { _ = os.Remove(lockPath) }, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-		if fi, statErr := os.Stat(lockPath); statErr == nil && time.Since(fi.ModTime()) > historyLockStale {
-			_ = os.Remove(lockPath)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return nil, &historyLockTimeoutError{path: lockPath}
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-}
-
 type historyLockTimeoutError struct{ path string }
 
 func (e *historyLockTimeoutError) Error() string {

@@ -44,35 +44,18 @@ type collCacheKey struct {
 	collName string
 }
 
-type Engine struct {
-	session         *client.Session
-	inspect         InspectBackend
-	vm              *goja.Runtime
-	formatter       *output.Formatter // immutable caller-provided console formatter
-	outFormatter    *output.Formatter // active output formatter (swapped during \out redirection)
-	baseOut         io.Writer
-	rawOut          io.Writer // original console output, never redirected by \out or pager capture
-	out             io.Writer
-	errOut          io.Writer
-	outFile         *os.File
-	collCache       map[collCacheKey]*goja.Object
-	openCursors     map[*ShellCursor]struct{}
-	lastCursor      *ShellCursor
-	lastSQLCursor   *SQLCursor
-	sqlFormat       string
-	interactive     bool
-	trackJSVars     bool
-	maxRows         int64
-	maxRowsExplicit bool
-	sqlPageSize     int
-	timing          bool
-	slowThreshold   time.Duration
-	exitReq         bool
-	exitCode        int
+type outputState struct {
+	formatter    *output.Formatter // immutable caller-provided console formatter
+	outFormatter *output.Formatter // active output formatter (swapped during \out redirection)
+	baseOut      io.Writer
+	rawOut       io.Writer // original console output, never redirected by \out or pager capture
+	out          io.Writer
+	errOut       io.Writer
+	outFile      *os.File
+	pager        *output.Pager
+}
 
-	pager     *output.Pager
-	evalDepth int
-
+type watchState struct {
 	// \watch state: the last successfully executed read-only query, whether
 	// the last statement was an unsafe write/DDL, and per-iteration loop state.
 	lastQuery             string
@@ -88,12 +71,12 @@ type Engine struct {
 	stdoutTTY             bool
 	stdoutTTYSet          bool
 	pagerConfigured       bool
+}
 
+type guardState struct {
 	// Session-level write safety (WriteGuard). Policy is attached to the
 	// Engine, not to a single connection, so it persists across db switches
 	// and reconnects.
-	explainAnalyzeFn explainAnalyzeRunner
-
 	guard           *WriteGuard
 	policy          SafetyPolicy
 	dryRunPreviewed bool
@@ -102,6 +85,54 @@ type Engine struct {
 	confirmInput    io.Reader
 	confirmBuf      *bufio.Reader
 	confirmMu       sync.Mutex
+}
+
+type catalogCache struct {
+	cacheMu       sync.Mutex
+	cachedDB      string
+	cachedColls   []string
+	cachedCollsAt time.Time
+	cachedDBs     []string
+	cachedDBsAt   time.Time
+}
+
+type jsExecState struct {
+	jsMu         sync.Mutex
+	jsExecDepth  int
+	jsInterruptC chan struct{}
+	loadDepth    int
+	varsMu       sync.RWMutex
+	declaredVars map[string]struct{}
+	trackJSVars  bool
+}
+
+type Engine struct {
+	session *client.Session
+	inspect InspectBackend
+	vm      *goja.Runtime
+
+	outputState
+	watchState
+	guardState
+	catalogCache
+	jsExecState
+
+	collCache       map[collCacheKey]*goja.Object
+	openCursors     map[*ShellCursor]struct{}
+	lastCursor      *ShellCursor
+	lastSQLCursor   *SQLCursor
+	sqlFormat       string
+	interactive     bool
+	maxRows         int64
+	maxRowsExplicit bool
+	sqlPageSize     int
+	timing          bool
+	slowThreshold   time.Duration
+	exitReq         bool
+	exitCode        int
+	evalDepth       int
+
+	explainAnalyzeFn explainAnalyzeRunner
 
 	mongoObj    *goja.Object
 	mongoObjGen uint64
@@ -109,41 +140,30 @@ type Engine struct {
 	connectBase *config.Options
 	connector   Connector
 	history     HistoryProvider
-
-	varsMu       sync.RWMutex
-	declaredVars map[string]struct{}
-
-	cacheMu       sync.Mutex
-	cachedDB      string
-	cachedColls   []string
-	cachedCollsAt time.Time
-	cachedDBs     []string
-	cachedDBsAt   time.Time
-
-	jsMu         sync.Mutex
-	jsExecDepth  int
-	jsInterruptC chan struct{}
-	loadDepth    int
 }
 
 func New(session *client.Session, formatter *output.Formatter) *Engine {
 	vm := goja.New()
 	vm.SetMaxCallStackSize(maxJSCallStackSize)
 	e := &Engine{
-		session:      session,
-		vm:           vm,
-		formatter:    formatter,
-		outFormatter: formatter,
-		baseOut:      formatter.Out,
-		rawOut:       formatter.Out,
-		out:          formatter.Out,
-		errOut:       os.Stderr,
-		collCache:    make(map[collCacheKey]*goja.Object),
-		openCursors:  make(map[*ShellCursor]struct{}),
-		sqlFormat:    "table",
-		sqlPageSize:  defaultSQLPageSize,
-		guard:        NewWriteGuard(),
-		pager:        output.NewPager(nil, false),
+		session: session,
+		vm:      vm,
+		outputState: outputState{
+			formatter:    formatter,
+			outFormatter: formatter,
+			baseOut:      formatter.Out,
+			rawOut:       formatter.Out,
+			out:          formatter.Out,
+			errOut:       os.Stderr,
+			pager:        output.NewPager(nil, false),
+		},
+		guardState: guardState{
+			guard: NewWriteGuard(),
+		},
+		collCache:   make(map[collCacheKey]*goja.Object),
+		openCursors: make(map[*ShellCursor]struct{}),
+		sqlFormat:   "table",
+		sqlPageSize: defaultSQLPageSize,
 	}
 	e.registerGlobals()
 	return e
