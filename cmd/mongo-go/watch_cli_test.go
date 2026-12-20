@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -197,14 +198,20 @@ func TestWatchCLINonTTYCountAndReplay(t *testing.T) {
 		}
 	})
 
-	t.Run("shell_init_with_count_succeeds", func(t *testing.T) {
+	t.Run("shell_init_with_count_succeeds_and_repl_starts_fresh", func(t *testing.T) {
 		sess, eng, opts, out, errOut := newShellTestSession(t, "--shell", "--eval", setup+"; \\watch 0.01 1")
 		replCalled := false
 		code := runSessionIO(sess, eng, opts, strings.NewReader(""), errOut, true, true, noopBanner,
 			func(_ *client.Session, e *engine.Engine, _ bool) error {
 				replCalled = true
-				// Inside the REPL the engine is interactive and can watch again
-				// without overwriting the previous query.
+				// Entering the REPL clears the init previous-query record, so
+				// the first \watch must be refused until a fresh read-only query runs.
+				if _, err := e.Eval(`\watch 0.01 1`); err == nil || !strings.Contains(err.Error(), "no previous executable read-only query") {
+					return fmt.Errorf("REPL \\watch should refuse init query, got %v", err)
+				}
+				if _, err := e.Eval(setup); err != nil {
+					return err
+				}
 				_, err := e.Eval(`\watch 0.01 1`)
 				return err
 			})
@@ -212,7 +219,7 @@ func TestWatchCLINonTTYCountAndReplay(t *testing.T) {
 			t.Fatalf("--shell init with count = code %d replCalled=%v stderr=%q", code, replCalled, errOut.String())
 		}
 		if strings.Count(out.String(), "[watch] interval=0.01s |") < 2 {
-			t.Fatalf("expected init + REPL watch headers, got:\n%s", out.String())
+			t.Fatalf("expected init + fresh REPL watch headers, got:\n%s", out.String())
 		}
 		if errOut.Len() != 0 {
 			t.Fatalf("unexpected stderr: %q", errOut.String())

@@ -144,6 +144,20 @@ Init scripts & --shell:
                interactive mode. On non-TTY stdin (pipe/redirect) --shell never waits
                for interactive input: it stays non-interactive and exits after scripts
                or stdin, so scripted calls never hang.
+  \connect in init scripts
+               Init scripts/--eval may run \connect <mongodb-uri> one or more times
+               (including from --nodb); the REPL starts on the last successful
+               connection and database, with earlier connections closed by the normal
+               switch rules and the final read-only/safety state preserved. A failed
+               init \connect prints a redacted Error: ..., exits non-zero (1), and does
+               not enter the REPL. The startup banner is printed once after init on the
+               final connection (redacted; host, database, username visible). Entering
+               the REPL clears the previous-query record, so \watch cannot replay an
+               init-script query until a new read-only query runs. A \out export left
+               active by init is flushed and closed before the REPL, with a short notice
+               on stderr (the file content is kept and REPL output returns to stdout).
+               Init scripts are never written to history; interactive REPL input is
+               saved normally with \connect credentials redacted.
 
 Pager (PAGER / \pset pager):
   PAGER env      Pager command with optional arguments (for example PAGER='less -SR').
@@ -420,19 +434,7 @@ Interactive help:
 	})
 
 	printBanner := func() {
-		if opts.Quiet {
-			return
-		}
-		fmt.Printf("mongo-go %s (pure Go MongoDB Shell)\n", version)
-		if session.Connected() {
-			fmt.Printf("Connecting to:  %s\n", opts.RedactedURI())
-			if info := session.ServerInfo(); info.Version != "" {
-				fmt.Printf("Using MongoDB:  %s\n", info.Version)
-			}
-		} else {
-			fmt.Println("Running in --nodb mode")
-		}
-		fmt.Println(`Type "help" for help, "exit" to quit.`)
+		writeBanner(os.Stdout, version, opts, session)
 	}
 	runREPL := func(s *client.Session, e *engine.Engine, useColor bool) error {
 		return repl.RunWithOptions(s, e, repl.RunOptions{
@@ -499,7 +501,7 @@ func runSessionIO(
 		}
 	}
 	if hasInit {
-		if !enterREPL || eng.SecurityBlocked() {
+		if !enterREPL || eng.SecurityBlocked() || eng.DryRunPreviewed() {
 			return eng.FinalExitCode()
 		}
 	}
@@ -521,6 +523,17 @@ func runSessionIO(
 	if hasInit {
 		eng.SetInteractive(true)
 	}
+	// Init-script leftovers transition before the REPL starts: a \out export
+	// is flushed and closed so REPL output returns to stdout, and the
+	// previous-query record is cleared so \watch cannot replay init queries.
+	if path, closed, err := eng.CloseOutForREPL(); closed {
+		if err != nil {
+			fmt.Fprintf(stderr, "Warning: failed to close \\out output file from init script before entering REPL: %s\n", config.RedactText(err.Error()))
+		} else {
+			fmt.Fprintf(stderr, "Note: closed \\out output file from init script before entering REPL (%s)\n", config.RedactText(path))
+		}
+	}
+	eng.ResetPreviousQueryForREPL()
 	if printBanner != nil {
 		printBanner()
 	}
@@ -531,6 +544,43 @@ func runSessionIO(
 		return 1
 	}
 	return eng.FinalExitCode()
+}
+
+// writeBanner prints the startup banner using the session's final connection
+// state (after any --shell init scripts have run, including \connect switches).
+// Passwords are always redacted; host, database, and username remain visible.
+func writeBanner(w io.Writer, ver string, opts *config.Options, session *client.Session) {
+	if opts != nil && opts.Quiet {
+		return
+	}
+	fmt.Fprintf(w, "mongo-go %s (pure Go MongoDB Shell)\n", ver)
+	if session != nil && session.Connected() {
+		info := session.ConnectionInfo()
+		uri := info.RedactedURI
+		if uri == "" && opts != nil {
+			uri = opts.RedactedURI()
+		}
+		fmt.Fprintf(w, "Connecting to:  %s\n", config.RedactText(uri))
+		host := info.Host
+		if host == "" && opts != nil {
+			host = opts.Host
+		}
+		if host != "" {
+			fmt.Fprintf(w, "Host:           %s\n", config.RedactText(host))
+		}
+		fmt.Fprintf(w, "Database:       %s\n", config.RedactText(session.CurrentDB()))
+		username := info.Username
+		if username == "" {
+			username = "(none)"
+		}
+		fmt.Fprintf(w, "Username:       %s\n", config.RedactText(username))
+		if sinfo := session.ServerInfo(); sinfo.Version != "" {
+			fmt.Fprintf(w, "Using MongoDB:  %s\n", sinfo.Version)
+		}
+	} else {
+		fmt.Fprintln(w, "Running in --nodb mode")
+	}
+	fmt.Fprintln(w, `Type "help" for help, "exit" to quit.`)
 }
 
 // exitCodeForError maps engine errors to the CLI exit-code contract:
