@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **First-run hints and `\hints` (`internal/hints/`, `internal/engine/`, `cmd/mongo-go/`)**:
+  - The first interactive REPL startup now prints a short "Next steps" guide once after the banner and before the prompt, only listing capabilities that exist in this build (`\?`, a placeholder `SELECT ... LIMIT 5;` example, `EXPLAIN ANALYZE SELECT ...`, `\watch`, Tab completion, `\e`, `\history`, `\hints`); `--nodb` includes `\connect <uri>`. The guide is plain text with no ANSI colors, credentials, or host details.
+  - Added the repeatable `\hints` shell meta-command (also listed in `\?`, `help("shell")`, `--help`, REPL completion candidates, shell command recognition, and the timing-skip table). Its output bypasses an active `\out` export and the pager, is never written to history, and works under `--readonly`/`--dry-run`.
+  - First-run state is stored per user at `os.UserConfigDir()/mongo-go/seen-hints` (directory `0700`, file `0600`) with an injectable path for tests; a second startup does not show the guide, and write failures silently degrade to showing it without blocking startup. `--quiet`, non-TTY stdin/pipes, scripts, `--eval`, `--shell` init scripts, and `completion` never show the guide or consume the first-run state; `--shell` that successfully enters the interactive REPL counts as a normal startup. Runtime `\connect`, `use`, `\watch`, and the pager never repeat the guide.
+  - Added unit/CLI tests for first-run once-only display, second-start suppression, repeatable `\hints`, `--quiet`/non-TTY/script/`--eval`/`--shell` init suppression without consuming state, `--shell` REPL entry, state file `0600`/directory `0700` permissions, write-failure degradation, `--nodb` `\connect` line, runtime non-repetition, `\out`/pager bypass, history exclusion, `--readonly`/`--dry-run`/`--no-color`, and capability/doc/control-character checks; updated English/Chinese READMEs, `--help`, `\?`, `help("shell")`, and CHANGELOG.
+
 ## [0.9.0] - 2026-12-20
 
 ### Added

@@ -117,6 +117,26 @@ mongo-go --host <host> --tls --tlsCAFile <path-to-ca.pem>
 mongo-go --nodb
 ```
 
+### 首次连接提示（首次使用引导）
+
+首次进入交互式 REPL 时，mongo-go 会在 banner 之后、提示符之前展示一次简短的“下一步试试”引导（纯文本、无 ANSI 颜色、不含任何连接凭据或 host 细节）：
+
+```text
+Next steps (下一步试试):
+  \?                              Show all shell commands
+  \connect <uri>                  Connect to MongoDB (attach a connection in --nodb mode)
+  SELECT * FROM users LIMIT 5;    Run SQL (replace users with a collection)
+  EXPLAIN ANALYZE SELECT * FROM users LIMIT 5;   Show execution stats and index advice
+  \watch 2 5                      Re-run the last read-only query every 2s, 5 times
+  Tab completes; \e edits input; \history shows history; \hints shows these hints again
+```
+
+- 随时可用 `\hints` 重新显示这份引导。
+- 使用 `--quiet` 可关闭自动首次提示（同时静默 banner）；非 TTY/管道输入、脚本文件、`--eval`、`--shell` 初始化脚本以及 `completion` 子命令也不会输出提示或消费首次状态；`--shell` 成功进入交互式 REPL 时按正常首次启动处理。
+- `--nodb` 进入 REPL 也算首次启动，提示中包含 `\connect <uri>` 用法。运行期 `\connect`、`use`、`\watch` 循环及分页器内不会重复触发提示；`--readonly`/`--dry-run` 下正常展示；提示文本不写入历史文件，不受 `\out` 重定向影响（激活时不写入导出文件），不调用 pager，在 `--no-color`/`NO_COLOR` 下不输出 ANSI 颜色。
+- 首次状态按用户记录在 `os.UserConfigDir()/mongo-go/seen-hints`（目录 `0700`、文件 `0600`）；写入失败时静默降级为本次仍展示，不报错、不阻塞启动。
+- `\hints` 已加入 `\?`、`help("shell")`、`--help` 与 shell 命令识别/timing 跳过表。
+
 ### 交互式操作示例
 
 ```javascript

@@ -44,6 +44,7 @@ type Engine struct {
 	formatter       *output.Formatter // immutable caller-provided console formatter
 	outFormatter    *output.Formatter // active output formatter (swapped during \out redirection)
 	baseOut         io.Writer
+	rawOut          io.Writer // original console output, never redirected by \out or pager capture
 	out             io.Writer
 	errOut          io.Writer
 	outFile         *os.File
@@ -120,6 +121,7 @@ func New(session *client.Session, formatter *output.Formatter) *Engine {
 		formatter:    formatter,
 		outFormatter: formatter,
 		baseOut:      formatter.Out,
+		rawOut:       formatter.Out,
 		out:          formatter.Out,
 		errOut:       os.Stderr,
 		collCache:    make(map[collCacheKey]*goja.Object),
