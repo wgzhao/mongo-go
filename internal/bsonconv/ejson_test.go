@@ -152,6 +152,43 @@ func TestEJSONStringifyParseRoundTripAndOptions(t *testing.T) {
 	}
 }
 
+func TestEJSONLargeJSIntegerBecomesLong(t *testing.T) {
+	vm := goja.New()
+	RegisterHelpers(vm)
+
+	val, err := vm.RunString(`(function() {
+		var v = 2147483648;
+		var relaxed = EJSON.stringify({ v: v });
+		var parsed = EJSON.parse(relaxed);
+		return {
+			relaxed: relaxed,
+			canonical: EJSON.stringify({ v: v }, { canonical: true }),
+			type: typeof parsed.v,
+			str: parsed.v.toString(),
+			num: parsed.v.toNumber()
+		};
+	})()`)
+	if err != nil {
+		t.Fatalf("RunString failed: %v", err)
+	}
+	obj := val.ToObject(vm)
+	if got := obj.Get("relaxed").String(); got != `{"v":{"$numberLong":"2147483648"}}` {
+		t.Fatalf("relaxed large JS integer = %q", got)
+	}
+	if got := obj.Get("canonical").String(); got != `{"v":{"$numberLong":"2147483648"}}` {
+		t.Fatalf("canonical large JS integer = %q", got)
+	}
+	if got := obj.Get("type").String(); got != "object" {
+		t.Fatalf("parsed large integer type = %q, want object (Long wrapper)", got)
+	}
+	if got := obj.Get("str").String(); got != "2147483648" {
+		t.Fatalf("parsed long toString = %q", got)
+	}
+	if got := obj.Get("num").ToFloat(); got != 2147483648 {
+		t.Fatalf("parsed long toNumber = %v", got)
+	}
+}
+
 func TestEJSONParseOptionsAndQueryUsableTypes(t *testing.T) {
 	vm := goja.New()
 	RegisterHelpers(vm)
@@ -164,6 +201,21 @@ func TestEJSONParseOptionsAndQueryUsableTypes(t *testing.T) {
 		t.Fatal("expected relaxed date to be rejected when relaxed:false")
 	} else if !strings.Contains(err.Error(), "EJSON.parse") {
 		t.Fatalf("unexpected relaxed:false error: %v", err)
+	}
+	// Canonical mode still accepts plain JSON scalars/numbers and documents;
+	// only relaxed BSON wrappers are rejected.
+	plain, err := vm.RunString(`EJSON.parse('{"a":1,"b":"x","ok":true}', {relaxed:false})`)
+	if err != nil {
+		t.Fatalf("canonical parse of plain JSON object failed: %v", err)
+	}
+	_ = vm.Set("plainCanonical", plain)
+	outPlain, err := vm.RunString(`plainCanonical.a + plainCanonical.b + plainCanonical.ok`)
+	if err != nil || outPlain.String() != "1xtrue" {
+		t.Fatalf("plain canonical parse result = %v (err %v)", outPlain, err)
+	}
+	scalar, err := vm.RunString(`EJSON.parse('42', {relaxed:false})`)
+	if err != nil || scalar.ToInteger() != 42 {
+		t.Fatalf("canonical parse of plain scalar = %v (err %v)", scalar, err)
 	}
 	val, err := vm.RunString(`EJSON.parse('{"at":{"$date":{"$numberLong":"1704164645678"}}}', {relaxed:false})`)
 	if err != nil {

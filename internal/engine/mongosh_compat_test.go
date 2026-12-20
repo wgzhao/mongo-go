@@ -166,3 +166,85 @@ func TestEngineEJSONObjectIdGetMongoOffline(t *testing.T) {
 		t.Fatalf("offline compat output = %q, want %q", got, want)
 	}
 }
+func TestReceiverScopedUnsupportedMethodHints(t *testing.T) {
+	t.Run("rs_generic_methods_keep_replica_set_hint", func(t *testing.T) {
+		for _, expr := range []string{`rs.add("host:27017")`, `rs.remove("host:27017")`, `rs.initiate()`} {
+			eng, _, _ := newInspectTestEngine(t)
+			_, err := eng.Eval(expr)
+			if err == nil {
+				t.Fatalf("Eval(%q) expected unsupported error", expr)
+			}
+			msg := err.Error()
+			for _, want := range []string{"not supported yet", "暂不支持", "replica set administration is not available", "docs/mongosh-compat.md"} {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("Eval(%q) error = %q, want substring %q", expr, msg, want)
+				}
+			}
+		}
+	})
+
+	t.Run("generic_add_remove_other_receivers_not_misreported", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			expr      string
+			wantAny   []string
+			forbidAny []string
+		}{
+			{
+				name:      "collection_add",
+				expr:      `db.users.add()`,
+				wantAny:   []string{"Available collection methods:"},
+				forbidAny: []string{"replica set administration", "docs/mongosh-compat.md"},
+			},
+			{
+				name:      "db_add",
+				expr:      `db.add()`,
+				wantAny:   []string{"Available db methods:"},
+				forbidAny: []string{"replica set administration"},
+			},
+			{
+				name:      "cursor_add",
+				expr:      `db.users.find().add()`,
+				wantAny:   []string{"Available cursor methods:"},
+				forbidAny: []string{"replica set administration"},
+			},
+			{
+				name:      "cursor_remove",
+				expr:      `db.users.find().remove()`,
+				wantAny:   []string{"Available cursor methods:"},
+				forbidAny: []string{"replica set administration"},
+			},
+			{
+				name:      "mongo_add",
+				expr:      `db.getMongo().add()`,
+				wantAny:   []string{"Mongo.add is not supported yet", "getDB(name)"},
+				forbidAny: []string{"replica set administration"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				eng, _, _ := newInspectTestEngine(t)
+				_, err := eng.Eval(tc.expr)
+				if err == nil {
+					t.Fatalf("Eval(%q) expected error", tc.expr)
+				}
+				msg := err.Error()
+				matchedWant := false
+				for _, want := range tc.wantAny {
+					if strings.Contains(msg, want) {
+						matchedWant = true
+						break
+					}
+				}
+				if !matchedWant {
+					t.Fatalf("Eval(%q) error = %q, want one of %v", tc.expr, msg, tc.wantAny)
+				}
+				for _, bad := range tc.forbidAny {
+					if strings.Contains(msg, bad) {
+						t.Fatalf("Eval(%q) error = %q, must not contain %q", tc.expr, msg, bad)
+					}
+				}
+			})
+		}
+	})
+}

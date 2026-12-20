@@ -69,6 +69,7 @@ TypeError: Mongo.setReadPref is not supported yet (暂不支持); Mongo read pre
 - `{ canonical: true }` 或 `{ relaxed: false }`：使用 **canonical** Extended JSON。
 - 同时显式指定 `relaxed: true` 与 `canonical: true` 会报明确错误。
 - 为保持 `Long` 类型往返，relaxed 输出中的 64 位整数（`Long` / `NumberLong`）同样使用 `{"$numberLong":"..."}`（这是合法的 relaxed Extended JSON），避免退化为 JS `number` 丢失类型与精度。
+- 期望取舍：现有 JS→BSON 转换会把超出 int32 范围的普通 JS 整数转为 int64，因此 `EJSON.stringify` 对这类数字也输出 `{"$numberLong":"..."}`，`EJSON.parse` 后得到 `Long` 对象（可用 `toString()` / `toNumber()`）而不是普通 JS `number`；int32 范围内的整数按 int32 输出（canonical 下为 `$numberInt`）。这是为了保留 64 位整数精度与类型的预期行为。
 
 ```js
 EJSON.stringify({
@@ -87,7 +88,7 @@ EJSON.stringify({ n: NumberInt(7), ratio: 1.5 }, { canonical: true });
 
 - 默认接受 **relaxed + canonical** 两种输入。
 - `{ relaxed: true }`：接受 relaxed 与 canonical。
-- `{ relaxed: false }`（或 `{ canonical: true }`）：要求 canonical 包装（例如 `{"$date":{"$numberLong":"..."}}`），遇到 relaxed 日期字符串会报明确错误。
+- `{ relaxed: false }`（或 `{ canonical: true }`）：BSON 类型包装按 canonical 解析（例如 `{"$date":{"$numberLong":"..."}}`）；普通 JSON 标量/数字与普通文档仍可接受，但遇到 relaxed 风格的 BSON 包装（如 `"$date": "2024-..."` 字符串）会报明确错误。
 - 支持顶层文档、数组以及顶层标量包装（例如 `{"$oid":"..."}`、`{"$numberLong":"123"}`）。
 - 解析结果保留 BSON 类型并可直接作为查询条件使用：
 
@@ -97,7 +98,7 @@ var doc = EJSON.parse(EJSON.stringify({ big: NumberLong("9007199254740993") }));
 doc.big.toString(); // "9007199254740993"（仍是 Long）
 
 EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}');                    // 默认可用
-EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}', { relaxed: false }); // 报错：需要 canonical 包装
+EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}', { relaxed: false }); // 报错：canonical 模式拒绝 relaxed 的 $date 字符串包装
 ```
 
 #### 错误行为
@@ -106,7 +107,7 @@ EJSON.parse('{"at":{"$date":"2024-01-02T03:04:05.678Z"}}', { relaxed: false }); 
 
 - `EJSON.stringify` 传入 `undefined`、`function` 等不支持类型，或对象/数组存在循环引用；嵌套不支持类型会指出字段/下标。
 - `EJSON.stringify` 的 `options` 不是对象或选项值不是布尔值，或 `relaxed`/`canonical` 冲突。
-- `EJSON.parse` 的输入不是字符串、JSON 非法、或按 canonical 模式解析 relaxed 内容失败。
+- `EJSON.parse` 的输入不是字符串、JSON 非法、或按 canonical 模式解析 relaxed 风格的 BSON 包装失败。
 
 ### 4. 其他已支持入口与辅助函数
 

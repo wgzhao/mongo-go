@@ -17,7 +17,9 @@ import (
 //   - stringify: {relaxed?: boolean, canonical?: boolean}. Relaxed is the default;
 //     canonical:true (or relaxed:false) selects canonical Extended JSON.
 //   - parse: {relaxed?: boolean}. Relaxed input (the default) accepts both relaxed
-//     and canonical Extended JSON; relaxed:false requires canonical wrappers.
+//     and canonical Extended JSON; relaxed:false parses BSON type wrappers in
+//     canonical form (plain JSON scalars/numbers remain accepted, while relaxed
+//     BSON wrappers such as a string $date are rejected).
 func registerEJSON(vm *goja.Runtime) {
 	obj := vm.NewObject()
 	_ = obj.Set("stringify", func(call goja.FunctionCall) goja.Value {

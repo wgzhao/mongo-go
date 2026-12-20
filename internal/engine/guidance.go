@@ -53,26 +53,36 @@ var (
 		"withTransaction":   "transactions are not available; use db.runCommand(...) instead",
 		"GridFSBucket":      "GridFS is not available; use the fs.files and fs.chunks collections or db.runCommand(...) instead",
 		"GridFS":            "GridFS is not available; use the fs.files and fs.chunks collections or db.runCommand(...) instead",
-		"initiate":          "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"reconfig":          "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"add":               "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"remove":            "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"addArb":            "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"stepDown":          "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"freeze":            "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"unfreeze":          "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"syncFrom":          "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"secondaryOk":       "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
-		"addShard":          "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
-		"removeShard":       "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
-		"enableSharding":    "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
-		"shardCollection":   "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
-		"split":             "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
-		"splitAt":           "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
-		"moveChunk":         "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
-		"balancerStart":     "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
-		"balancerStop":      "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
-		"getShardMap":       "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+	}
+
+	// Receiver-scoped hints prevent generic method names such as add/remove on
+	// collections, cursors, db, or Mongo handles from being reported as replica
+	// set administration.
+	unsupportedReceiverMethods = map[string]map[string]string{
+		"rs": {
+			"initiate":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"reconfig":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"add":         "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"remove":      "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"addArb":      "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"stepDown":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"freeze":      "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"unfreeze":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"syncFrom":    "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+			"secondaryOk": "replica set administration is not available; only rs.status()/conf()/hello()/isMaster() are supported, or use db.runCommand({...})",
+		},
+		"sh": {
+			"addShard":        "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"removeShard":     "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"enableSharding":  "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"shardCollection": "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"split":           "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"splitAt":         "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"moveChunk":       "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"balancerStart":   "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"balancerStop":    "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+			"getShardMap":     "sharding administration is not available; only sh.status()/getBalancerState()/isBalancerRunning() are supported, or use db.runCommand({...})",
+		},
 	}
 
 	unsupportedGlobals = map[string]string{
@@ -201,7 +211,7 @@ func enrichJSError(err error, source string) error {
 		display = expr + "." + callMethod
 	}
 
-	if hint, ok := unsupportedMethods[member]; ok {
+	if hint, ok := lookupUnsupportedMethod(kind, member); ok {
 		return errors.New(formatUnsupportedDisplay(display, hint))
 	}
 
@@ -232,6 +242,18 @@ func enrichJSError(err error, source string) error {
 			display, label, strings.Join(sorted, ", "))
 	}
 	return fmt.Errorf("TypeError: %s is not a function. Use db.runCommand(...) for raw commands.", display)
+}
+
+func lookupUnsupportedMethod(kind, member string) (string, bool) {
+	if hint, ok := unsupportedMethods[member]; ok {
+		return hint, true
+	}
+	if receiverHints, ok := unsupportedReceiverMethods[kind]; ok {
+		if hint, ok := receiverHints[member]; ok {
+			return hint, true
+		}
+	}
+	return "", false
 }
 
 func formatUnsupported(display, method string) string {
