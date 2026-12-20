@@ -384,9 +384,14 @@ SQL Queries & DML:
 
 Common DB / Collection / Cluster Methods:
   db / db.getName()            Current database name
+  db.getMongo()                Connection handle (getDB(name), getDBNames())
   db.stats()                   Current database statistics
   db.getCollectionInfos()      Detailed collection metadata
   db.runCommand({...})         Run a raw database command
+  ObjectId / ObjectId.isValid Construct ObjectId; validate 24-char hex string or ObjectId instance
+  EJSON.stringify/parse        Extended JSON round-trip (relaxed default, optional canonical/relaxed:false)
+  mongosh differences          See docs/mongosh-compat.md; unsupported mongosh entries print an
+                               actionable hint on stderr (scripts exit non-zero)
   db.<coll>.find({...})        Query documents (.sort/.limit/.skip/.toArray/.explain)
   db.<coll>.findOne({...})     Find a single document
   db.<coll>.insertOne/Many     Insert document(s) (legacy: insert)

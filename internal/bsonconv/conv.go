@@ -32,37 +32,34 @@ type bsonBox struct {
 }
 
 // RegisterHelpers registers MongoDB Shell BSON helper constructors in the Goja runtime:
-// ObjectId, ISODate, NumberInt, NumberLong, NumberDecimal / Decimal128, UUID, BinData, Timestamp.
+// ObjectId, ISODate, NumberInt, NumberLong, NumberDecimal / Decimal128, UUID, BinData, Timestamp,
+// plus the EJSON stringify/parse compatibility helpers.
 func RegisterHelpers(vm *goja.Runtime) {
-	// ObjectId([hex]) with static ObjectId.isValid(val)
-	oidFn := vm.ToValue(func(call goja.FunctionCall) goja.Value {
+	// ObjectId([hex]) supports both ObjectId(...) and new ObjectId(...), with
+	// static ObjectId.isValid(val). The static validator follows bson semantics:
+	// only 24-character hex strings and ObjectId instances are valid; all other
+	// values return false without throwing.
+	oidCtor := func(call goja.ConstructorCall) *goja.Object {
+		var oid bson.ObjectID
 		if len(call.Arguments) == 0 || goja.IsUndefined(call.Arguments[0]) {
-			return WrapBSON(vm, bson.NewObjectID())
+			oid = bson.NewObjectID()
+		} else {
+			hexStr := call.Arguments[0].String()
+			var err error
+			oid, err = bson.ObjectIDFromHex(hexStr)
+			if err != nil {
+				panic(vm.NewTypeError("invalid ObjectId hex %q: %v", hexStr, err))
+			}
 		}
-		hexStr := call.Arguments[0].String()
-		oid, err := bson.ObjectIDFromHex(hexStr)
-		if err != nil {
-			panic(vm.NewTypeError("invalid ObjectId hex %q: %v", hexStr, err))
-		}
-		return WrapBSON(vm, oid)
-	}).(*goja.Object)
+		obj, _ := WrapBSON(vm, oid).(*goja.Object)
+		return obj
+	}
+	oidFn := vm.ToValue(oidCtor).(*goja.Object)
 	_ = oidFn.Set("isValid", func(call goja.FunctionCall) goja.Value {
-		if len(call.Arguments) == 0 || goja.IsUndefined(call.Arguments[0]) || goja.IsNull(call.Arguments[0]) {
+		if len(call.Arguments) == 0 {
 			return vm.ToValue(false)
 		}
-		raw, err := JSToBSON(vm, call.Arguments[0])
-		if err != nil {
-			return vm.ToValue(false)
-		}
-		switch v := raw.(type) {
-		case bson.ObjectID:
-			return vm.ToValue(true)
-		case string:
-			_, err := bson.ObjectIDFromHex(v)
-			return vm.ToValue(err == nil)
-		default:
-			return vm.ToValue(false)
-		}
+		return vm.ToValue(isValidObjectIDValue(vm, call.Arguments[0]))
 	})
 	_ = vm.Set("ObjectId", oidFn)
 
@@ -166,6 +163,48 @@ func RegisterHelpers(vm *goja.Runtime) {
 		}
 		return WrapBSON(vm, bson.Timestamp{})
 	})
+
+	registerEJSON(vm)
+}
+
+// isValidObjectIDValue implements ObjectId.isValid(value) without panicking on
+// arbitrary JS values (including getters or circular objects). Runtime.Try is
+// used so a throwing getter in a plain object simply yields false without
+// disturbing the VM stack.
+func isValidObjectIDValue(vm *goja.Runtime, v goja.Value) bool {
+	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
+		return false
+	}
+	if obj, ok := v.(*goja.Object); ok {
+		var marker goja.Value
+		if ex := vm.Try(func() { marker = obj.Get(bsonMarkerKey) }); ex != nil {
+			return false
+		}
+		if marker == nil || goja.IsUndefined(marker) {
+			return false
+		}
+		box, ok := marker.Export().(bsonBox)
+		if !ok {
+			return false
+		}
+		_, ok = box.val.(bson.ObjectID)
+		return ok
+	}
+	s, ok := v.Export().(string)
+	if !ok {
+		return false
+	}
+	if len(s) != 24 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	_, err := bson.ObjectIDFromHex(s)
+	return err == nil
 }
 
 // WrapBSON wraps a native BSON scalar type into a Goja JS object with toString/valueOf/toJSON helpers.

@@ -66,15 +66,16 @@ var (
 		"LIMIT": true, "OFFSET": true, "SET": true, "VALUES": true, "ON": true, "AND": true, "OR": true,
 	}
 	dbMethods = []string{
-		"getName()", "getSiblingDB(", "getCollection(", "getCollectionNames()",
+		"getName()", "getMongo()", "getSiblingDB(", "getCollection(", "getCollectionNames()",
 		"getCollectionInfos()", "createCollection(", "createView(", "dropDatabase()",
 		"runCommand(", "adminCommand(", "stats()", "version()",
 		"serverStatus()", "hostInfo()", "hello()", "currentOp()", "killOp()",
 		"getProfilingStatus()", "setProfilingLevel(", "getUsers()", "createUser(", "dropUser(",
 	}
-	rsMethods   = []string{"status()", "conf()", "hello()", "isMaster()"}
-	shMethods   = []string{"status()", "getBalancerState()", "isBalancerRunning()"}
-	collMethods = []string{
+	rsMethods    = []string{"status()", "conf()", "hello()", "isMaster()"}
+	shMethods    = []string{"status()", "getBalancerState()", "isBalancerRunning()"}
+	ejsonMethods = []string{"stringify(", "parse("}
+	collMethods  = []string{
 		"find(", "findOne(", "insertOne(", "insertMany(", "insert(", "save(",
 		"updateOne(", "updateMany(", "update(", "replaceOne(",
 		"deleteOne(", "deleteMany(", "remove(", "bulkWrite(",
@@ -136,6 +137,12 @@ func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
 	}
 
 	switch {
+	case strings.HasPrefix(trimmedLeft, "db.getMongo()."):
+		return matchCandidates([]string{"getDB(", "getDBNames()", "toString()"}, strings.TrimPrefix(trimmedLeft, "db.getMongo()."), false)
+	case strings.HasPrefix(trimmedLeft, "ObjectId."):
+		return matchCandidates([]string{"isValid("}, strings.TrimPrefix(trimmedLeft, "ObjectId."), false)
+	case strings.HasPrefix(trimmedLeft, "EJSON."):
+		return matchCandidates(ejsonMethods, strings.TrimPrefix(trimmedLeft, "EJSON."), false)
 	case strings.HasPrefix(trimmedLeft, "rs."):
 		return matchCandidates(rsMethods, strings.TrimPrefix(trimmedLeft, "rs."), false)
 	case strings.HasPrefix(trimmedLeft, "sh."):

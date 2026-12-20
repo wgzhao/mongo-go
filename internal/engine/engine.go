@@ -76,6 +76,8 @@ type Engine struct {
 	confirmBuf      *bufio.Reader
 	confirmMu       sync.Mutex
 
+	mongoObj *goja.Object
+
 	cacheMu       sync.Mutex
 	cachedDB      string
 	cachedColls   []string

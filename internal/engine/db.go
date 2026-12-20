@@ -84,6 +84,9 @@ func (d *dbDynamic) initMethods() {
 	d.methods["getSiblingDB"] = vm.ToValue(func(name string) *goja.Object {
 		return e.newDBObject(name)
 	})
+	d.methods["getMongo"] = vm.ToValue(func() *goja.Object {
+		return e.getMongoObject()
+	})
 	d.methods["getCollection"] = vm.ToValue(func(name string) *goja.Object {
 		return e.getCollectionObject(d.activeName(), name)
 	})
