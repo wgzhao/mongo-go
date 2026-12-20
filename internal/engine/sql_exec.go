@@ -34,6 +34,13 @@ func (e *Engine) handleSQLAt(query string, baseLine, baseCol int) error {
 	}
 
 	if stmt.IsExplain() {
+		if e.watchCollector != nil {
+			e.watchCollector.AddRaw(plan.FormatExplain())
+			if len(plan.Warnings) > 0 {
+				e.watchCollector.warnings = append(e.watchCollector.warnings, plan.Warnings...)
+			}
+			return nil
+		}
 		fmt.Fprintln(e.out, plan.FormatExplain())
 		e.printPlanWarnings(plan.Warnings)
 		return nil
@@ -383,6 +390,9 @@ func readSQLChunk(sc *SQLCursor, chunkSize int) ([]bson.D, bool, error) {
 }
 
 func (e *Engine) streamSQLCursor(sc *SQLCursor) error {
+	if e.watchCollector != nil {
+		return e.captureWatchSQLCursor(sc)
+	}
 	if e.isSQLJSONMode() {
 		canonical := e.formatter.Mode == output.ModeCanonical
 		return e.writeSQLStream(sc, output.NewJSONStreamWriter(e.out, canonical))

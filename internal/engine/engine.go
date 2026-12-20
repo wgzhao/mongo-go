@@ -75,6 +75,7 @@ type Engine struct {
 	watchNow              func() time.Time
 	watchWait             func(context.Context, time.Duration) bool
 	watchRunQueryOverride func(context.Context, string) (bool, error)
+	watchCollector        *watchCollector
 	stdoutTTY             bool
 	stdoutTTYSet          bool
 	pagerConfigured       bool
@@ -507,19 +508,28 @@ func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (exit bool,
 		elapsed := time.Since(start)
 		isSlow := e.slowThreshold > 0 && elapsed >= e.slowThreshold
 		if e.timing {
+			line := fmt.Sprintf("Time: %s\n", formatDuration(elapsed))
 			if isSlow {
-				fmt.Fprintf(e.baseOut, "Time: %s (SLOW)\n", formatDuration(elapsed))
-			} else {
-				fmt.Fprintf(e.baseOut, "Time: %s\n", formatDuration(elapsed))
+				line = fmt.Sprintf("Time: %s (SLOW)\n", formatDuration(elapsed))
 			}
+			if e.watchCollector != nil {
+				e.watchCollector.trailing = append(e.watchCollector.trailing, line)
+				return
+			}
+			fmt.Fprint(e.baseOut, line)
 			return
 		}
 		if isSlow {
+			line := fmt.Sprintf("Warning: slow query (%s)\n", formatDuration(elapsed))
+			if e.watchCollector != nil {
+				e.watchCollector.trailing = append(e.watchCollector.trailing, line)
+				return
+			}
 			w := e.baseOut
 			if e.isStructuredSQLMode() {
 				w = e.errWriter()
 			}
-			fmt.Fprintf(w, "Warning: slow query (%s)\n", formatDuration(elapsed))
+			fmt.Fprint(w, line)
 		}
 	}
 
@@ -569,7 +579,11 @@ func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (exit bool,
 	if cur := extractCursor(val); cur != nil {
 		e.closeActiveCursors()
 		e.lastCursor = cur
-		err = e.printCursorBatch(cur)
+		if e.watchCollector != nil {
+			err = e.captureWatchCursor(cur)
+		} else {
+			err = e.printCursorBatch(cur)
+		}
 		if err == nil {
 			printTiming()
 		}
@@ -579,6 +593,11 @@ func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (exit bool,
 	bsonVal, err := bsonconv.JSToBSON(e.vm, val)
 	if err != nil {
 		return false, err
+	}
+	if e.watchCollector != nil {
+		e.watchCollector.AddValue(bsonVal)
+		printTiming()
+		return false, nil
 	}
 	e.outFormatter.Print(bsonVal)
 	printTiming()

@@ -657,12 +657,38 @@ func (c *completer) completeMetaCommand(trimmedLeft string) ([][]rune, int) {
 		return matchCandidates([]string{"pager "}, rest, true)
 	case "\\history":
 		return matchCandidates([]string{"clear"}, rest, true)
+	case "\\watch":
+		return completeWatchArgs(rest)
 	case "\\?":
 		return matchCandidates(helpTopicsWithoutShell, rest, true)
 	case "\\d":
 		return matchSQLIdentNames(c.collectionNames(), rest)
 	}
 	return nil, 0
+}
+
+var watchDiffTargets = []string{"--diff", "--no-diff", "--diff-only"}
+
+func completeWatchArgs(rest string) ([][]rune, int) {
+	idx := strings.LastIndexFunc(rest, unicode.IsSpace)
+	prefix := rest
+	completed := ""
+	if idx >= 0 {
+		prefix = rest[idx+1:]
+		completed = rest[:idx+1]
+	}
+	used := make(map[string]bool)
+	for _, field := range strings.Fields(completed) {
+		used[field] = true
+	}
+	candidates := make([]string, 0, len(watchDiffTargets))
+	for _, target := range watchDiffTargets {
+		if used[target] {
+			continue
+		}
+		candidates = append(candidates, target)
+	}
+	return matchCandidates(candidates, prefix, true)
 }
 
 func splitMetaCommand(trimmedLeft string) (cmd, rest string) {
