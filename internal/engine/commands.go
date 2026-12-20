@@ -309,8 +309,8 @@ func (e *Engine) printHelp() {
   show dbs / show databases    Show database names and sizes
   use <db>                     Switch current database
   show collections / tables    Show collections in current database
-  show indexes [from|on] <c>   Show indexes on a collection (columns: name, key, unique, sparse, expireAfterSeconds, partialFilterExpression, v, hidden)
-  DESCRIBE / DESC / \d <c> [LIMIT n]  Profile collection schema (default n=100, range 1-10000; uses EstimatedDocumentCount estimate: full scan if M<=n else $sample; summary shows ~M for estimates; max 2 nested levels, 80-char examples, max 200 fields)
+  show indexes [from|on] <c>   Show indexes on a collection (columns: name, key, unique, sparse, expireAfterSeconds, partialFilterExpression, v, hidden); nonexistent collection errors with Collection "<db>.<coll>" not found. (exit 1); existing collection with no indexes returns a friendly empty result (exit 0)
+  DESCRIBE / DESC / \d <c> [LIMIT n]  Profile collection schema (default n=100, range 1-10000). Total comes from EstimatedDocumentCount and is shown as "~M"; M<=N reads N+1 docs and labels "(full scan)" with exact M only when exhausted; underestimated M truncated at N labels "(partial scan)" with "~M"; M>N uses $sample and labels "Sampled N of ~M documents (random sample)". Sampling notes go to stderr for json/csv/tsv and any \out export. Max 2 nested levels, 80-char examples, max 200 fields; nonexistent collection errors with Collection "<db>.<coll>" not found. (exit 1); missing args/invalid LIMIT report line:col and hint. A standalone JS variable named desc triggers the missing-collection error (known trade-off).
   show users / roles           Show users or roles in current database
   show profile                 Show 5 most recent system.profile entries
   show log [global|rs]         Show recent server log entries
@@ -349,12 +349,50 @@ Common DB / Collection / Cluster Methods:
   rs.status() / rs.conf()      Replica set status and config
   sh.status()                  Sharded cluster status
 
+Authentication, Profiles & Secrets:
+  Password priority:           explicit -p <value> > bare -p prompt > MONGO_GO_PASSWORD > TTY prompt
+                               (non-TTY exits 1; bare -p in non-TTY does not use MONGO_GO_PASSWORD)
+  Profiles never store passwords; --save-profile strips URI passwords and omits the field.
+                               Legacy profiles with plaintext passwords load with a one-time
+                               stderr warning; re-saving removes the secret.
+  --list-profiles              Redacted summaries only.
+                               History is redacted before saving and old history is atomically
+                               rewritten (mode 0600) on startup. Single-line db.auth("u","p")
+                               and db.auth("u","p","SCRAM-SHA-256") are masked; object-option
+                               db.auth("u","p",{mechanism:...}) and multi-line .auth( are not covered.
+
 Write Safety:
-  --readonly                   Block all writes client-side (exit 3); reads still work
-  --dry-run                    Preview writes on stderr without executing (exit 4 if any previewed)
-  --yes / -y                   Confirm destructive ops in non-REPL runs; skip REPL prompts
-  REPL destructive prompts:    y/yes to proceed; anything else cancels with no changes
-  Priority: --readonly > --dry-run > confirmation (--yes / REPL) > execute
+  --readonly                   Block all writes client-side (exit 3); reads still work. Client-side
+                               allowlist guard, not a substitute for a server-side read-only user.
+                               runCommand/adminCommand use a read-only whitelist; explain/aggregate/
+                               mapReduce are classified recursively; mapReduce is read-only only for
+                               out:{inline:<truthy>} (no other keys); string out (including "inline")
+                               is treated as a write.
+  --dry-run                    Preview writes on stderr: "[dry-run] NOT EXECUTED: <summary>" followed
+                               by "DRY-RUN: nothing executed"; reads still run; stdout stays pure data.
+                               JS writes return {acknowledged:false, dryRun:true}; aggregate $out/$merge
+                               skip values support toArray()/hasNext(). Unknown commands refused (exit 3).
+  --yes / -y                   Confirm destructive ops in non-REPL runs; skip REPL confirmation prompts.
+                               Never overrides --readonly and never makes --dry-run execute.
+  REPL destructive prompts:    y/yes to proceed; anything else/EOF cancels with no changes.
+  Priority: --readonly > --dry-run > confirmation (--yes / REPL) > execute.
+  Confirmation only occurs in the interactive REPL; -f/--eval/positional scripts/stdin/pipes use
+  non-REPL rules even when stdin is a terminal. A refused op changes nothing, but earlier executed
+  statements are not rolled back; only --dry-run guarantees zero changes.
+  Destructive: empty-filter deleteMany/updateMany/remove/findOneAnd*; empty-filter multi-doc
+  bulkWrite/initialize*BulkOp().execute(); drop()/dropDatabase()/dropIndexes(); aggregate $out;
+  SQL UPDATE/DELETE without WHERE or with tautological WHERE (TRUE, 1, 1=1 and AND combinations).
+  Ordinary writes (deleteOne/updateOne/replaceOne even with empty filters, $merge, dropIndex(name),
+  renameCollection, createIndex, ...) do not prompt; non-REPL destructive without --yes exits 3.
+
+Exit Codes:
+  0  success (including --dry-run with no write previews)
+  1  query / syntax / runtime / unknown help topic / missing password /
+     DESCRIBE or SHOW INDEXES on a nonexistent collection
+  2  CLI usage or flag error
+  3  safety refusal (--readonly, unknown command under --dry-run, destructive without --yes;
+     a non-interactive JS script that catches SecurityError in try/catch still exits 3)
+  4  --dry-run previewed at least one write operation
 
 Line Editing Shortcuts (Readline):
   Ctrl+A / Ctrl+E              Move cursor to start / end of line

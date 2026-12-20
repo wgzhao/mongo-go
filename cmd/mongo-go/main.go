@@ -17,7 +17,7 @@ import (
 )
 
 var (
-	version   = "0.1.0-dev"
+	version   = "0.7.0"
 	commit    = "none"
 	buildTime = "unknown"
 )
@@ -40,32 +40,88 @@ func run() int {
 		fmt.Println(`
 Authentication & password priority:
   1. Explicit -p <value> / --password=<value>
-  2. Bare -p (prompts for a password interactively)
+  2. Bare -p (prompts for a password interactively; non-TTY exits 1 and does not
+     fall back to MONGO_GO_PASSWORD)
   3. MONGO_GO_PASSWORD environment variable (when a profile/username needs a password)
   4. Interactive prompt on a TTY; non-TTY exits with code 1 without connecting
+  A -p followed by a non-flag argument is treated as the password value; use --
+  to separate it from a script path or positional target.
+  -p <value> > bare -p > MONGO_GO_PASSWORD > TTY prompt / non-TTY error.
 
-Profiles never store plaintext passwords. Use MONGO_GO_PASSWORD or -p when connecting.
+Profiles & secrets:
+  Profiles never store plaintext passwords. --save-profile strips URI passwords and
+  omits the password field; use MONGO_GO_PASSWORD or -p when connecting. Legacy
+  profiles with plaintext passwords still load with a one-time stderr warning, and
+  re-saving removes the secret. Credentials in URIs, db.auth(...) calls (single-line
+  forms; see known boundaries), profile output, banners and errors are masked as ***.
+  ~/.mongo_go_history is atomically rewritten (mode 0600) with secrets redacted before
+  the first write, and commands are redacted before being saved.
+
+Inspection (DESCRIBE / SHOW INDEXES):
+  DESCRIBE <coll> [LIMIT n] / DESC <coll> [LIMIT n] / \d <coll> [n]
+               Profile fields (types, presence, examples). Default n=100, valid range
+               1-10000. Total comes from EstimatedDocumentCount and is shown as "~M"
+               (estimate). M<=N reads N+1 docs and only labels "(full scan)" with an
+               exact M when exhausted; if the estimate was low and N+1 docs exist it
+               reports "(partial scan)" with "~M" (>= N); M>N uses $sample and reports
+               "Sampled N of ~M documents (random sample)". Nested paths expand to 2
+               levels, examples truncate at 80 chars, display caps at 200 fields.
+               Sampling notes go to stderr for json/csv/tsv and any \out export.
+               Nonexistent collection prints Collection "<db>.<coll>" not found. and
+               exits 1. Missing args / invalid LIMIT report line:col plus a usage hint.
+  SHOW INDEXES [FROM|ON] <coll>
+               Show name, key, unique, sparse, expireAfterSeconds,
+               partialFilterExpression, v, hidden. Nonexistent collection errors with
+               Collection "<db>.<coll>" not found. (exit 1); an existing collection
+               with no indexes prints a friendly empty result (exit 0).
 
 Write safety (--readonly / --dry-run / --yes):
-  --readonly   Block every write operation client-side (exit 3). This is a shell guard,
-               not a substitute for a server-side read-only database user.
-  --dry-run    Preview writes on stderr ("[dry-run] NOT EXECUTED: ..." and
+  --readonly   Block every write operation client-side (exit 3). This is a client-side
+               allowlist guard, not a substitute for a server-side read-only DB user.
+               runCommand/adminCommand use a read-only whitelist; explain, aggregate
+               and mapReduce are classified recursively. mapReduce is read-only only
+               for out:{inline:<truthy>} (no other keys); string out (including
+               "inline") is treated as a write.
+  --dry-run    Preview writes on stderr ("[dry-run] NOT EXECUTED: ..." followed by
                "DRY-RUN: nothing executed") without executing them; read queries run.
-               JS write methods return {acknowledged:false, dryRun:true}.
-               Unknown server commands are refused under --dry-run (exit 3).
-  --yes, -y    Confirm destructive operations in non-interactive runs (-f/--eval/stdin);
-               in the REPL, destructive operations prompt unless --yes is set.
+               JS write methods return {acknowledged:false, dryRun:true}; aggregate
+               $out/$merge skip values support toArray()/hasNext(). stdout stays pure
+               query data. Unknown server commands are refused (exit 3).
+  --yes, -y    Confirm destructive operations in non-interactive runs (-f/--eval/stdin/
+               positional scripts/pipes) and skip REPL confirmation prompts.
+               --yes only skips confirmation: it never overrides --readonly and never
+               lets --dry-run execute.
   Priority: --readonly > --dry-run > destructive confirmation (--yes / REPL) > execute.
-  SQL UPDATE/DELETE without WHERE or with a tautological WHERE (TRUE, 1, 1=1 and
-  their AND combinations) are destructive: they need --yes outside the REPL, or
-  confirmation inside the REPL, or --dry-run to preview.
+  Confirmation only happens inside the interactive REPL. -f, --eval, positional
+  scripts, stdin and pipes always follow non-REPL rules even if stdin is a terminal.
+  A refused operation makes no change, but earlier executed statements are not rolled
+  back; only --dry-run guarantees zero changes for the whole run.
+  Destructive: empty-filter deleteMany/updateMany/remove/findOneAnd*,
+  bulkWrite/initialize*BulkOp().execute() containing empty-filter multi-doc writes,
+  drop()/dropDatabase()/dropIndexes(), aggregate $out, and SQL UPDATE/DELETE without
+  WHERE or with a tautological WHERE (TRUE, 1, 1=1 and their AND combinations).
+  Ordinary writes (deleteOne, updateOne, replaceOne even with empty filters, $merge,
+  dropIndex(name), renameCollection, createIndex, ...) do not prompt.
+  Non-REPL destructive ops without --yes are refused with exit 3; --yes executes.
 
 Exit codes:
   0  success (including --dry-run runs that previewed no writes)
-  1  query / syntax / runtime / unknown help topic / missing password error
+  1  query / syntax / runtime / unknown help topic / missing password / DESCRIBE or
+     SHOW INDEXES on a nonexistent collection
   2  command-line usage error (unknown flag, invalid flag value)
-  3  safety refusal (--readonly, unknown command under --dry-run, destructive without --yes)
+  3  safety refusal (--readonly, unknown command under --dry-run, destructive without
+     --yes). A JS script that catches SecurityError in try/catch still exits 3 in
+     non-interactive runs.
   4  --dry-run previewed at least one write operation
+
+Known boundaries:
+  * Single-line db.auth("u","p") and db.auth("u","p","SCRAM-SHA-256") are redacted;
+    db.auth("u","p",{mechanism:...}) (object options) and multi-line .auth( calls are
+    not covered.
+  * A standalone JS variable named desc is parsed as a DESCRIBE command and reports a
+    missing-collection error (use a different variable name or DESCRIBE <coll>).
+  * findOneAnd* with an empty filter prompts; $merge does not prompt; $out does.
+  * --readonly is a client-side guard and does not replace server-side read-only users.
 
 Interactive help:
   help() / help("<topic>")     Show overview or topic help
