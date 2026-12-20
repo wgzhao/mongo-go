@@ -306,12 +306,13 @@ func TestWatchHelpAndDocs(t *testing.T) {
 	if _, err := eng.Eval(`help("shell")`); err != nil {
 		t.Fatalf(`help("shell"): %v`, err)
 	}
+	flat := strings.Join(strings.Fields(out.String()), " ")
 	for _, want := range []string{
 		`\watch [interval] [count]`, "default 2", "decimals", "count is a positive integer",
 		`\watch 只重放只读查询`, "explicit count", `\out`, "PAGER", "pager", "[watch]", "JSON",
 		"Ctrl-C", "\\limit", "\\timing",
 	} {
-		if !strings.Contains(out.String(), want) {
+		if !strings.Contains(flat, want) {
 			t.Fatalf("help(\"shell\") missing %q", want)
 		}
 	}

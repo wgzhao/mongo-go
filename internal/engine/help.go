@@ -181,6 +181,8 @@ func unquoteHelpTopic(s string) (string, bool) {
 	return "", false
 }
 
+const helpWrapWidth = 80
+
 func (e *Engine) printHelpTopic(topic string) error {
 	t := strings.ToLower(strings.TrimSpace(topic))
 	if t == "" {
@@ -191,9 +193,124 @@ func (e *Engine) printHelpTopic(topic string) error {
 	if !ok {
 		return fmt.Errorf("unknown help topic %q\nAvailable topics: %s", topic, strings.Join(sortedHelpTopics(), ", "))
 	}
-	fmt.Fprintf(e.baseOut, "Help: %s\n%s\n\nExamples:\n", t, entry.summary)
+	fmt.Fprintf(e.baseOut, "Help: %s\n%s\n\nExamples:\n", t, wrapHelpText(entry.summary, helpWrapWidth))
 	for _, ex := range entry.examples {
 		fmt.Fprintf(e.baseOut, "  %s\n", ex)
 	}
 	return nil
+}
+
+// wrapHelpText wraps prose lines to at most width terminal columns while
+// preserving explicit newlines, blank lines, and leading indentation.
+// Aligned two-column command lines wrap continuation lines under the
+// description column when it fits cleanly.
+func wrapHelpText(s string, width int) string {
+	if width <= 0 {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "" || helpDisplayWidth(line) <= width {
+			out = append(out, line)
+			continue
+		}
+		out = append(out, wrapHelpLine(line, width)...)
+	}
+	return strings.Join(out, "\n")
+}
+
+func wrapHelpLine(line string, width int) []string {
+	trimmed := strings.TrimLeft(line, " ")
+	leading := len(line) - len(trimmed)
+	prefix := strings.Repeat(" ", leading)
+	contPrefix := prefix
+
+	// Detect aligned two-column layout: "  <cmd>   <description>"
+	// Use the start column of the description as continuation indent when
+	// there is still plenty of room (>= 36 columns) for text.
+	if idx := findColumnGap(trimmed); idx > 0 {
+		descStart := leading + idx
+		if descStart <= 32 && width-descStart >= 36 {
+			contPrefix = strings.Repeat(" ", descStart)
+			head := prefix + strings.TrimRight(trimmed[:idx], " ")
+			gap := strings.Repeat(" ", descStart-helpDisplayWidth(head))
+			body := trimmed[idx:]
+			return wrapWords(head+gap, contPrefix, body, width)
+		}
+	}
+
+	return wrapWords(prefix, contPrefix, trimmed, width)
+}
+
+func findColumnGap(s string) int {
+	// Look for 2+ consecutive spaces separating a command token/signature from
+	// its description, ignoring leading spaces already stripped.
+	run := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' {
+			run++
+		} else {
+			if run >= 2 && i > run {
+				return i
+			}
+			run = 0
+		}
+	}
+	return -1
+}
+
+func wrapWords(firstPrefix, contPrefix, text string, width int) []string {
+	words := strings.Fields(text)
+	if len(words) == 0 {
+		return []string{strings.TrimRight(firstPrefix, " ")}
+	}
+	var lines []string
+	cur := firstPrefix
+	curW := helpDisplayWidth(cur)
+	hasWord := false
+
+	for _, w := range words {
+		ww := helpDisplayWidth(w)
+		if !hasWord {
+			cur += w
+			curW += ww
+			hasWord = true
+			continue
+		}
+		if curW+1+ww <= width {
+			cur += " " + w
+			curW += 1 + ww
+			continue
+		}
+		lines = append(lines, cur)
+		cur = contPrefix + w
+		curW = helpDisplayWidth(cur)
+	}
+	lines = append(lines, cur)
+	return lines
+}
+
+func helpDisplayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		if isHelpWideRune(r) {
+			w += 2
+		} else {
+			w++
+		}
+	}
+	return w
+}
+
+func isHelpWideRune(r rune) bool {
+	return (r >= 0x1100 && r <= 0x115F) ||
+		(r >= 0x2E80 && r <= 0xA4CF) ||
+		(r >= 0xAC00 && r <= 0xD7A3) ||
+		(r >= 0xF900 && r <= 0xFAFF) ||
+		(r >= 0xFE10 && r <= 0xFE19) ||
+		(r >= 0xFE30 && r <= 0xFE6F) ||
+		(r >= 0xFF00 && r <= 0xFF60) ||
+		(r >= 0xFFE0 && r <= 0xFFE6) ||
+		(r >= 0x20000 && r <= 0x3FFFD)
 }

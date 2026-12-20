@@ -19,13 +19,14 @@ func TestREPLCompletionHelpAndDocumentation(t *testing.T) {
 			t.Fatalf("Eval(%q): %v", expr, err)
 		}
 		got := out.String()
+		flat := strings.Join(strings.Fields(got), " ")
 		for _, want := range []string{
 			"Tab completion", "\\connect", "\\watch", "\\history", "\\pset", "\\format", "\\out",
 			"\\limit", "\\timing", "\\?", "200ms", "30s", "listIndexes", "--readonly",
 			"20 documents", "maxTimeMS", "system.*", "never cached", "no queries at all",
 			"outer-shell", "mongo-go completion", "50", "common prefix",
 		} {
-			if !strings.Contains(got, want) {
+			if !strings.Contains(flat, want) {
 				t.Fatalf("%s output missing %q", expr, want)
 			}
 		}

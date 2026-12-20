@@ -377,7 +377,7 @@ func (e *Engine) handleSQLMetaCommand(args []string) error {
 }
 
 func (e *Engine) printHelp() {
-	fmt.Fprint(e.baseOut, `Shell Help:
+	fmt.Fprint(e.baseOut, wrapHelpText(`Shell Help:
   show dbs / show databases    Show database names and sizes
   use <db>                     Switch current database
   show collections / tables    Show collections in current database
@@ -549,7 +549,7 @@ Topic Help:
   \hints                      Show the first-run "Next steps" guide again
   --no-history                 Disable REPL history loading and saving (also MONGO_GO_HISTORY path)
   \? [topic]                   Alias for help / help("<topic>")
-`)
+`, helpWrapWidth))
 }
 
 func humanBytes(b int64) string {

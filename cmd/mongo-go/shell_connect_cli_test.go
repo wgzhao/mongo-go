@@ -608,11 +608,12 @@ func TestShellConnectHelpAndDocumentation(t *testing.T) {
 			t.Fatalf("Eval(%q): %v", expr, err)
 		}
 		got := out.String()
+		flat := strings.Join(strings.Fields(got), " ")
 		for _, want := range []string{
 			"init", "banner", "previous-query", `\out`, "history", "readonly",
 			"dry-run", "last successful", "final connection",
 		} {
-			if !strings.Contains(got, want) {
+			if !strings.Contains(flat, want) {
 				t.Fatalf("%s output missing %q", expr, want)
 			}
 		}

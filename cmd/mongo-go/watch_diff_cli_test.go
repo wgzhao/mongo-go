@@ -95,12 +95,13 @@ func TestWatchDiffHelpAndDocsCoverage(t *testing.T) {
 			t.Fatalf("Eval(%q): %v", expr, err)
 		}
 		got := out.String()
+		flat := strings.Join(strings.Fields(got), " ")
 		for _, want := range []string{
 			"--diff", "--no-diff", "--diff-only", "auto", "table", "vertical",
 			"Added X, Changed Y, Removed Z", "No changes.", "diff disabled: result too large",
 			"10,000", "mutually exclusive",
 		} {
-			if !strings.Contains(got, want) {
+			if !strings.Contains(flat, want) {
 				t.Fatalf("%s output missing %q", expr, want)
 			}
 		}
