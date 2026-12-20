@@ -8,8 +8,6 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/ergochat/readline"
 
@@ -17,375 +15,6 @@ import (
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/engine"
 )
-
-type completionProvider interface {
-	DatabaseNames() []string
-	CollectionNames() []string
-}
-
-type completer struct {
-	provider completionProvider
-}
-
-var (
-	topCommands = []string{
-		"show dbs", "show databases", "show collections", "show tables", "show indexes from ",
-		"show users", "show roles", "show profile", "show log",
-		"use ", "help", "it", "cls", "exit", "quit",
-		"\\format table", "\\format json", "\\format csv", "\\format tsv", "\\format markdown", "\\format vertical",
-		"\\limit ", "\\timing", "\\out ", "\\pset ", "\\pset pager ", "\\sql", "\\d ", "\\watch ", "\\connect ", "\\?",
-		"db.", "rs.", "sh.",
-	}
-	sqlTopCommands = []string{
-		"SELECT ", "WITH ", "INSERT INTO ", "UPDATE ", "DELETE FROM ", "EXPLAIN ",
-	}
-	inspectTopCommands = []string{
-		"DESCRIBE ", "DESC ",
-	}
-	showTargets = []string{
-		"dbs", "databases", "collections", "tables", "indexes", "users", "roles", "profile", "log",
-	}
-	formatTargets     = []string{"table", "json", "csv", "tsv", "markdown", "md", "vertical", "v"}
-	timingTargets     = []string{"on", "off"}
-	limitTargets      = []string{"off", "0", "100", "1000"}
-	psetPagerTargets  = []string{"on", "off", "always", "default"}
-	sqlClauseKeywords = []string{
-		"FROM ", "WHERE ", "GROUP BY ", "ORDER BY ", "HAVING ", "LIMIT ", "OFFSET ",
-		"INNER JOIN ", "LEFT JOIN ", "LEFT OUTER JOIN ", "CROSS JOIN ", "JOIN ", "ON ",
-		"UNNEST(", "WITH ORDINALITY", "WITH OFFSET",
-		"CONFLICT (", "DO NOTHING", "DO UPDATE SET ", "CASE WHEN ",
-		"SET ", "VALUES (", "DISTINCT ", "AND ", "OR ", "NOT ",
-		"IN (", "BETWEEN ", "LIKE ", "ILIKE ", "IS NULL", "IS NOT NULL", "ASC", "DESC", "AS ",
-	}
-	sqlContextStarters = map[string]bool{
-		"SELECT": true, "WITH": true, "INSERT": true, "UPDATE": true, "DELETE": true, "EXPLAIN": true,
-		// Multi-line SQL continuation starters
-		"FROM": true, "WHERE": true, "JOIN": true, "INNER": true, "LEFT": true,
-		"OUTER": true, "CROSS": true, "UNNEST": true, "GROUP": true, "ORDER": true, "HAVING": true,
-		"LIMIT": true, "OFFSET": true, "SET": true, "VALUES": true, "ON": true, "AND": true, "OR": true,
-	}
-	dbMethods = []string{
-		"getName()", "getMongo()", "getSiblingDB(", "getCollection(", "getCollectionNames()",
-		"getCollectionInfos()", "createCollection(", "createView(", "dropDatabase()",
-		"runCommand(", "adminCommand(", "stats()", "version()",
-		"serverStatus()", "hostInfo()", "hello()", "currentOp()", "killOp()",
-		"getProfilingStatus()", "setProfilingLevel(", "getUsers()", "createUser(", "dropUser(",
-	}
-	rsMethods    = []string{"status()", "conf()", "hello()", "isMaster()"}
-	shMethods    = []string{"status()", "getBalancerState()", "isBalancerRunning()"}
-	ejsonMethods = []string{"stringify(", "parse("}
-	collMethods  = []string{
-		"find(", "findOne(", "insertOne(", "insertMany(", "insert(", "save(",
-		"updateOne(", "updateMany(", "update(", "replaceOne(",
-		"deleteOne(", "deleteMany(", "remove(", "bulkWrite(",
-		"initializeOrderedBulkOp(", "initializeUnorderedBulkOp(",
-		"findOneAndUpdate(", "findOneAndReplace(", "findOneAndDelete(",
-		"countDocuments(", "count(", "estimatedDocumentCount()", "distinct(", "aggregate(", "mapReduce(",
-		"createIndex(", "createIndexes(", "getIndexes()", "dropIndex(", "dropIndexes()",
-		"drop()", "stats()", "dataSize()", "storageSize()", "totalIndexSize()",
-		"totalSize()", "isCapped()", "validate()", "renameCollection(",
-	}
-)
-
-func (c *completer) Do(line []rune, pos int) ([][]rune, int) {
-	if pos > len(line) {
-		pos = len(line)
-	}
-	prefix := currentStatementPrefix(string(line[:pos]))
-	trimmedLeft := strings.TrimLeftFunc(prefix, unicode.IsSpace)
-
-	// Case-insensitive "use <db>"
-	if rest, ok := trimKeywordPrefix(trimmedLeft, "use"); ok {
-		return matchCandidates(c.provider.DatabaseNames(), rest, false)
-	}
-
-	// Case-insensitive "show <target>" (including "show indexes [from|on] <coll>")
-	if rest, ok := trimKeywordPrefix(trimmedLeft, "show"); ok {
-		if results, length, handled := c.completeShowIndexes(rest); handled {
-			return results, length
-		}
-		return matchCandidates(showTargets, rest, true)
-	}
-
-	// Case-insensitive "DESCRIBE <coll> [LIMIT n]", "DESC <coll> [LIMIT n]", "\d <coll> [n]"
-	if results, length, handled := c.completeDescribe(trimmedLeft); handled {
-		return results, length
-	}
-
-	// Case-insensitive "\format <mode>"
-	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\format"); ok {
-		return matchCandidates(formatTargets, rest, true)
-	}
-
-	// Case-insensitive "\timing <on|off>"
-	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\timing"); ok {
-		return matchCandidates(timingTargets, rest, true)
-	}
-
-	// Case-insensitive "\limit <N|off>"
-	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\limit"); ok {
-		return matchCandidates(limitTargets, rest, true)
-	}
-
-	// Case-insensitive "\pset pager [on|off|always|default|<command>]"
-	if rest, ok := trimKeywordPrefix(trimmedLeft, "\\pset"); ok {
-		if after, ok := trimKeywordPrefix(rest, "pager"); ok {
-			return matchCandidates(psetPagerTargets, after, true)
-		}
-		return matchCandidates([]string{"pager "}, rest, true)
-	}
-
-	switch {
-	case strings.HasPrefix(trimmedLeft, "db.getMongo()."):
-		return matchCandidates([]string{"getDB(", "getDBNames()", "toString()"}, strings.TrimPrefix(trimmedLeft, "db.getMongo()."), false)
-	case strings.HasPrefix(trimmedLeft, "ObjectId."):
-		return matchCandidates([]string{"isValid("}, strings.TrimPrefix(trimmedLeft, "ObjectId."), false)
-	case strings.HasPrefix(trimmedLeft, "EJSON."):
-		return matchCandidates(ejsonMethods, strings.TrimPrefix(trimmedLeft, "EJSON."), false)
-	case strings.HasPrefix(trimmedLeft, "rs."):
-		return matchCandidates(rsMethods, strings.TrimPrefix(trimmedLeft, "rs."), false)
-	case strings.HasPrefix(trimmedLeft, "sh."):
-		return matchCandidates(shMethods, strings.TrimPrefix(trimmedLeft, "sh."), false)
-	case strings.HasPrefix(trimmedLeft, "db."):
-		rest := strings.TrimPrefix(trimmedLeft, "db.")
-		if idx := strings.LastIndex(rest, "."); idx >= 0 {
-			return matchCandidates(collMethods, rest[idx+1:], false)
-		}
-		candidates := append(append([]string{}, dbMethods...), c.provider.CollectionNames()...)
-		return matchCandidates(candidates, rest, false)
-	}
-
-	// SQL context completion (collections after FROM/JOIN/INTO/UPDATE and SQL clauses)
-	if results, length, handled := c.completeSQL(trimmedLeft); handled {
-		return results, length
-	}
-
-	// Top-level commands: exact prefix match for shell/JS commands + case-insensitive SQL/inspect verbs
-	results, _ := matchCandidates(topCommands, trimmedLeft, false)
-	sqlResults, _ := matchCandidates(sqlTopCommands, trimmedLeft, true)
-	inspectResults, _ := matchCandidates(inspectTopCommands, trimmedLeft, true)
-	results = append(results, sqlResults...)
-	results = append(results, inspectResults...)
-	return results, len([]rune(trimmedLeft))
-}
-
-func (c *completer) completeShowIndexes(afterShow string) ([][]rune, int, bool) {
-	var rest string
-	if r, ok := trimKeywordPrefix(afterShow, "indexes"); ok {
-		rest = r
-	} else if r, ok := trimKeywordPrefix(afterShow, "index"); ok {
-		rest = r
-	} else {
-		return nil, 0, false
-	}
-
-	if collPart, ok := trimKeywordPrefix(rest, "from"); ok {
-		res, length := matchCandidates(c.provider.CollectionNames(), collPart, false)
-		return res, length, true
-	}
-	if collPart, ok := trimKeywordPrefix(rest, "on"); ok {
-		res, length := matchCandidates(c.provider.CollectionNames(), collPart, false)
-		return res, length, true
-	}
-
-	// Offer FROM / ON keywords alongside direct collection names.
-	kwRes, length := matchCandidates([]string{"FROM ", "ON "}, rest, true)
-	collRes, _ := matchCandidates(c.provider.CollectionNames(), rest, false)
-	return append(kwRes, collRes...), length, true
-}
-
-func (c *completer) completeDescribe(trimmedLeft string) ([][]rune, int, bool) {
-	var (
-		rest    string
-		matched bool
-	)
-	for _, kw := range []string{"describe", "desc", "\\d"} {
-		if r, ok := trimKeywordPrefix(trimmedLeft, kw); ok {
-			rest = r
-			matched = true
-			break
-		}
-	}
-	if !matched {
-		return nil, 0, false
-	}
-	if rest != "" {
-		r, _ := utf8.DecodeRuneInString(rest)
-		if !(r == '_' || r == '`' || r == '"' || unicode.IsLetter(r) || unicode.IsDigit(r)) {
-			return nil, 0, false
-		}
-	}
-
-	lastRune, _ := utf8.DecodeLastRuneInString(trimmedLeft)
-	endsWithSpace := unicode.IsSpace(lastRune)
-	fields := strings.Fields(rest)
-
-	// Still completing collection name (e.g. "DESC ", "DESC us", "\d o").
-	if len(fields) == 0 || (len(fields) == 1 && !endsWithSpace) {
-		curWord := ""
-		if len(fields) == 1 {
-			curWord = fields[0]
-		}
-		res, length := matchCandidates(c.provider.CollectionNames(), curWord, false)
-		return res, length, true
-	}
-
-	// After collection name + space (e.g. "DESC users ", "DESCRIBE users li"): complete LIMIT.
-	if (len(fields) == 1 && endsWithSpace) || (len(fields) == 2 && !endsWithSpace) {
-		curWord := ""
-		if len(fields) == 2 {
-			curWord = fields[1]
-		}
-		res, length := matchCandidates([]string{"LIMIT "}, curWord, true)
-		return res, length, true
-	}
-
-	return nil, 0, true
-}
-
-// currentStatementPrefix returns the substring after the last unquoted semicolon
-// so multi-statement lines (e.g. "use test; select * from us") complete the active statement.
-func currentStatementPrefix(s string) string {
-	var inSingle, inDouble, escaped bool
-	lastSemi := -1
-	for i, r := range s {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if r == '\\' && (inSingle || inDouble) {
-			escaped = true
-			continue
-		}
-		switch r {
-		case '\'':
-			if !inDouble {
-				inSingle = !inSingle
-			}
-		case '"':
-			if !inSingle {
-				inDouble = !inDouble
-			}
-		case ';':
-			if !inSingle && !inDouble {
-				lastSemi = i
-			}
-		}
-	}
-	if lastSemi >= 0 {
-		return s[lastSemi+1:]
-	}
-	return s
-}
-
-func (c *completer) completeSQL(prefix string) ([][]rune, int, bool) {
-	if prefix == "" {
-		return nil, 0, false
-	}
-
-	lastRune, _ := utf8.DecodeLastRuneInString(prefix)
-	endsWithSpace := unicode.IsSpace(lastRune)
-	fields := strings.Fields(prefix)
-	if len(fields) == 0 {
-		return nil, 0, false
-	}
-
-	firstUpper := strings.ToUpper(fields[0])
-	if !sqlContextStarters[firstUpper] {
-		return nil, 0, false
-	}
-
-	// Single incomplete token at start (e.g. "SELECT" without space yet): let top-level complete it.
-	if len(fields) == 1 && !endsWithSpace {
-		return nil, 0, false
-	}
-
-	var prevToken, curWord string
-	if endsWithSpace {
-		prevToken = fields[len(fields)-1]
-		curWord = ""
-	} else {
-		prevToken = fields[len(fields)-2]
-		curWord = fields[len(fields)-1]
-	}
-
-	switch strings.ToUpper(prevToken) {
-	case "FROM", "JOIN", "INTO", "UPDATE":
-		res, length := matchCandidates(c.provider.CollectionNames(), curWord, false)
-		return res, length, true
-	case "EXPLAIN":
-		candidates := append([]string{"ANALYZE "}, sqlTopCommands[:len(sqlTopCommands)-1]...)
-		res, length := matchCandidates(candidates, curWord, true)
-		return res, length, true
-	case "ANALYZE":
-		res, length := matchCandidates([]string{"SELECT ", "WITH "}, curWord, true)
-		return res, length, true
-	case "INSERT":
-		res, length := matchCandidates([]string{"INTO "}, curWord, true)
-		return res, length, true
-	case "DELETE":
-		res, length := matchCandidates([]string{"FROM "}, curWord, true)
-		return res, length, true
-	case "GROUP", "ORDER":
-		res, length := matchCandidates([]string{"BY "}, curWord, true)
-		return res, length, true
-	case "LEFT":
-		res, length := matchCandidates([]string{"JOIN ", "OUTER JOIN "}, curWord, true)
-		return res, length, true
-	case "INNER", "OUTER", "CROSS":
-		res, length := matchCandidates([]string{"JOIN "}, curWord, true)
-		return res, length, true
-	}
-
-	if curWord != "" {
-		res, length := matchCandidates(sqlClauseKeywords, curWord, true)
-		return res, length, true
-	}
-	return nil, 0, true
-}
-
-// trimKeywordPrefix matches "<kw><whitespace+><rest>" case-insensitively.
-func trimKeywordPrefix(s, kw string) (string, bool) {
-	if len(s) <= len(kw) {
-		return "", false
-	}
-	if !strings.EqualFold(s[:len(kw)], kw) {
-		return "", false
-	}
-	rest := s[len(kw):]
-	r, size := utf8.DecodeRuneInString(rest)
-	if size == 0 || !unicode.IsSpace(r) {
-		return "", false
-	}
-	return strings.TrimLeftFunc(rest, unicode.IsSpace), true
-}
-
-// matchCandidates returns completion suffixes for readline.AutoCompleter.
-// When caseInsensitive is true, suffixes preserve the user's lowercase style if matchPrefix is lowercase.
-func matchCandidates(candidates []string, matchPrefix string, caseInsensitive bool) ([][]rune, int) {
-	var results [][]rune
-	prefixRunes := []rune(matchPrefix)
-	lowerPrefix := strings.ToLower(matchPrefix)
-	preferLower := matchPrefix != "" && matchPrefix == lowerPrefix && matchPrefix != strings.ToUpper(matchPrefix)
-
-	for _, cand := range candidates {
-		if !caseInsensitive {
-			if strings.HasPrefix(cand, matchPrefix) {
-				results = append(results, []rune(strings.TrimPrefix(cand, matchPrefix)))
-			}
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(cand), lowerPrefix) {
-			candRunes := []rune(cand)
-			suffix := string(candRunes[len(prefixRunes):])
-			if preferLower {
-				suffix = strings.ToLower(suffix)
-			}
-			results = append(results, []rune(suffix))
-		}
-	}
-	return results, len(prefixRunes)
-}
 
 // filterInputRune maps macOS Option-key composed characters to GNU Readline
 // Meta editing commands so Option+F/B/D/H work even when Terminal.app or
@@ -454,6 +83,34 @@ type RunOptions struct {
 	IsTerminal func() bool
 	MakeRaw    func() error
 	ExitRaw    func() error
+
+	// completionProvider overrides the metadata provider used by Tab
+	// completion in tests; nil uses the engine.
+	completionProvider completionProvider
+}
+
+func replIsInteractive(opts RunOptions) bool {
+	if opts.IsTerminal != nil {
+		return opts.IsTerminal()
+	}
+	return stdioIsInteractive()
+}
+
+func stdioIsInteractive() bool {
+	charDevice := func(f *os.File) bool {
+		fi, err := f.Stat()
+		if err != nil {
+			return false
+		}
+		if fi.Mode()&os.ModeCharDevice == 0 {
+			return false
+		}
+		if devNull, err := os.Stat(os.DevNull); err == nil && os.SameFile(fi, devNull) {
+			return false
+		}
+		return true
+	}
+	return charDevice(os.Stdin) && (charDevice(os.Stdout) || charDevice(os.Stderr))
 }
 
 // Run starts the interactive REPL with default options.
@@ -495,13 +152,16 @@ func RunWithOptions(session *client.Session, eng *engine.Engine, opts RunOptions
 	var buf strings.Builder
 	var cachedHighlight atomicHighlightState
 
+	var comp completionProvider = eng
+	if opts.completionProvider != nil {
+		comp = opts.completionProvider
+	}
 	cfg := &readline.Config{
 		Prompt:                 session.Prompt(),
 		HistoryFile:            "",
 		HistoryLimit:           1000,
 		HistorySearchFold:      true,
 		DisableAutoSaveHistory: true,
-		AutoComplete:           &completer{provider: eng},
 		Undo:                   true,
 		InterruptPrompt:        "^C",
 		EOFPrompt:              "exit",
@@ -511,6 +171,12 @@ func RunWithOptions(session *client.Session, eng *engine.Engine, opts RunOptions
 	}
 	if opts.HistoryLimit > 0 {
 		cfg.HistoryLimit = opts.HistoryLimit
+	}
+	if replIsInteractive(opts) {
+		// Tab completion is enabled only in the interactive REPL prompt. Pipes,
+		// scripts, --eval, --shell init, the pager, and \watch never read from
+		// this prompt and therefore never trigger completion.
+		cfg.AutoComplete = newCompleter(comp)
 	}
 	if opts.IsTerminal != nil {
 		cfg.FuncIsTerminal = opts.IsTerminal

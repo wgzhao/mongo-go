@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	cacheTTL = 5 * time.Second
+	cacheTTL = 30 * time.Second
 
 	// DefaultInteractiveMaxRows is the default SQL SELECT row cap in interactive REPL mode.
 	DefaultInteractiveMaxRows int64 = 1000
@@ -99,6 +99,9 @@ type Engine struct {
 	connectBase *config.Options
 	connector   Connector
 	history     HistoryProvider
+
+	varsMu       sync.RWMutex
+	declaredVars map[string]struct{}
 
 	cacheMu       sync.Mutex
 	cachedDB      string
@@ -540,6 +543,7 @@ func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (exit bool,
 		err = enrichJSError(err, trimmed)
 		return false, sanitizeEngineError(err)
 	}
+	e.recordJSVariables(trimmed)
 	if e.guardSkipped {
 		// A write was skipped by --dry-run or cancelled at the REPL prompt:
 		// keep the returned {acknowledged:false,...} object available to JS,

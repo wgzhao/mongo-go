@@ -121,7 +121,7 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 		{
 			name:       "SQL clause keyword completion lowercase",
 			line:       "select * from users wh",
-			want:       []string{"ere "},
+			want:       []string{"ERE "},
 			wantLength: 2,
 		},
 		{
@@ -169,13 +169,13 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 		{
 			name:       "top-level lowercase select verb",
 			line:       "sel",
-			want:       []string{"ect "},
+			want:       []string{"ECT "},
 			wantLength: 3,
 		},
 		{
 			name:       "top-level lowercase with verb",
 			line:       "wi",
-			want:       []string{"th "},
+			want:       []string{"TH "},
 			wantLength: 2,
 		},
 		{
@@ -193,19 +193,19 @@ func TestCompleterSQLCollectionsAndKeywords(t *testing.T) {
 		{
 			name:       "UNNEST keyword completion",
 			line:       "SELECT * FROM orders, un",
-			want:       []string{"nest("},
+			want:       []string{"NEST("},
 			wantLength: 2,
 		},
 		{
 			name:       "CASE WHEN keyword completion",
 			line:       "SELECT cas",
-			want:       []string{"e when "},
+			want:       []string{"E WHEN "},
 			wantLength: 3,
 		},
 		{
 			name:       "ON CONFLICT keyword completion",
 			line:       "INSERT INTO users (_id) VALUES (1) ON con",
-			want:       []string{"flict ("},
+			want:       []string{"FLICT ("},
 			wantLength: 3,
 		},
 		{

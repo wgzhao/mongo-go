@@ -45,7 +45,7 @@
   - BSON 构造函数：`ObjectId()`（同时支持 `new ObjectId()` 与静态 `ObjectId.isValid()`）、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
   - `mongosh` 兼容辅助 API：`ObjectId.isValid(value)` 严格按 bson 语义判断且永不抛异常；`db.getMongo()` 提供 `getDB(name)` 与 `getDBNames()`；`EJSON.stringify` / `EJSON.parse` 支持 `ObjectId`、`Date`、`Decimal128`、`Long` 等驱动常用类型的 relaxed/canonical 往返。完整支持清单、不支持入口与替代写法见 [mongosh 兼容性差异说明](docs/mongosh-compat.md)。
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
-- **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo-go_history`，脱敏、权限 `0600`、保留 1000 条）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
+- **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo-go_history`，脱敏、权限 `0600`、保留 1000 条）、多行括号/引号配对续行（`... `）、元命令、SQL/JS 上下文、库名/集合名/字段名/方法名及会话变量的 Tab 自动补全（见 [REPL 内 Tab 补全](#repl-内-tab-补全交互提示符)）、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **交互式分页器（`PAGER` / `\pset pager`）**：REPL 中的长输出或宽表通过 `PAGER`（默认 `less -SR`，支持带参数如 `less -S`）或 `\pset pager on|off|always|default|<命令>` 分页展示。仅在 TTY 交互模式下默认启用；管道/重定向/脚本/`--eval`/`-f`/非交互 stdin 自动禁用；不影响 `\out` 文件导出（纯数据）；pager 启动失败或异常退出会回退直出不丢数据；用 `q` 退出 pager 后会话状态保持。
 - **实时查询监控（`\watch [interval] [count]`）**：按固定间隔重放上一条只读查询，`interval` 为秒（默认 2，支持 0.5 等小数，必须大于 0），`count` 为正整数。交互 TTY 每轮清屏并打印头部；非 TTY 不清屏、每轮输出一行头部加结果且必须显式给出 `count`。仅重放 SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`、`EXPLAIN`；写操作、DDL、`$out`/`$merge` 一律拒绝。Ctrl-C 中断返回提示符，`\format`/`\limit`/`\timing` 每轮生效，`\out` 激活期间拒绝使用。
 - **运行时切换连接（`\connect [<mongodb-uri>]`）**：使用 `\connect mongodb://...` 或 `mongodb+srv://...` 运行时切换连接/数据库（复用启动 URI 解析，URI 内认证/TLS 选项照常生效；不接受 profile/别名）。无参数打印脱敏连接摘要。新连接先 ping 校验再原子替换；失败或 Ctrl-C 保持旧连接、当前库、变量与设置不变。`\out` 激活时拒绝；成功后清空 `\watch` 上一条查询记录，旧游标/句柄调用给出明确“连接已切换/已关闭”错误；`--readonly`/`--dry-run` 等安全开关跨切换持续生效，`--nodb` 后可直接 `\connect` 接入真实连接。
@@ -460,6 +460,20 @@ mongo-go completion fish | source
 mkdir -p ~/.config/fish/completions
 mongo-go completion fish > ~/.config/fish/completions/mongo-go.fish
 ```
+
+### REPL 内 Tab 补全（交互提示符）
+
+REPL 内 Tab 补全在交互式 REPL 提示符按 `Tab` 时触发（仅在 TTY 下启用），可补全：
+
+- **元命令**：行首补全 `\connect`、`\watch`、`\history`、`\pset`、`\format`、`\out`、`\limit`、`\timing`、`\?`、`\d`、`\o`、`\sql`，以及已知参数值（`\format table/json/csv/tsv/markdown/vertical`、`\pset pager on/off/always/default`、`\history clear`、`\timing on/off`、`\limit`）。
+- **SQL 模式**：关键字大小写不敏感匹配并补全为大写（`SELECT`、`FROM`、`WHERE`、`JOIN` 等），`FROM`/`JOIN`/`INTO`/`UPDATE` 后补集合名，能确定所属集合时补字段名（含 `alias.field` 限定形式）。
+- **JS 模式**：`db.` 后补当前库集合名，`db.<集合>.` 后补方法名（`find`、`findOne`、`aggregate`、`insertOne`、`countDocuments` 等），`use ` 后补库名，`show ` 后补 `dbs`/`collections` 等目标，以及当前会话 JS 变量名。
+
+目录元数据只通过只读目录查询和有限采样获取（`listDatabases`、`listCollections`、`listIndexes`，需要字段名时最多采样 40 条文档）；补全不会为用户查询扫描文档、不会执行当前行、不会产生任何写操作（`--readonly` 下正常可用）。候选与错误信息不包含密码或 URI 凭据；`\connect` 行上的补全不会连接新服务器，也不会借用旧连接猜测新目标。
+
+元数据默认缓存 30 秒。`use` 或 `\connect` 成功会立即失效缓存并按新库/新连接重建，`\connect` 失败则保留旧缓存，切换连接后绝不会拿旧库候选去补新库。目录查询有 200ms 超时上限：超时或查询失败时静默降级为只补静态候选（元命令、关键字、方法名、变量），不会在终端刷错误；同一候选数据集的并发查询会合并为一次。
+
+唯一候选直接补全到行内；多候选时补全公共前缀并列出确定性排序的候选列表（前缀匹配优先，其次字母序；集合名保持原大小写；含空格或特殊字符的名称按当前语法加引号/转义），展示数量限制为 50 条并附带剩余数量提示。`Tab` 不执行当前行、不插入换行，空行无动作，多行续行输入不会被破坏。补全仅在交互式 REPL 提示符由 `Tab` 触发：非 TTY 输入、管道、脚本、`--eval`、`--shell` 初始化脚本、分页器和 `\watch` 运行期间均不会触发。该能力与 `mongo-go completion bash|zsh|fish` 外层 shell 补全相互独立，后者只补全启动 `mongo-go` 之前的命令行参数。
 
 ## 写保护（`WriteGuard`）
 
