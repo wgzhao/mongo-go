@@ -333,7 +333,7 @@ SELECT name, active FROM users WHERE active = true;
 
 ### 运行时切换连接（`\connect [<mongodb-uri>]`）
 
-`\connect <mongodb-uri>` 可在不退出 Shell 的情况下运行时切换连接。仅接受 `mongodb://` 与 `mongodb+srv://` URI，并复用启动时同一套 URI 解析入口（URI 中的 `authSource`、`authMechanism`、`tls`/`tlsCAFile`、`directConnection`、`readPreference`、超时等选项照常生效）。`\connect` 不支持 profile/别名；如需 profile 请在启动时使用 `--profile`。CLI 的进程级超时与 TLS 文件/放宽校验参数在 URI 未覆盖时会被继承；凭据始终来自 URI 并直接交给驱动，不经过 shell。
+`\connect <mongodb-uri>` 可在不退出 Shell 的情况下运行时切换连接。仅接受 `mongodb://` 与 `mongodb+srv://` URI，并复用启动时同一套 URI 解析入口（URI 中的 `authSource`、`authMechanism`、`tls`/`tlsCAFile`、`directConnection`、`readPreference`、超时等选项照常生效）。`\connect` 不支持 profile/别名；如需 profile 请在启动时使用 `--profile`。CLI 的进程级超时与 TLS 文件/放宽校验参数仅在 URI 未显式指定 `tls`/`ssl` 时继承；URI 显式指定 `tls`/`ssl` 时所有 TLS 选项以 URI 为准（例如 `?tls=false` 会清空继承的 CA/证书/放宽校验配置，避免被启动期参数重新强制开启 TLS）。凭据始终来自 URI 并直接交给驱动，不经过 shell。
 
 ```sql
 \connect mongodb://localhost:27017/shop

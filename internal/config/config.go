@@ -703,8 +703,9 @@ func (o *Options) NeedsPassword() bool {
 // URIs are accepted; profiles/aliases and bare host/db forms are rejected.
 // Unless the URI names a database, the default database is "test" (never the
 // previous session's database). Process-level connection preferences from base
-// (timeouts and TLS flags not explicitly overridden by the URI) are inherited,
-// while credentials and connection identity come exclusively from the URI.
+// (timeouts and TLS flags) are inherited only when the URI does not explicitly
+// specify tls/ssl; an explicit URI tls/ssl setting is authoritative for all TLS
+// helper fields. Credentials and connection identity come exclusively from the URI.
 func ParseConnectURI(raw string, base *Options) (*Options, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -736,20 +737,30 @@ func ParseConnectURI(raw string, base *Options) (*Options, error) {
 		u, uerr := url.Parse(trimmed)
 		if uerr == nil {
 			q := u.Query()
-			if !queryHasKeyFold(q, "tls") && !queryHasKeyFold(q, "ssl") {
+			if queryHasKeyFold(q, "tls") || queryHasKeyFold(q, "ssl") {
+				// An explicit URI tls/ssl switch is authoritative for all TLS
+				// settings: clear inherited CLI TLS helpers so a residual
+				// tlsCAFile/cert/allow-invalid flag cannot force TLS back on
+				// (for example ?tls=false overriding --tls --tlsCAFile).
+				opts.TLS = false
+				opts.TLSCAFile = ""
+				opts.TLSCertKeyFile = ""
+				opts.TLSAllowInvalidCerts = false
+				opts.TLSAllowInvalidHostnames = false
+			} else {
 				opts.TLS = base.TLS
-			}
-			if !queryHasKeyFold(q, "tlsCAFile") {
-				opts.TLSCAFile = base.TLSCAFile
-			}
-			if !queryHasKeyFold(q, "tlsCertificateKeyFile") {
-				opts.TLSCertKeyFile = base.TLSCertKeyFile
-			}
-			if !queryHasKeyFold(q, "tlsAllowInvalidCertificates") {
-				opts.TLSAllowInvalidCerts = base.TLSAllowInvalidCerts
-			}
-			if !queryHasKeyFold(q, "tlsAllowInvalidHostnames") {
-				opts.TLSAllowInvalidHostnames = base.TLSAllowInvalidHostnames
+				if !queryHasKeyFold(q, "tlsCAFile") {
+					opts.TLSCAFile = base.TLSCAFile
+				}
+				if !queryHasKeyFold(q, "tlsCertificateKeyFile") {
+					opts.TLSCertKeyFile = base.TLSCertKeyFile
+				}
+				if !queryHasKeyFold(q, "tlsAllowInvalidCertificates") {
+					opts.TLSAllowInvalidCerts = base.TLSAllowInvalidCerts
+				}
+				if !queryHasKeyFold(q, "tlsAllowInvalidHostnames") {
+					opts.TLSAllowInvalidHostnames = base.TLSAllowInvalidHostnames
+				}
 			}
 		}
 	}

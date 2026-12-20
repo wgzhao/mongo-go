@@ -187,6 +187,32 @@ func TestBuildClientOptionsTLSFlagPreservation(t *testing.T) {
 	})
 }
 
+func TestBuildClientOptionsConnectURIExplicitTLSFalseOverridesBaseTLS(t *testing.T) {
+	base := &config.Options{
+		TLS:                      true,
+		TLSCAFile:                "/tmp/base-ca-does-not-exist.pem",
+		TLSCertKeyFile:           "/tmp/base-client-does-not-exist.pem",
+		TLSAllowInvalidCerts:     true,
+		TLSAllowInvalidHostnames: true,
+	}
+	for _, uri := range []string{
+		"mongodb://plainhost:27017/app?tls=false",
+		"mongodb://plainhost:27017/app?ssl=false",
+	} {
+		opts, err := config.ParseConnectURI(uri, base)
+		if err != nil {
+			t.Fatalf("ParseConnectURI(%q): %v", uri, err)
+		}
+		clientOpts, err := buildClientOptions(opts)
+		if err != nil {
+			t.Fatalf("buildClientOptions(%q): %v", uri, err)
+		}
+		if clientOpts.TLSConfig != nil {
+			t.Fatalf("buildClientOptions(%q) unexpectedly enabled TLS: %+v", uri, clientOpts.TLSConfig)
+		}
+	}
+}
+
 func TestSessionNestedOpContextAndTimeout(t *testing.T) {
 	s := &Session{timeout: 5 * time.Second}
 

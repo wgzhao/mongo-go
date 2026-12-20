@@ -79,38 +79,60 @@ func TestParseConnectURIReusesStartupParsing(t *testing.T) {
 			Username:                 "olduser",
 			Password:                 "oldsecret",
 		}
-		opts, err := ParseConnectURI("mongodb://newhost:27017/newdb?tls=false", base)
+
+		// Explicit URI tls=false overrides all startup TLS settings, including
+		// CA/cert/allow-invalid helper fields (they must not force TLS on).
+		for _, uri := range []string{
+			"mongodb://newhost:27017/newdb?tls=false",
+			"mongodb://newhost:27017/newdb?ssl=false",
+			"mongodb://newhost:27017/newdb?tls=true",
+		} {
+			opts, err := ParseConnectURI(uri, base)
+			if err != nil {
+				t.Fatalf("ParseConnectURI(%q): %v", uri, err)
+			}
+			if opts.TLS || opts.TLSCAFile != "" || opts.TLSCertKeyFile != "" ||
+				opts.TLSAllowInvalidCerts || opts.TLSAllowInvalidHostnames {
+				t.Fatalf("explicit URI tls/ssl must clear inherited TLS config for %q: %+v", uri, opts)
+			}
+			if opts.Timeout != base.Timeout || opts.ConnTimeout != base.ConnTimeout || opts.SlowQuery != base.SlowQuery {
+				t.Fatalf("timeouts not inherited for %q: %+v", uri, opts)
+			}
+			if opts.Database != "newdb" || opts.Username != "" || opts.Password != "" {
+				t.Fatalf("connection identity leaked from base for %q: db=%q user=%q pass=%q", uri, opts.Database, opts.Username, opts.Password)
+			}
+		}
+
+		// Explicit URI allow-invalid flag is also overridden by ?tls=false.
+		allowBase := &Options{TLS: true, TLSAllowInvalidCerts: true, TLSAllowInvalidHostnames: true}
+		opts, err := ParseConnectURI("mongodb://newhost:27017/db?tls=false", allowBase)
 		if err != nil {
-			t.Fatalf("ParseConnectURI: %v", err)
+			t.Fatalf("ParseConnectURI allow-invalid override: %v", err)
 		}
-		if opts.Timeout != base.Timeout || opts.ConnTimeout != base.ConnTimeout || opts.SlowQuery != base.SlowQuery {
-			t.Fatalf("timeouts not inherited: %+v", opts)
+		if opts.TLS || opts.TLSAllowInvalidCerts || opts.TLSAllowInvalidHostnames {
+			t.Fatalf("URI ?tls=false must disable inherited allow-invalid flags: %+v", opts)
 		}
-		if opts.TLS {
-			t.Fatal("URI tls=false must override base --tls")
+
+		// Without an explicit URI tls/ssl switch, startup TLS configuration
+		// continues to be inherited.
+		opts, err = ParseConnectURI("mongodb://newhost:27017/other", base)
+		if err != nil {
+			t.Fatalf("ParseConnectURI inherit: %v", err)
 		}
-		if opts.TLSCAFile != base.TLSCAFile || opts.TLSCertKeyFile != base.TLSCertKeyFile ||
+		if !opts.TLS || opts.TLSCAFile != base.TLSCAFile || opts.TLSCertKeyFile != base.TLSCertKeyFile ||
 			!opts.TLSAllowInvalidCerts || !opts.TLSAllowInvalidHostnames {
-			t.Fatalf("TLS file/allow flags not inherited: %+v", opts)
-		}
-		if opts.Database != "newdb" || opts.Username != "" || opts.Password != "" {
-			t.Fatalf("connection identity leaked from base: db=%q user=%q pass=%q", opts.Database, opts.Username, opts.Password)
+			t.Fatalf("startup TLS config should be inherited when URI has no tls/ssl key: %+v", opts)
 		}
 
-		opts, err = ParseConnectURI("mongodb://newhost:27017/other?tls=true", base)
-		if err != nil {
-			t.Fatalf("ParseConnectURI: %v", err)
-		}
-		if opts.TLSCAFile != base.TLSCAFile || !strings.Contains(opts.URI, "tls=true") {
-			t.Fatalf("URI tls=true should be kept and TLS file defaults inherited: %+v", opts)
-		}
-
+		// A URI TLS file parameter without a tls/ssl switch overrides only that
+		// file and keeps the other inherited TLS defaults.
 		opts, err = ParseConnectURI("mongodb://newhost:27017/other?tlsCAFile=/tmp/uri-ca.pem", base)
 		if err != nil {
-			t.Fatalf("ParseConnectURI: %v", err)
+			t.Fatalf("ParseConnectURI tlsCAFile override: %v", err)
 		}
-		if opts.TLSCAFile != "" {
-			t.Fatalf("base tlsCAFile must not override URI tlsCAFile: %q", opts.TLSCAFile)
+		if opts.TLSCAFile != "" || !opts.TLS || opts.TLSCertKeyFile != base.TLSCertKeyFile ||
+			!opts.TLSAllowInvalidCerts || !opts.TLSAllowInvalidHostnames {
+			t.Fatalf("URI tlsCAFile should override only the CA file: %+v", opts)
 		}
 	})
 }

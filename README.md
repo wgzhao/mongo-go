@@ -344,7 +344,7 @@ SELECT name, active FROM users WHERE active = true;
 
 ### Runtime Connection Switching (`\connect [<mongodb-uri>]`)
 
-`\connect <mongodb-uri>` switches the active connection at runtime without leaving the shell. Only `mongodb://` and `mongodb+srv://` URIs are accepted, and they are parsed through the same startup URI entry (so URI options such as `authSource`, `authMechanism`, `tls`/`tlsCAFile`, `directConnection`, `readPreference`, and timeouts work as usual). Connection profiles/aliases are not accepted by `\connect`; start with `--profile` instead. Process-level timeouts and TLS file/allow flags from the CLI are inherited when the URI does not override them, while credentials always come from the URI (passed directly to the driver, never through a shell).
+`\connect <mongodb-uri>` switches the active connection at runtime without leaving the shell. Only `mongodb://` and `mongodb+srv://` URIs are accepted, and they are parsed through the same startup URI entry (so URI options such as `authSource`, `authMechanism`, `tls`/`tlsCAFile`, `directConnection`, `readPreference`, and timeouts work as usual). Connection profiles/aliases are not accepted by `\connect`; start with `--profile` instead. Process-level timeouts and TLS file/allow flags from the CLI are inherited when the URI has no explicit `tls`/`ssl` switch; an explicit URI `tls`/`ssl` setting is authoritative for all TLS options (for example `?tls=false` clears inherited CA/certificate/allow-invalid settings so TLS is not forced back on). Credentials always come from the URI (passed directly to the driver, never through a shell).
 
 ```sql
 \connect mongodb://localhost:27017/shop
