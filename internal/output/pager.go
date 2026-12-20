@@ -2,6 +2,8 @@ package output
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -29,6 +31,10 @@ const (
 // pager behavior can be verified without a real terminal or external process.
 type PagerRunner func(command string, data []byte, stdout, stderr io.Writer) error
 
+// PagerContextRunner is the context-aware variant of PagerRunner used by
+// commands (such as \watch) that must stop the pager when interrupted.
+type PagerContextRunner func(ctx context.Context, command string, data []byte, stdout, stderr io.Writer) error
+
 // EnvLookup matches os.LookupEnv so tests can inject PAGER/LINES/COLUMNS.
 type EnvLookup func(key string) (string, bool)
 
@@ -48,7 +54,9 @@ type Pager struct {
 	height int
 	width  int
 
-	runner PagerRunner
+	runner    PagerRunner
+	runnerSet bool
+	ctxRunner PagerContextRunner
 }
 
 // NewPager constructs a Pager honoring PAGER, LINES, and COLUMNS.
@@ -68,6 +76,7 @@ func NewPager(lookupEnv EnvLookup, isTTY bool) *Pager {
 		height:     DefaultPagerHeight,
 		width:      DefaultPagerWidth,
 		runner:     defaultPagerRunner,
+		ctxRunner:  defaultPagerRunnerContext,
 	}
 	if val, ok := lookupEnv("PAGER"); ok {
 		trimmed := strings.TrimSpace(val)
@@ -112,6 +121,14 @@ func (p *Pager) SetSize(height, width int) {
 func (p *Pager) SetRunner(r PagerRunner) {
 	if r != nil {
 		p.runner = r
+		p.runnerSet = true
+	}
+}
+
+// SetContextRunner overrides the context-aware pager runner (used by tests).
+func (p *Pager) SetContextRunner(r PagerContextRunner) {
+	if r != nil {
+		p.ctxRunner = r
 	}
 }
 
@@ -251,6 +268,43 @@ func (p *Pager) Page(data []byte, stdout, stderr io.Writer) error {
 	return nil
 }
 
+// PageContext is Page with cancellation support. When ctx is cancelled while
+// the pager is running, the pager process is stopped and no direct-output
+// fallback is performed (so Ctrl-C does not dump buffered rows).
+func (p *Pager) PageContext(ctx context.Context, data []byte, stdout, stderr io.Writer) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !p.ShouldPage(data) {
+		return writeAll(stdout, data)
+	}
+	var err error
+	switch {
+	case p.runnerSet:
+		err = p.runner(p.command, data, stdout, stderr)
+	case p.ctxRunner != nil:
+		err = p.ctxRunner(ctx, p.command, data, stdout, stderr)
+	default:
+		err = p.runner(p.command, data, stdout, stderr)
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
+		return writeAll(stdout, data)
+	}
+	return nil
+}
+
 func writeAll(w io.Writer, data []byte) error {
 	for len(data) > 0 {
 		n, err := w.Write(data)
@@ -351,6 +405,36 @@ func defaultPagerRunner(command string, data []byte, stdout, stderr io.Writer) e
 		return waitErr
 	}
 	// Exit 0 with an early close (e.g. user pressed q) is success.
+	_ = writeErr
+	return nil
+}
+
+func defaultPagerRunnerContext(ctx context.Context, command string, data []byte, stdout, stderr io.Writer) error {
+	parts, err := SplitPagerCommand(command)
+	if err != nil {
+		return err
+	}
+	if len(parts) == 0 {
+		return fmt.Errorf("empty pager command")
+	}
+	cmd := exec.CommandContext(ctx, parts[0], parts[1:]...)
+	cmd.Stdout = stdout
+	if stderr != nil {
+		cmd.Stderr = stderr
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	writeErr := writeAll(stdin, data)
+	_ = stdin.Close()
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		return waitErr
+	}
 	_ = writeErr
 	return nil
 }

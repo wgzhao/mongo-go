@@ -47,6 +47,7 @@
   - 完整的集合 CRUD、聚合管道、批量写入、索引管理，以及副本集（`rs.*`）和分片集群（`sh.*`）常用命令。
 - **现代化交互式 REPL**：基于 `github.com/ergochat/readline` 实现 JS/SQL/Shell 实时输入语法高亮、命令历史持久化（`~/.mongo_go_history`）、多行括号/引号配对续行（`... `）、命令/库名/集合名/方法 Tab 自动补全、`Ctrl+C` 仅取消当前执行中的查询，以及 `rs0 [primary] test>` / `[mongos] test>` 风格提示符。
 - **交互式分页器（`PAGER` / `\pset pager`）**：REPL 中的长输出或宽表通过 `PAGER`（默认 `less -SR`，支持带参数如 `less -S`）或 `\pset pager on|off|always|default|<命令>` 分页展示。仅在 TTY 交互模式下默认启用；管道/重定向/脚本/`--eval`/`-f`/非交互 stdin 自动禁用；不影响 `\out` 文件导出（纯数据）；pager 启动失败或异常退出会回退直出不丢数据；用 `q` 退出 pager 后会话状态保持。
+- **实时查询监控（`\watch [interval] [count]`）**：按固定间隔重放上一条只读查询，`interval` 为秒（默认 2，支持 0.5 等小数，必须大于 0），`count` 为正整数。交互 TTY 每轮清屏并打印头部；非 TTY 不清屏、每轮输出一行头部加结果且必须显式给出 `count`。仅重放 SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`、`EXPLAIN`；写操作、DDL、`$out`/`$merge` 一律拒绝。Ctrl-C 中断返回提示符，`\format`/`\limit`/`\timing` 每轮生效，`\out` 激活期间拒绝使用。
 - **脚本、连接配置与可观测性**：支持 `--eval`、`-f` / `--file`、位置参数 `.js`/`.sql` 脚本、`--shell`（执行初始化脚本/eval 后在同一连接与上下文中进入 REPL）、标准输入管道、`load("script.js")`、`--nodb` 无连接模式、连接 Profile 管理（`--profile`）、`--connect-timeout`、`--slow-query` 慢查询告警，以及 Extended JSON 输出（`--json=relaxed` / `--json=canonical`）。
 - **统一写保护（`WriteGuard`）**：会话级唯一判定点将全部 JS/SQL/原始命令归类为只读、写入、破坏性、未知；支持 `--readonly`（拦截全部写入）、`--dry-run`（仅在 stderr 预览写入及 SQL `(matched: N)` 估算，不执行）与 `--yes` / `-y`（非交互模式确认破坏性操作）；交互式 REPL 对破坏性操作弹出确认。完整退出码 `0/1/2/3/4`。
 - **字段画像与索引查看**：`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]` 基于有界采样展示字段类型、出现率与示例（默认采样 100，范围 1-10000；估算总数显示为 `~M`，并标注 `(full scan)`、`(partial scan)` 或 `(random sample)`）；`SHOW INDEXES [FROM|ON] <coll>` 输出列类型一致的索引表。不存在的集合返回 `Collection "<db>.<coll>" not found.` 且退出码为 1。
@@ -311,6 +312,23 @@ PAGER='less -SR' mongo-go mydb
 - `\out <文件>` 导出保持纯数据：不分页、不包含分页控制字符，也不会把状态文本混入文件。所有 `\format` 格式（`table`、`json`、`csv`、`tsv`、`markdown`、`vertical`）遵循同一规则：长/宽结果才分页，短结果直接输出。
 - pager 命令不存在或异常退出时回退为直接输出，不丢数据、不崩溃。
 - 分页阈值从 `LINES` / `COLUMNS` 读取终端尺寸；未设置或无效时回退为 24 行 × 80 列。
+
+### 实时查询监控（`\watch [interval] [count]`）
+
+`\watch` 按固定间隔重放上一条只读查询，用于持续观察数据变化而无需重复输入。`interval` 单位为秒（默认 `2`，支持 `0.5` 等小数，必须大于 `0`）；`count` 为正整数。交互 TTY 下省略 `count` 会持续循环直到 Ctrl-C；而管道、重定向、脚本、`--eval`、`--shell` 初始化阶段**必须**显式给出 `count`，否则直接报错说明需要次数，避免无限循环挂住调用方。`0`、负数、非数字、`count` 为 0/负数/小数或多余参数会给出可操作错误并回到提示符（脚本/`--eval` 中非零退出）。
+
+```sql
+SELECT name, active FROM users WHERE active = true;
+\watch 0.5 5     -- 每 0.5 秒执行一次，共 5 轮后自动返回
+```
+
+- **仅重放只读查询**：上一条语句必须是成功执行的只读查询：SQL `SELECT`、`find`/`findOne`/`aggregate`/`count`（`countDocuments`、`count`、`estimatedDocumentCount`）或 `EXPLAIN`。刚启动、上一条是元命令（如 `\format`、`use`）或上一条是写操作/DDL 时明确报错、不进入循环。`INSERT`/`UPDATE`/`DELETE`、DDL 及包含 `$out`/`$merge` 的聚合管道一律拒绝，提示 `\watch 只重放只读查询`。
+- **重放查询文本本身**：每轮重新求值变量与当前库上下文；`\watch` 自身不覆盖“上一条查询”记录，因此连续输入 `\watch` 或修改间隔仍监控同一查询。
+- **时序与中断**：首轮立即执行，之后每轮在上一次执行**完成后**等待 `interval`，不会并发重叠。等待或循环期间按 Ctrl-C 立即中断并回到提示符，不退出 shell，`db`、变量、`\limit`、`\timing` 等状态保持不变。
+- **TTY 与非 TTY 输出**：交互 TTY 下每轮清屏并打印头部（间隔、UTC 时间戳、单行查询文本），避免把旧结果误当成新结果。非 TTY 不清屏，每轮输出一行相同的头部加结果；给出 `count` 时执行完自动返回。
+- **错误处理**：任意一轮查询失败都会把错误输出到 stderr 并结束循环（非 TTY 场景以非零码退出），不会继续刷错误日志。
+- **格式与限制**：`\format`（`table`/`json`/`csv`/`tsv`/`markdown`/`vertical`）、`\limit`、`\timing` 每轮生效。`\format json` 模式下每轮结果前都有独立的一行 `[watch] ...` 头部，多轮输出由该头部行分隔，**不会**合并为一个 JSON 数组。
+- **`\out` 与分页器**：`\out` 激活期间拒绝 `\watch`，请先用 `\out` 关闭导出。TTY 下每轮按当前 `PAGER`/`\pset pager` 设置分页：在分页器里按 `q` 只跳过本轮显示、循环继续；Ctrl-C 退出循环。非 TTY 照既有规则禁用分页，`\pset pager off` 时直接输出。
 
 ## 常用命令行参数
 

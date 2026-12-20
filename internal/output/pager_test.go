@@ -2,6 +2,7 @@ package output
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"strings"
@@ -275,4 +276,22 @@ func TestPagerDefaultRunnerSplitsArgsAndFallsBack(t *testing.T) {
 			t.Fatalf("fallback output = %q, want %q", out.String(), data)
 		}
 	})
+}
+
+func TestPagerPageContextCancellationDoesNotDumpOutput(t *testing.T) {
+	p := NewPager(envLookup(map[string]string{"PAGER": "less -S"}), true)
+	p.SetSize(1, 10)
+	ctx, cancel := context.WithCancel(context.Background())
+	p.SetContextRunner(func(runCtx context.Context, command string, data []byte, stdout, stderr io.Writer) error {
+		cancel()
+		return runCtx.Err()
+	})
+	data := []byte("row1\nrow2\nrow3\n")
+	var out bytes.Buffer
+	if err := p.PageContext(ctx, data, &out, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("PageContext error = %v, want context.Canceled", err)
+	}
+	if out.Len() != 0 {
+		t.Fatalf("cancelled pager must not fall back to direct output, got %q", out.String())
+	}
 }

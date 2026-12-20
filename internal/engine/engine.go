@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"os"
@@ -61,6 +62,18 @@ type Engine struct {
 
 	pager     *output.Pager
 	evalDepth int
+
+	// \watch state: the last successfully executed read-only query, whether
+	// the last statement was an unsafe write/DDL, and per-iteration loop state.
+	lastQuery             string
+	lastQueryState        watchRecordState
+	queryProbe            *queryProbe
+	watchReplaying        bool
+	watchMu               sync.Mutex
+	watchCancel           func()
+	watchNow              func() time.Time
+	watchWait             func(context.Context, time.Duration) bool
+	watchRunQueryOverride func(context.Context, string) (bool, error)
 
 	// Session-level write safety (WriteGuard). Policy is attached to the
 	// Engine, not to a single connection, so it persists across db switches
@@ -356,6 +369,13 @@ func (e *Engine) EvalAt(input string, baseLine, baseCol int) (bool, error) {
 		return e.evalAtInner(input, baseLine, baseCol)
 	}
 	e.evalDepth++
+	if containsWatchInvocation(input) {
+		// \watch pages each iteration independently; an outer capture would
+		// merge all rounds into a single pager invocation.
+		exit, err := e.evalAtInner(input, baseLine, baseCol)
+		e.evalDepth--
+		return exit, err
+	}
 	scope := e.beginPagerCapture()
 	exit, err := e.evalAtInner(input, baseLine, baseCol)
 	e.evalDepth--
@@ -422,9 +442,45 @@ func (e *Engine) evalSingle(trimmed string) (bool, error) {
 	return e.evalSingleAt(strings.TrimSpace(trimmed), 1, 1)
 }
 
-func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (bool, error) {
+func (e *Engine) evalSingleAt(trimmed string, baseLine, baseCol int) (exit bool, retErr error) {
 	if trimmed == "" {
 		return false, nil
+	}
+
+	watchCmd := isWatchStatement(trimmed)
+	if !e.watchReplaying && !watchCmd {
+		candidate := isReadOnlyQueryText(trimmed)
+		nonReadOnly := !candidate && isKnownNonReadOnlyStatement(trimmed)
+		var probe *queryProbe
+		if candidate {
+			probe = &queryProbe{}
+			e.queryProbe = probe
+		}
+		defer func() {
+			if e.queryProbe == probe {
+				e.queryProbe = nil
+			}
+			if e.watchReplaying || watchCmd {
+				return
+			}
+			switch {
+			case probe != nil && probe.wrote:
+				e.lastQuery = ""
+				e.lastQueryState = watchRecordNonReadOnly
+			case candidate && (retErr != nil || exit):
+				e.lastQuery = ""
+				e.lastQueryState = watchRecordNone
+			case candidate:
+				e.lastQuery = trimmed
+				e.lastQueryState = watchRecordReadOnly
+			case nonReadOnly:
+				e.lastQuery = ""
+				e.lastQueryState = watchRecordNonReadOnly
+			default:
+				e.lastQuery = ""
+				e.lastQueryState = watchRecordNone
+			}
+		}()
 	}
 
 	shouldMeasure := (e.timing || e.slowThreshold > 0) && !isTimingSkippedCommand(trimmed)
