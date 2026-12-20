@@ -58,7 +58,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
 
 ### Prebuilt Binaries (Recommended)
 
-Download the latest static binary archive for your platform (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`) from the [GitHub Releases](https://github.com/wgzhao/mongo-go/releases) page, then extract and place `mongo-go` in your `PATH`:
+Download the latest static binary archive for your platform (`linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64`) from the [GitHub Releases](https://github.com/wgzhao/mongo-go/releases) page, then extract and place `mongo-go` (`mongo-go.exe` on Windows) in your `PATH`:
 
 ```bash
 # Example: Linux amd64 (replace version, OS, and arch as needed)
@@ -67,11 +67,24 @@ sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
 
-Optional checksum verification:
+Windows amd64: download `mongo-go_v0.8.0_windows_amd64.zip`, extract `mongo-go.exe`, and add its directory to `PATH`:
+
+```powershell
+# Example (PowerShell): extract and add to PATH for the current session
+Expand-Archive -Path .\mongo-go_v0.8.0_windows_amd64.zip -DestinationPath .\mongo-go
+$env:Path += ";$PWD\mongo-go"
+mongo-go.exe --version
+```
+
+To make the `PATH` change permanent, add the extracted directory to your user or system environment variable `PATH`.
+
+Optional checksum verification: first download `checksums.txt` for the same version from the GitHub Releases page and put it in the same directory as the downloaded archive (for example, `mongo-go_v0.8.0_linux_amd64.tar.gz`), then run:
 
 ```bash
 sha256sum -c --ignore-missing checksums.txt
 ```
+
+On macOS, use `shasum -a 256 -c --ignore-missing checksums.txt` instead. On Windows, run the same `sha256sum` command in Git Bash or WSL, or in PowerShell compare `(Get-FileHash .\mongo-go_v0.8.0_windows_amd64.zip -Algorithm SHA256).Hash` with the matching line in `checksums.txt`.
 
 ### Build from Source
 
