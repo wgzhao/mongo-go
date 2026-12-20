@@ -1,1 +1,1 @@
-window.MONGO_GO_VERSION = "v0.7.0";
+window.MONGO_GO_VERSION = "v0.8.0";

@@ -1,6 +1,7 @@
 BINARY := mongo-go
 PKG := ./cmd/mongo-go
-VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
+# Derive version from git tags (strip leading "v" so tag v0.8.0 builds as 0.8.0).
+VERSION ?= $(shell { git describe --tags --always --dirty 2>/dev/null || echo dev; } | sed 's/^v//')
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
 BUILD_TIME ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
 LDFLAGS := -s -w \

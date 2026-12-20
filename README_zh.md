@@ -39,7 +39,7 @@
 
 - **纯 Go 单二进制，零 CGO**：基于 `go.mongodb.org/mongo-driver/v2` 构建（`CGO_ENABLED=0`），无需 Node.js 运行时，启动快，易于跨平台分发。
 - **内嵌 JS 语法执行引擎**：基于纯 Go 的 `github.com/dop251/goja` 引擎，通过动态代理实现 `db.<collection>`，原生支持 JS 变量赋值、正则字面量（`/abc/i`）、表达式计算与链式游标调用。
-- **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE` 及 `EXPLAIN`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
+- **内置类 SQL 查询引擎**：无需切换模式即可直接执行 `SELECT`、`WITH` CTE、子查询、`UNNEST`、`CASE WHEN` 与标量函数、`INSERT` / `ON CONFLICT` UPSERT、`UPDATE`、`DELETE`、`EXPLAIN` 及 `EXPLAIN ANALYZE`，支持 `table`/`json`/`csv`/`tsv`/`markdown`/`vertical`（类 MySQL `\G` 纵向展开）多格式输出（`\format`）、文件导出（`\out`）与耗时统计（`\timing`）。
 - **兼容 `mongosh` 使用习惯**：
   - Shell 快捷命令：`show dbs/databases/collections/tables/indexes/users/roles/profile/log`、`DESCRIBE`/`DESC`/`\d <coll> [LIMIT n]`、`use <db>`、`it`（默认 20 条分页）、`cls`、`help` / `help("<topic>")`、`exit`/`quit`，以及运行时切换连接 `\connect [<mongodb-uri>]`。
   - BSON 构造函数：`ObjectId()`（同时支持 `new ObjectId()` 与静态 `ObjectId.isValid()`）、`ISODate()`、`NumberInt()`、`NumberLong()` / `Long()`、`NumberDecimal()` / `Decimal128()`、`UUID()`、`BinData()`、`Timestamp()`。
@@ -62,7 +62,7 @@
 
 ```bash
 # 示例：Linux amd64（按需替换版本号、系统与架构）
-tar -xzf mongo-go_v0.7.0_linux_amd64.tar.gz
+tar -xzf mongo-go_v0.8.0_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
 ```
@@ -466,7 +466,7 @@ Profile 不保存明文密码：`--save-profile` 会移除 profile 中的明文 
 
 ## 帮助与错误引导
 
-- `help()` 输出总览；`help("<topic>")`（不区分大小写，也支持 `help <topic>`）输出对应主题的简明说明与示例，支持 `sql`、`find`、`format`、`crud`、`index`、`describe`、`cluster`、`connect`、`shell`、`pset`。未知主题在 stderr 输出 `Error: unknown help topic "<topic>"` 及稳定排序的可用主题列表（非交互退出码 `1`，REPL 回到提示符继续）。
+- `help()` 输出总览；`help("<topic>")`（不区分大小写，也支持 `help <topic>`）输出对应主题的简明说明与示例，支持 `sql`、`find`、`format`、`crud`、`index`、`describe`、`cluster`、`connect`、`watch`、`shell`、`pset`。未知主题在 stderr 输出 `Error: unknown help topic "<topic>"` 及稳定排序的可用主题列表（非交互退出码 `1`，REPL 回到提示符继续）。
 - SQL 词法/语法错误统一输出 `Error: SQL syntax error at line L, column C: ...`，附带 `near:` 片段与 `hint:` 修复建议（包含关键字拼写纠错，如 `FORM → FROM`）。`-f` 文件与 stdin 使用整个文件/流的绝对行列号（多语句切分后叠加每条语句起始偏移），`--eval` 与 REPL 从当前字符串/语句块的 `1:1` 起算。
 - 未知 JS 方法会给出拼写纠错候选（如 `Did you mean findOne?`）、对暂不支持的高频 `mongosh` API（change stream/watch、session/事务、GridFS、Node.js 运行时全局对象、`rs.*`/`sh.*` 管理操作）明确提示“暂不支持”及替代方案，或给出候选方法与 `db.runCommand(...)` 提示。调用已知不支持的 mongosh 专属入口时，统一在 stderr 输出一句可操作提示并指向 [docs/mongosh-compat.md](docs/mongosh-compat.md)，非交互脚本仍按非零退出码失败，stdout 保持纯数据。`db.users.x = 1`、`typeof db.users.nonExistent` 等自定义属性保持正常 JS 语义。
 
