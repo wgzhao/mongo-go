@@ -2,7 +2,7 @@
 /bin/
 /dist/
 /_site/
-/docs/wasm/
+/site/wasm/
 /mongo-go
 *.exe
 *.test

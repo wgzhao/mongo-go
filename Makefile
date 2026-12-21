@@ -20,13 +20,13 @@ build:
 	CGO_ENABLED=0 go build -ldflags "$(LDFLAGS)" -o bin/$(BINARY) $(PKG)
 
 build-wasm:
-	mkdir -p docs/wasm
-	GOOS=js GOARCH=wasm go build -ldflags="-s -w" -o docs/wasm/sql.wasm ./cmd/sql-wasm
+	mkdir -p site/wasm
+	GOOS=js GOARCH=wasm go build -ldflags="-s -w" -o site/wasm/sql.wasm ./cmd/sql-wasm
 	@GOROOT=$$(go env GOROOT); \
 	if [ -f "$$GOROOT/lib/wasm/wasm_exec.js" ]; then \
-		cp "$$GOROOT/lib/wasm/wasm_exec.js" docs/wasm/wasm_exec.js; \
+		cp "$$GOROOT/lib/wasm/wasm_exec.js" site/wasm/wasm_exec.js; \
 	else \
-		cp "$$GOROOT/misc/wasm/wasm_exec.js" docs/wasm/wasm_exec.js; \
+		cp "$$GOROOT/misc/wasm/wasm_exec.js" site/wasm/wasm_exec.js; \
 	fi
 
 install:
@@ -39,4 +39,4 @@ test-integration:
 	go test -v -race -tags=integration ./...
 
 clean:
-	rm -rf bin dist _site docs/wasm
+	rm -rf bin dist _site site/wasm
