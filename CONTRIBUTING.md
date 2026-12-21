@@ -7,6 +7,26 @@ Thank you for your interest in contributing to **mongo-go**!
 - Go 1.24 or later
 - A running MongoDB instance (optional for unit tests; recommended for end-to-end verification)
 
+## Project Structure
+
+```text
+mongo-go/
+├── cmd/mongo-go/       # CLI entrypoint & end-to-end CLI tests
+├── docs/               # SQL support matrix, mongosh compat, SDK roadmap & task guides
+│   └── guides/         # Bilingual task guides (en/ and zh/)
+├── site/               # Landing page & live WASM SQL playground (GitHub Pages)
+├── internal/
+│   ├── bsonconv/       # JS <-> BSON conversion & BSON shell constructors
+│   ├── client/         # MongoDB driver v2 session, TLS, auth & prompt state
+│   ├── completion/     # Outer-shell completion script generator (bash/zsh/fish)
+│   ├── config/         # mongosh-compatible CLI flag, URI & encrypted profile parser
+│   ├── engine/         # Goja JS runtime, shell preprocessor, db/collection/cursor/rs/sh
+│   ├── output/         # Colored pretty-printer, Extended JSON & ASCII table formatter
+│   ├── repl/           # Readline REPL, multi-line input & Tab completion
+│   └── sql/            # Zero-dependency SQL lexer, parser & MongoDB compiler
+└── Makefile
+```
+
 ## Development Workflow
 
 1. Fork the repository and clone your fork:
