@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc2] - 2026-12-21
+
+### Added
+
+- **Opt-in encrypted profile passwords (`--save-password`) (`internal/config/`, `cmd/mongo-go/`) (#57)**:
+  - `--save-profile` continues to strip passwords by default and never writes plaintext secrets to disk.
+  - Added `--save-password` to store a machine-bound `AES-256-GCM` encrypted password (`password_enc: "v1:..."`) in `profiles.json` using a key derived from the host machine identifier (`IOPlatformUUID` on macOS, `/etc/machine-id` on Linux, `MachineGuid` on Windows, with hostname fallback) and OS user identity.
+  - Prompts interactively on `stderr` with no echo when `--save-password` is passed without a password value; `--list-profiles` displays `[password saved]` without leaking secrets, and cross-machine decryption failure returns an actionable re-authentication/re-save hint.
+- **README SQL query demo GIF (`site/assets/demo.gif`, `site/assets/demo.tape`, `site/assets/demo-seed.js`) (#59)**: Added a reproducible VHS recording showcasing multi-clause SQL (`INNER JOIN` / `GROUP BY` / `HAVING`), `EXPLAIN`, and `\format vertical` + `EXPLAIN ANALYZE` in both `README.md` and `README_zh.md`.
+
+### Changed
+
+- **Fast default `DESCRIBE` sampling (`internal/engine/`) (#56)**: Changed default `DESCRIBE` / `\d` sampling to `_id` descending with limit `20` for faster inspection on large collections.
+- **Streamlined bilingual READMEs and separated landing page into `site/` (`README.md`, `README_zh.md`, `site/`, `.github/workflows/`) (#58)**: Trimmed `README.md` and `README_zh.md` from 302 to 135 lines, moved `Project Structure` to `CONTRIBUTING.md`, and moved the 12 landing page web assets from `docs/` to `site/` so documentation edits no longer trigger GitHub Pages rebuilds.
+- **Streamlined unit test suite (#54)**: Consolidated redundant unit tests and removed obsolete PR documentation assertions.
+
+### Fixed
+
+- **Interactive `-p` password prompt display (`cmd/mongo-go/auth.go`) (#57)**: Fixed bare `-p` blocking without displaying a prompt (caused by `ergochat/readline`'s `ReadPassword` ignoring its `prompt` argument). Now prints `Enter password: ` to `stderr` with no echo so redirected `stdout` remains clean.
+- **MongoDB < 4.0 wire version hint (`internal/client/`) (#55)**: Added a clear MongoDB 4.0+ baseline hint when connecting to servers with an unsupported wire protocol version and documented the baseline across guides.
+
 ## [1.0.0-rc1] - 2026-12-21
 
 ### Added
