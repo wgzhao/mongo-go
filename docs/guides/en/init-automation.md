@@ -10,7 +10,7 @@ English | [简体中文](../zh/init-automation.md)
 
 ## Prerequisites
 
-- `mongo-go` on your `PATH`, MongoDB 7/8 reachable for the target URIs.
+- `mongo-go` on your `PATH`, MongoDB 4.0+ reachable for the target URIs.
 - Example collection `users` (**example collection name, replace it with your collection**).
 - In a `.js` init file, separate multiple shell meta-commands with `;` in the current build. Newline-only separation of shell commands in script files is tracked in issue #42 and currently fails with a `\connect` usage error.
 - `--readonly`/`--dry-run`/`--yes` use the same non-REPL rules and exit codes (`0/1/2/3/4`) as ordinary scripts.

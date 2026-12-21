@@ -283,3 +283,38 @@ func TestRedactConnectErrorMasksCredentials(t *testing.T) {
 		t.Fatalf("redactConnectError = %v", got)
 	}
 }
+
+func TestFormatConnectErrorWireVersionHint(t *testing.T) {
+	cases := []struct {
+		wire string
+		want string
+	}{
+		{"2", "MongoDB 2.6 or older"},
+		{"3", "MongoDB 3.0"},
+		{"4", "MongoDB 3.2"},
+		{"5", "MongoDB 3.4"},
+		{"6", "MongoDB 3.6"},
+	}
+	for _, tc := range cases {
+		err := formatConnectError(errors.New("failed to connect to MongoDB: server at 10.0.0.1:27017 reports wire version " + tc.wire + ", but this version of the Go driver requires at least 7 (MongoDB 4.0)"))
+		if err == nil {
+			t.Fatalf("wire %s: expected non-nil error", tc.wire)
+		}
+		msg := err.Error()
+		if !strings.Contains(msg, tc.want) || !strings.Contains(msg, "requires MongoDB 4.0+") {
+			t.Fatalf("wire %s: unexpected formatted error: %s", tc.wire, msg)
+		}
+	}
+
+	// Credentials must still be redacted when a wire-version hint is appended.
+	redacted := formatConnectError(errors.New("failed using mongodb://alice:s3cr3t@10.0.0.1:27017: server reports wire version 3, requires at least 7"))
+	if strings.Contains(redacted.Error(), "s3cr3t") || !strings.Contains(redacted.Error(), "MongoDB 3.0") {
+		t.Fatalf("expected redacted credentials + MongoDB 3.0 hint, got: %v", redacted)
+	}
+
+	// Non-wire-version errors must pass through without a hint.
+	plain := formatConnectError(errors.New("failed to connect to MongoDB: connection refused"))
+	if strings.Contains(plain.Error(), "hint:") {
+		t.Fatalf("unexpected hint on non-wire-version error: %v", plain)
+	}
+}

@@ -10,7 +10,7 @@ English | [简体中文](../zh/safety-and-auth.md)
 
 ## Prerequisites
 
-- `mongo-go` on your `PATH` and a reachable MongoDB 7/8 server.
+- `mongo-go` on your `PATH` and a reachable MongoDB 4.0+ server.
 - Example collection `users` (**example collection name, replace it with your collection**).
 - `--readonly` is a client-side session guard and does not replace a server-side read-only database user.
 

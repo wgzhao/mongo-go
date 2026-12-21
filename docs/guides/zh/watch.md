@@ -10,7 +10,7 @@
 
 ## 前置条件
 
-- `mongo-go` 在 `PATH` 中，可连接 MongoDB 7/8。
+- `mongo-go` 在 `PATH` 中，可连接 MongoDB 4.0+。
 - `\watch` 前必须有一条**成功执行的只读查询**：SQL `SELECT`，JS `find`/`findOne`/`aggregate`/`count`（`countDocuments`、`count`、`estimatedDocumentCount`）或 `EXPLAIN`。
 - 脚本、管道、重定向、`--eval`、`--shell` 初始化阶段必须显式给出 `count`；只有交互式 TTY（stdin 与 stdout 均为终端）才能省略 `count` 并循环到 Ctrl-C。
 - 示例使用集合 `users`（**示例集合名，请替换为你的集合**）。若希望变化行被识别为 `Changed` 而不是“删除 + 新增”，投影中请包含 `_id`。

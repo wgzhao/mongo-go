@@ -10,7 +10,7 @@
 
 ## 前置条件
 
-- `mongo-go` 在 `PATH` 中，可连接 MongoDB 7/8（SQL 会编译为 Find/聚合；`EXPLAIN` 在 `--nodb` 下也可离线预览）。
+- `mongo-go` 在 `PATH` 中，可连接 MongoDB 4.0+（SQL 会编译为 Find/聚合；`EXPLAIN` 在 `--nodb` 下也可离线预览）。
 - 示例使用集合 `users` 与 `orders`（**示例集合名，请替换为你的集合**）。示例 `users` 含 `age`、`dept`、`role`、`active`，部分行的 `role` 为 `null` 或缺失。
 - 写保护：`--readonly`、`--dry-run`、`--yes` 及 REPL 破坏性确认与 JS 写入规则一致。
 

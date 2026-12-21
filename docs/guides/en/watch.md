@@ -10,7 +10,7 @@ English | [简体中文](../zh/watch.md)
 
 ## Prerequisites
 
-- `mongo-go` on your `PATH` and a reachable MongoDB 7/8 connection.
+- `mongo-go` on your `PATH` and a reachable MongoDB 4.0+ connection.
 - A **successfully executed read-only query immediately before `\watch`**. Supported query texts are SQL `SELECT`, JS `find`/`findOne`/`aggregate`/`count` (`countDocuments`, `count`, `estimatedDocumentCount`), and `EXPLAIN`.
 - In scripts, pipes, redirection, `--eval`, and `--shell` init, you must pass an explicit `count`; only an interactive TTY (stdin and stdout both terminals) may omit `count` and loop until Ctrl-C.
 - Examples use the collection `users` with `_id` (**example collection name, replace it with your collection**). Include `_id` in the projection if you want changed rows to be classified as `Changed` instead of one `Removed` plus one `Added`.

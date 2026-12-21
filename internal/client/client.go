@@ -8,6 +8,8 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -124,7 +126,7 @@ func Connect(ctx context.Context, opts *config.Options) (*Session, error) {
 	if err := mc.Ping(pingCtx, readpref.Primary()); err != nil {
 		if err2 := mc.Ping(pingCtx, readpref.SecondaryPreferred()); err2 != nil {
 			_ = mc.Disconnect(context.Background())
-			return nil, redactConnectError(fmt.Errorf("failed to connect to MongoDB: %w", err))
+			return nil, formatConnectError(fmt.Errorf("failed to connect to MongoDB: %w", err))
 		}
 	}
 
@@ -497,6 +499,41 @@ func (s *Session) Close(ctx context.Context) error {
 		return nil
 	}
 	return mc.Disconnect(ctx)
+}
+
+var wireVersionRe = regexp.MustCompile(`reports wire version (\d+)`)
+
+func wireVersionToMongoDB(v int) string {
+	switch {
+	case v <= 2:
+		return "MongoDB 2.6 or older"
+	case v == 3:
+		return "MongoDB 3.0"
+	case v == 4:
+		return "MongoDB 3.2"
+	case v == 5:
+		return "MongoDB 3.4"
+	case v == 6:
+		return "MongoDB 3.6"
+	default:
+		return ""
+	}
+}
+
+func formatConnectError(err error) error {
+	err = redactConnectError(err)
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if m := wireVersionRe.FindStringSubmatch(msg); len(m) == 2 {
+		if v, convErr := strconv.Atoi(m[1]); convErr == nil && v < 7 {
+			if label := wireVersionToMongoDB(v); label != "" {
+				return fmt.Errorf("%s\nhint: wire version %d corresponds to %s; mongo-go (like official mongosh and mongo-driver/v2) requires MongoDB 4.0+ (wire version >= 7). For older servers, use the legacy mongo shell.", msg, v, label)
+			}
+		}
+	}
+	return err
 }
 
 func redactConnectError(err error) error {
