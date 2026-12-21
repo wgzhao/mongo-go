@@ -34,7 +34,7 @@ func (m *cliMockInspectBackend) CollectionExists(ctx context.Context, dbName, co
 	return m.exists, true, nil
 }
 
-func (m *cliMockInspectBackend) SampleDocuments(ctx context.Context, dbName, collName string, limit int) (engine.InspectSampleResult, error) {
+func (m *cliMockInspectBackend) SampleDocuments(ctx context.Context, dbName, collName string, limit int, random bool) (engine.InspectSampleResult, error) {
 	m.sampleCalls++
 	return m.sample, m.sampleErr
 }

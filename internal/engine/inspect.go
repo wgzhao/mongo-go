@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -21,24 +22,30 @@ import (
 
 const (
 	// DefaultDescribeSampleSize is the default document sample limit for DESCRIBE / DESC / \d.
-	DefaultDescribeSampleSize = 100
-	// MaxDescribeSampleSize is the maximum allowed explicit sample size (LIMIT n).
+	DefaultDescribeSampleSize = 20
+	// MaxDescribeSampleSize is the maximum allowed explicit sample size (LIMIT n / SAMPLE n).
 	MaxDescribeSampleSize = 10000
+	// DefaultDescribeMaxTime caps execution time for DESCRIBE sampling queries
+	// so profiling large collections cannot overload a MongoDB server.
+	DefaultDescribeMaxTime = 5 * time.Second
 
 	mongoErrCodeUnauthorized = 13
 )
 
 // InspectSampleResult holds documents sampled for DESCRIBE together with the
-// collection total and whether MongoDB $sample random sampling was used.
+// collection total and which sampling strategy was used.
 //
 // TotalEstimated is true when TotalDocs came from MongoDB's EstimatedDocumentCount
 // (an estimate that can be slightly low/approximate) or another non-exact source;
-// the summary renders it as "~M". PartialScan is true when the M <= N branch
-// fetched N+1 docs and discovered the collection actually had more than N
-// documents (i.e. the estimate was too low), so "(full scan)" must not be claimed.
+// the summary renders it as "~M". LatestSample is true when fast _id-descending
+// sampling (find().sort({_id: -1}).limit(N)) was used. RandomSample is true when
+// explicit MongoDB $sample random sampling was used. PartialScan is true when
+// only a prefix of documents was scanned (e.g. M <= N fetched N+1 docs or fallback
+// find().limit(N)), so "(full scan)" must not be claimed.
 type InspectSampleResult struct {
 	Docs           []bson.D
 	TotalDocs      int64
+	LatestSample   bool
 	RandomSample   bool
 	TotalEstimated bool
 	PartialScan    bool
@@ -48,7 +55,7 @@ type InspectSampleResult struct {
 // SHOW INDEXES can be deterministically tested via dependency injection.
 type InspectBackend interface {
 	CollectionExists(ctx context.Context, dbName, collName string) (exists bool, checked bool, err error)
-	SampleDocuments(ctx context.Context, dbName, collName string, limit int) (InspectSampleResult, error)
+	SampleDocuments(ctx context.Context, dbName, collName string, limit int, random bool) (InspectSampleResult, error)
 	ListIndexes(ctx context.Context, dbName, collName string) ([]bson.D, error)
 }
 
@@ -73,7 +80,21 @@ func (b *mongoInspectBackend) CollectionExists(ctx context.Context, dbName, coll
 	return len(names) > 0, true, nil
 }
 
-func (b *mongoInspectBackend) SampleDocuments(ctx context.Context, dbName, collName string, limit int) (InspectSampleResult, error) {
+// describeLatestSort is the sort specification used by default fast DESCRIBE
+// sampling to read the newest documents via the built-in _id index.
+var describeLatestSort = bson.D{{Key: "_id", Value: -1}}
+
+// withDescribeSampleTimeout bounds DESCRIBE sampling queries to DefaultDescribeMaxTime
+// (or the parent context's shorter deadline). MongoDB Go Driver v2 propagates context
+// deadlines to the server as maxTimeMS via CSOT.
+func withDescribeSampleTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, DefaultDescribeMaxTime)
+}
+
+func (b *mongoInspectBackend) SampleDocuments(ctx context.Context, dbName, collName string, limit int, random bool) (InspectSampleResult, error) {
+	ctx, cancel := withDescribeSampleTimeout(ctx)
+	defer cancel()
+
 	coll := b.eng.session.SiblingDB(dbName).Collection(collName)
 
 	// EstimatedDocumentCount is an estimate (from collection metadata), not an
@@ -81,7 +102,7 @@ func (b *mongoInspectBackend) SampleDocuments(ctx context.Context, dbName, collN
 	// from it are reported with "~" in the summary.
 	total, countErr := coll.EstimatedDocumentCount(ctx)
 	if countErr == nil {
-		if total <= int64(limit) {
+		if !random && total <= int64(limit) {
 			// Fetch one extra document beyond N so we can detect whether the
 			// estimated count was low and the collection actually has > N docs.
 			cur, err := coll.Find(ctx, bson.D{}, options.Find().SetLimit(int64(limit)+1))
@@ -97,7 +118,26 @@ func (b *mongoInspectBackend) SampleDocuments(ctx context.Context, dbName, collN
 			return classifyFullScanResult(docs, limit, total), nil
 		}
 
-		docs, err := runSampleAggregate(ctx, coll, limit)
+		if random {
+			docs, err := runSampleAggregate(ctx, coll, limit)
+			if err != nil {
+				return InspectSampleResult{}, err
+			}
+			if int64(len(docs)) > total {
+				total = int64(len(docs))
+			}
+			return InspectSampleResult{
+				Docs:           docs,
+				TotalDocs:      total,
+				RandomSample:   true,
+				TotalEstimated: true,
+			}, nil
+		}
+
+		// Fast default path for large collections (M > N): read the latest N
+		// documents using the mandatory _id index in reverse order, avoiding
+		// expensive $sample scans on large collections.
+		docs, usedLatest, err := runFastSampleFind(ctx, coll, limit)
 		if err != nil {
 			return InspectSampleResult{}, err
 		}
@@ -107,7 +147,8 @@ func (b *mongoInspectBackend) SampleDocuments(ctx context.Context, dbName, collN
 		return InspectSampleResult{
 			Docs:           docs,
 			TotalDocs:      total,
-			RandomSample:   true,
+			LatestSample:   usedLatest,
+			PartialScan:    !usedLatest,
 			TotalEstimated: true,
 		}, nil
 	}
@@ -118,17 +159,58 @@ func (b *mongoInspectBackend) SampleDocuments(ctx context.Context, dbName, collN
 	}
 
 	// Fallback (e.g. MongoDB views that do not support estimatedDocumentCount):
-	// run $sample directly so views still return an accurate sample or server error.
-	docs, err := runSampleAggregate(ctx, coll, limit)
+	// honor explicit SAMPLE with $sample; otherwise use a bounded Find().Limit(N+1)
+	// so views do not trigger an unindexed sort or $sample scan by default.
+	if random {
+		docs, err := runSampleAggregate(ctx, coll, limit)
+		if err != nil {
+			return InspectSampleResult{}, err
+		}
+		return InspectSampleResult{
+			Docs:           docs,
+			TotalDocs:      int64(len(docs)),
+			RandomSample:   len(docs) >= limit,
+			TotalEstimated: len(docs) >= limit,
+		}, nil
+	}
+
+	cur, err := coll.Find(ctx, bson.D{}, options.Find().SetLimit(int64(limit)+1))
 	if err != nil {
 		return InspectSampleResult{}, err
 	}
-	return InspectSampleResult{
-		Docs:           docs,
-		TotalDocs:      int64(len(docs)),
-		RandomSample:   len(docs) >= limit,
-		TotalEstimated: len(docs) >= limit,
-	}, nil
+	defer cur.Close(ctx)
+	docs, err := readCursorDocs(ctx, cur, limit+1)
+	if err != nil {
+		return InspectSampleResult{}, err
+	}
+	return classifyFullScanResult(docs, limit, int64(len(docs))), nil
+}
+
+func runFastSampleFind(ctx context.Context, coll *mongo.Collection, limit int) (docs []bson.D, usedLatest bool, err error) {
+	cur, err := coll.Find(ctx, bson.D{}, options.Find().SetSort(describeLatestSort).SetLimit(int64(limit)))
+	if err == nil {
+		defer cur.Close(ctx)
+		docs, err = readCursorDocs(ctx, cur, limit)
+		if err == nil {
+			return docs, true, nil
+		}
+	}
+	if ctx.Err() != nil || isMongoErrorCode(err, mongoErrCodeUnauthorized) || isNamespaceNotFound(err) {
+		return nil, false, err
+	}
+
+	// Fallback when sorting by _id is unsupported or fails (e.g. views or
+	// collections without a standard _id index): read the first N documents.
+	cur2, err2 := coll.Find(ctx, bson.D{}, options.Find().SetLimit(int64(limit)))
+	if err2 != nil {
+		return nil, false, err2
+	}
+	defer cur2.Close(ctx)
+	docs, err2 = readCursorDocs(ctx, cur2, limit)
+	if err2 != nil {
+		return nil, false, err2
+	}
+	return docs, false, nil
 }
 
 // classifyFullScanResult interprets documents fetched with a Find limit of
@@ -402,6 +484,7 @@ type inspectCollectionError struct {
 type describeCommand struct {
 	collection string
 	sampleSize int
+	random     bool
 }
 
 // IsDescribeCommand reports whether a single statement's first non-comment token
@@ -558,27 +641,40 @@ func parseDescribeArgs(raw string, allowBareLimit bool) (describeCommand, *inspe
 		return describeCommand{collection: coll, sampleSize: DefaultDescribeSampleSize}, nil
 	}
 
-	isLimitKw := func(tok string) bool {
-		return strings.EqualFold(tok, "LIMIT") || strings.EqualFold(tok, "SAMPLE")
-	}
-
 	sampleSize := DefaultDescribeSampleSize
+	random := false
 	switch {
-	case len(fields) == 1 && isLimitKw(fields[0].text):
-		return describeCommand{}, &inspectArgError{
-			offset: restStart + fields[0].offset,
-			msg:    fmt.Sprintf("LIMIT requires an integer between 1 and %d", MaxDescribeSampleSize),
+	case strings.EqualFold(fields[0].text, "LIMIT"):
+		if len(fields) == 1 {
+			return describeCommand{}, &inspectArgError{
+				offset: restStart + fields[0].offset,
+				msg:    fmt.Sprintf("LIMIT requires an integer between 1 and %d", MaxDescribeSampleSize),
+			}
 		}
-	case isLimitKw(fields[0].text) && len(fields) == 2:
+		if len(fields) > 2 {
+			return describeCommand{}, &inspectArgError{
+				offset: restStart + fields[2].offset,
+				msg:    fmt.Sprintf("unexpected argument %q after LIMIT", fields[2].text),
+			}
+		}
 		n, convErr := parseDescribeLimit(fields[1].text)
 		if convErr != nil {
 			return describeCommand{}, &inspectArgError{offset: restStart + fields[1].offset, msg: convErr.Error()}
 		}
 		sampleSize = n
-	case isLimitKw(fields[0].text) && len(fields) > 2:
-		return describeCommand{}, &inspectArgError{
-			offset: restStart + fields[2].offset,
-			msg:    fmt.Sprintf("unexpected argument %q after LIMIT", fields[2].text),
+	case strings.EqualFold(fields[0].text, "SAMPLE"):
+		random = true
+		if len(fields) == 2 {
+			n, convErr := parseDescribeLimit(fields[1].text)
+			if convErr != nil {
+				return describeCommand{}, &inspectArgError{offset: restStart + fields[1].offset, msg: convErr.Error()}
+			}
+			sampleSize = n
+		} else if len(fields) > 2 {
+			return describeCommand{}, &inspectArgError{
+				offset: restStart + fields[2].offset,
+				msg:    fmt.Sprintf("unexpected argument %q after SAMPLE", fields[2].text),
+			}
 		}
 	case allowBareLimit && len(fields) == 1:
 		n, convErr := parseDescribeLimit(fields[0].text)
@@ -601,6 +697,7 @@ func parseDescribeArgs(raw string, allowBareLimit bool) (describeCommand, *inspe
 	return describeCommand{
 		collection: coll,
 		sampleSize: sampleSize,
+		random:     random,
 	}, nil
 }
 

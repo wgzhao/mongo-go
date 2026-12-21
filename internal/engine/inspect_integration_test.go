@@ -37,23 +37,29 @@ func TestIntegrationDescribeSamplingAndCollectionStates(t *testing.T) {
 		t.Fatalf("expected exact full scan at M == N boundary:\n%s", out)
 	}
 
-	// 2. M > N $sample branch: estimate total shown as ~M and labeled random sample.
+	// 2. M > N default fast branch: reads latest N docs via _id desc and labels latest sample.
 	mustEval(t, eng, buf, `
 		var docs = [];
 		for (var i = 1; i <= 12; i++) {
-			docs.push({ i: i, tag: "t" + i, nested: { a: i }, items: [{ sku: "S" + i }] });
+			docs.push({ _id: i, i: i, tag: "t" + i, nested: { a: i }, items: [{ sku: "S" + i }] });
 		}
 		db.sample_users.insertMany(docs);
 	`)
 	out = mustEval(t, eng, buf, `DESCRIBE sample_users LIMIT 3`)
-	if !strings.Contains(out, "Sampled 3 of ~") || !strings.Contains(out, "(random sample)") {
-		t.Fatalf("expected estimate-based random sample summary:\n%s", out)
+	if !strings.Contains(out, "Sampled 3 of ~") || !strings.Contains(out, "(latest sample)") {
+		t.Fatalf("expected estimate-based latest sample summary:\n%s", out)
 	}
-	if strings.Contains(out, "(full scan)") {
-		t.Fatalf("random sample output must not claim full scan:\n%s", out)
+	if strings.Contains(out, "(full scan)") || strings.Contains(out, "(random sample)") {
+		t.Fatalf("default fast sample output must not claim full scan or random sample:\n%s", out)
 	}
 	if !strings.Contains(out, "nested.a") || !strings.Contains(out, "items.sku") {
 		t.Fatalf("expected nested and array-object dotted paths:\n%s", out)
+	}
+
+	// Explicit SAMPLE branch: triggers MongoDB $sample and labels random sample.
+	out = mustEval(t, eng, buf, `DESCRIBE sample_users SAMPLE 3`)
+	if !strings.Contains(out, "Sampled 3 of ~") || !strings.Contains(out, "(random sample)") {
+		t.Fatalf("expected estimate-based random sample summary:\n%s", out)
 	}
 
 	backend, err := eng.getInspectBackend()
@@ -63,22 +69,37 @@ func TestIntegrationDescribeSamplingAndCollectionStates(t *testing.T) {
 	ctx, cancel := sess.OpContext()
 	defer cancel()
 
-	sampleRes, err := backend.SampleDocuments(ctx, dbName, "sample_users", 3)
+	latestRes, err := backend.SampleDocuments(ctx, dbName, "sample_users", 3, false)
 	if err != nil {
-		t.Fatalf("SampleDocuments(sample_users, 3): %v", err)
+		t.Fatalf("SampleDocuments(sample_users, 3, false): %v", err)
 	}
-	if len(sampleRes.Docs) != 3 || !sampleRes.RandomSample || sampleRes.PartialScan {
-		t.Fatalf("unexpected random sample result: docs=%d random=%v partial=%v", len(sampleRes.Docs), sampleRes.RandomSample, sampleRes.PartialScan)
+	if len(latestRes.Docs) != 3 || !latestRes.LatestSample || latestRes.RandomSample || latestRes.PartialScan {
+		t.Fatalf("unexpected latest sample result: docs=%d latest=%v random=%v partial=%v", len(latestRes.Docs), latestRes.LatestSample, latestRes.RandomSample, latestRes.PartialScan)
+	}
+	if !latestRes.TotalEstimated || latestRes.TotalDocs < 12 {
+		t.Fatalf("expected estimated total >= 12, got total=%d estimated=%v", latestRes.TotalDocs, latestRes.TotalEstimated)
+	}
+	// Verify _id descending order returned the newest documents (12, 11, 10).
+	if gotID := docField(latestRes.Docs[0], "_id"); fmt.Sprint(gotID) != "12" {
+		t.Fatalf("expected newest _id=12 first in latest sample, got %v", gotID)
+	}
+
+	sampleRes, err := backend.SampleDocuments(ctx, dbName, "sample_users", 3, true)
+	if err != nil {
+		t.Fatalf("SampleDocuments(sample_users, 3, true): %v", err)
+	}
+	if len(sampleRes.Docs) != 3 || !sampleRes.RandomSample || sampleRes.LatestSample || sampleRes.PartialScan {
+		t.Fatalf("unexpected random sample result: docs=%d random=%v latest=%v partial=%v", len(sampleRes.Docs), sampleRes.RandomSample, sampleRes.LatestSample, sampleRes.PartialScan)
 	}
 	if !sampleRes.TotalEstimated || sampleRes.TotalDocs < 12 {
 		t.Fatalf("expected estimated total >= 12, got total=%d estimated=%v", sampleRes.TotalDocs, sampleRes.TotalEstimated)
 	}
 
-	fullRes, err := backend.SampleDocuments(ctx, dbName, "full_users", 10)
+	fullRes, err := backend.SampleDocuments(ctx, dbName, "full_users", 10, false)
 	if err != nil {
-		t.Fatalf("SampleDocuments(full_users, 10): %v", err)
+		t.Fatalf("SampleDocuments(full_users, 10, false): %v", err)
 	}
-	if len(fullRes.Docs) != 5 || fullRes.TotalDocs != 5 || fullRes.TotalEstimated || fullRes.PartialScan || fullRes.RandomSample {
+	if len(fullRes.Docs) != 5 || fullRes.TotalDocs != 5 || fullRes.TotalEstimated || fullRes.PartialScan || fullRes.RandomSample || fullRes.LatestSample {
 		t.Fatalf("unexpected full scan result: %+v", fullRes)
 	}
 
@@ -98,7 +119,7 @@ func TestIntegrationDescribeSamplingAndCollectionStates(t *testing.T) {
 		t.Fatalf("nonexistent DESCRIBE error = %v, want %q", err, wantMissing)
 	}
 
-	// 5. View branch: EstimatedDocumentCount may not be supported, fallback $sample
+	// 5. View branch: EstimatedDocumentCount may not be supported, fallback find
 	// must still describe the view; also verify a cancelled context surfaces an error.
 	mustEval(t, eng, buf, `db.runCommand({ create: "full_users_view", viewOn: "full_users", pipeline: [] })`)
 	out = mustEval(t, eng, buf, `DESCRIBE full_users_view`)
@@ -108,7 +129,7 @@ func TestIntegrationDescribeSamplingAndCollectionStates(t *testing.T) {
 
 	cancelledCtx, cancelNow := context.WithCancel(context.Background())
 	cancelNow()
-	if _, err := backend.SampleDocuments(cancelledCtx, dbName, "full_users", 10); err == nil {
+	if _, err := backend.SampleDocuments(cancelledCtx, dbName, "full_users", 10, false); err == nil {
 		t.Fatal("expected cancelled context error from SampleDocuments")
 	}
 }
