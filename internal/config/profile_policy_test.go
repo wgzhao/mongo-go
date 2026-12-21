@@ -194,3 +194,95 @@ func TestOptionsHasPasswordToStrip(t *testing.T) {
 		t.Fatal("bare -p without a password value should not report a password to strip")
 	}
 }
+
+func TestSavePasswordFlagValidationAndEncryptedRoundTrip(t *testing.T) {
+	// --save-password without --save-profile must fail.
+	if _, _, err := Parse([]string{"--save-password", "--host", "db.example.com"}); err == nil {
+		t.Fatal("expected error when --save-password is used without --save-profile")
+	}
+
+	origSeed := profileKeySeedFunc
+	t.Cleanup(func() { profileKeySeedFunc = origSeed })
+	profileKeySeedFunc = func() ([]string, error) {
+		return []string{"darwin", "machine-A", "501", "alice"}, nil
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+	opts, _, err := Parse([]string{
+		"--config", cfgPath,
+		"--save-profile", "prod",
+		"--save-password",
+		"mongodb://alice:Secret%2142@db.example.com:27017/app?authSource=admin",
+	})
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if !opts.SavePassword {
+		t.Fatal("expected SavePassword=true")
+	}
+	pw := opts.ExtractPassword()
+	if pw != "Secret!42" {
+		t.Fatalf("ExtractPassword() = %q, want %q", pw, "Secret!42")
+	}
+	enc, err := EncryptProfilePassword(pw)
+	if err != nil {
+		t.Fatalf("EncryptProfilePassword: %v", err)
+	}
+	p := ProfileFromOptions(opts)
+	p.PasswordEnc = enc
+	if err := SaveProfileStore(cfgPath, &ProfileStore{Profiles: map[string]Profile{"prod": p}}); err != nil {
+		t.Fatalf("SaveProfileStore: %v", err)
+	}
+
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	text := string(raw)
+	if strings.Contains(text, "Secret!42") || strings.Contains(text, "Secret%2142") || strings.Contains(text, `"password"`) {
+		t.Fatalf("saved profile leaked plaintext password:\n%s", text)
+	}
+	if !strings.Contains(text, `"password_enc": "v1:`) {
+		t.Fatalf("expected encrypted password_enc field in profiles.json:\n%s", text)
+	}
+
+	// Load on same machine: decrypts cleanly with zero security warnings.
+	loaded, _, err := Parse([]string{"--config", cfgPath, "--profile", "prod"})
+	if err != nil {
+		t.Fatalf("Parse profile: %v", err)
+	}
+	if len(loaded.SecurityWarnings) != 0 {
+		t.Fatalf("expected no plaintext warnings for encrypted profile, got %#v", loaded.SecurityWarnings)
+	}
+	if loaded.Password != "Secret!42" || !loaded.PasswordFromProfile || loaded.PromptPassword {
+		t.Fatalf("decrypted profile password unexpected: pw=%q fromProfile=%v prompt=%v", loaded.Password, loaded.PasswordFromProfile, loaded.PromptPassword)
+	}
+
+	// Bare -p overrides saved encrypted password and requests interactive prompt.
+	overrideBare, _, err := Parse([]string{"--config", cfgPath, "--profile", "prod", "-p"})
+	if err != nil {
+		t.Fatalf("Parse profile with bare -p: %v", err)
+	}
+	if overrideBare.Password != "" || overrideBare.PasswordFromProfile || !overrideBare.PasswordPromptExplicit {
+		t.Fatalf("bare -p did not override saved encrypted password: %+v", overrideBare)
+	}
+
+	// Explicit -p <val> overrides saved encrypted password.
+	overrideVal, _, err := Parse([]string{"--config", cfgPath, "--profile", "prod", "-p", "newSecret"})
+	if err != nil {
+		t.Fatalf("Parse profile with -p val: %v", err)
+	}
+	if overrideVal.PasswordFromProfile || !overrideVal.PasswordExplicit {
+		t.Fatalf("explicit -p did not override saved encrypted password: %+v", overrideVal)
+	}
+
+	// Loading on a different machine fails with an actionable error.
+	profileKeySeedFunc = func() ([]string, error) {
+		return []string{"linux", "machine-B", "1000", "bob"}, nil
+	}
+	if _, _, err := Parse([]string{"--config", cfgPath, "--profile", "prod"}); err == nil {
+		t.Fatal("expected error loading encrypted profile on another machine")
+	} else if !strings.Contains(err.Error(), "bound to the machine") {
+		t.Fatalf("unexpected cross-machine error: %v", err)
+	}
+}

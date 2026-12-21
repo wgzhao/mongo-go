@@ -20,6 +20,7 @@ type Profile struct {
 	Database                 string `json:"database,omitempty"`
 	Username                 string `json:"username,omitempty"`
 	Password                 string `json:"password,omitempty"`
+	PasswordEnc              string `json:"password_enc,omitempty"`
 	AuthDB                   string `json:"auth_db,omitempty"`
 	AuthMech                 string `json:"auth_mech,omitempty"`
 	DirectConnection         *bool  `json:"direct_connection,omitempty"`

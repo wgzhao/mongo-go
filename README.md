@@ -222,7 +222,7 @@ Reference docs: [SQL Support Matrix](docs/sql-support.md) · [mongosh Compatibil
 - **`--dry-run`**: previews writes on stderr without executing, including SQL `(matched: N)` estimates (exit `4` if any write was previewed).
 - **Destructive confirmation**: prompts in the interactive REPL; non-REPL runs require `--yes` (otherwise exit `3`).
 - **Exit codes**: `0` success · `1` query/syntax/runtime/missing-password error · `2` CLI usage error · `3` safety refusal · `4` `--dry-run` write previewed.
-- **Profiles & passwords**: password resolution order is `-p <value>` > bare `-p` (interactive prompt, never falls back to env) > `MONGO_GO_PASSWORD` > TTY prompt. `--save-profile` strips passwords and never writes plaintext secrets to disk.
+- **Profiles & passwords**: password resolution order is `-p <value>` > bare `-p` (interactive prompt on stderr with no echo, never falls back to env) > saved encrypted profile password > `MONGO_GO_PASSWORD` > TTY prompt. `--save-profile` strips passwords by default; pass `--save-password` to store a machine-bound encrypted password (`AES-256-GCM`) in `profiles.json`.
 
 See [Write Safety, Authentication & Profiles](docs/guides/en/safety-and-auth.md) for the full allowlist, destructive operation matrix, `-p ... -- script.js` syntax, and credential redaction boundaries.
 
@@ -242,7 +242,7 @@ See [Write Safety, Authentication & Profiles](docs/guides/en/safety-and-auth.md)
 | `--quiet` / `--nodb` | Suppress startup banner & first-run hints / start without connecting | `false` |
 | `--json[=mode]` | Output Extended JSON (`relaxed` or `canonical`) | |
 | `--no-color` / `--no-history` | Disable ANSI colors (also `NO_COLOR`) / disable persistent history (`MONGO_GO_HISTORY`) | `false` |
-| `--profile` / `--save-profile` / `--list-profiles` / `--delete-profile` | Manage saved connection profiles (never stores plaintext passwords) | |
+| `--profile` / `--save-profile` / `--save-password` / `--list-profiles` / `--delete-profile` | Manage saved connection profiles (never stores plaintext passwords; `--save-password` opts into machine-bound encryption) | |
 | `--config` | Path to profiles JSON file (also `MONGO_GO_CONFIG`) | `~/.mongo-go/profiles.json` |
 | `--timeout` / `--connect-timeout` | Per-operation timeout / initial connection timeout | `30s` / `10s` |
 | `--slow-query` | Warn when a query takes at least this duration (e.g. `500ms`, `1s`) | `0` (disabled) |

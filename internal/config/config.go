@@ -45,6 +45,7 @@ type Options struct {
 
 	Profile       string
 	SaveProfile   string
+	SavePassword  bool
 	DeleteProfile string
 	ListProfiles  bool
 	ConfigFile    string
@@ -150,6 +151,7 @@ func newFlagSet(opts *Options, directFlag *bool) *pflag.FlagSet {
 
 	fs.StringVar(&opts.Profile, "profile", "", "Load connection settings from a saved profile")
 	fs.StringVar(&opts.SaveProfile, "save-profile", "", "Save current connection settings as a profile and exit")
+	fs.BoolVar(&opts.SavePassword, "save-password", false, "Encrypt and save password with --save-profile (machine-bound)")
 	fs.StringVar(&opts.DeleteProfile, "delete-profile", "", "Delete a saved connection profile and exit")
 	fs.BoolVar(&opts.ListProfiles, "list-profiles", false, "List saved connection profiles and exit")
 	fs.StringVar(&opts.ConfigFile, "config", "", "Path to profiles config file (default ~/.mongo-go/profiles.json)")
@@ -230,6 +232,10 @@ func Parse(args []string) (*Options, *pflag.FlagSet, error) {
 		opts.DirectConnection = &directFlag
 	}
 
+	if opts.SavePassword && opts.SaveProfile == "" {
+		return nil, fs, fmt.Errorf("--save-password can only be used with --save-profile")
+	}
+
 	if opts.Profile != "" {
 		if err := opts.applySavedProfile(fs); err != nil {
 			return nil, fs, err
@@ -283,7 +289,7 @@ func (o *Options) applySavedProfile(fs *pflag.FlagSet) error {
 	}
 	if p.Password != "" || URIHasPassword(p.URI) {
 		o.SecurityWarnings = append(o.SecurityWarnings,
-			fmt.Sprintf("profile %q contains a plaintext password; move it to the MONGO_GO_PASSWORD environment variable and re-save with --save-profile", o.Profile))
+			fmt.Sprintf("profile %q contains a plaintext password; move it to MONGO_GO_PASSWORD or re-save with --save-profile --save-password", o.Profile))
 	}
 
 	if p.URI != "" {
@@ -303,7 +309,15 @@ func (o *Options) applySavedProfile(fs *pflag.FlagSet) error {
 	if p.Username != "" && !fs.Changed("username") && o.Username == "" && !URIHasPassword(o.URI) {
 		o.Username = p.Username
 	}
-	if p.Password != "" && !fs.Changed("password") {
+	if p.PasswordEnc != "" && !fs.Changed("password") && !URIHasPassword(o.URI) {
+		pw, err := DecryptProfilePassword(p.PasswordEnc)
+		if err != nil {
+			return fmt.Errorf("profile %q: %w", o.Profile, err)
+		}
+		o.Password = pw
+		o.PasswordFromProfile = true
+		o.PromptPassword = false
+	} else if p.Password != "" && !fs.Changed("password") {
 		o.Password = p.Password
 		o.PasswordFromProfile = true
 		o.PromptPassword = false
@@ -697,6 +711,18 @@ func (o *Options) RedactedURI() string {
 // password-free connections return false.
 func (o *Options) HasPasswordToStrip() bool {
 	return o.Password != "" || o.PasswordExplicit || o.PasswordFromProfile || URIHasPassword(o.URI)
+}
+
+// ExtractPassword returns the plaintext password supplied via CLI flags,
+// a loaded profile, or an embedded URI password, if any.
+func (o *Options) ExtractPassword() string {
+	if o.Password != "" {
+		return o.Password
+	}
+	if pw, ok := URIPassword(o.URI); ok && pw != "" {
+		return pw
+	}
+	return ""
 }
 
 // ApplyResolvedPassword stores a password obtained from MONGO_GO_PASSWORD or an

@@ -222,7 +222,7 @@ mongo-go --nodb --shell --eval '\connect mongodb://localhost:27017/shop; use sho
 - **`--dry-run`**：仅在 stderr 预览写入（含 SQL `(matched: N)` 行数估算）而不执行（预览过写入时退出码 `4`）。
 - **破坏性确认**：交互式 REPL 中弹出确认；非 REPL 运行需显式加 `--yes`（否则退出码 `3`）。
 - **退出码**：`0` 成功 · `1` 查询/语法/运行时/缺密码错误 · `2` 参数用法错误 · `3` 安全拒绝 · `4` `--dry-run` 预览过写入。
-- **Profile 与密码**：密码解析优先级为 `-p <值>` > 裸 `-p`（交互提示，不回退环境变量）> `MONGO_GO_PASSWORD` > TTY 提示；`--save-profile` 自动剥离密码，绝不落盘明文凭据。
+- **Profile 与密码**：密码解析优先级为 `-p <值>` > 裸 `-p`（在 stderr 显示提示符且无回显，不回退环境变量）> Profile 加密保存的密码 > `MONGO_GO_PASSWORD` > TTY 提示；`--save-profile` 默认不保存密码，显式传入 `--save-password` 可将密码以本机绑定 `AES-256-GCM` 密文写入 `profiles.json`。
 
 完整的只读白名单、破坏性操作清单、`-p ... -- script.js` 用法及凭据脱敏边界见 [写保护、认证与 Profile 管理](docs/guides/zh/safety-and-auth.md)。
 
@@ -242,7 +242,7 @@ mongo-go --nodb --shell --eval '\connect mongodb://localhost:27017/shop; use sho
 | `--quiet` / `--nodb` | 静默启动横幅与首次提示 / 不连接数据库直接启动 | `false` |
 | `--json[=mode]` | 以 Extended JSON 输出（`relaxed` 或 `canonical`） | |
 | `--no-color` / `--no-history` | 禁用 ANSI 彩色（支持 `NO_COLOR`）/ 禁用持久历史（支持 `MONGO_GO_HISTORY`） | `false` |
-| `--profile` / `--save-profile` / `--list-profiles` / `--delete-profile` | 管理已保存的连接 Profile（绝不保存明文密码） | |
+| `--profile` / `--save-profile` / `--save-password` / `--list-profiles` / `--delete-profile` | 管理已保存的连接 Profile（绝不保存明文密码；`--save-password` 可显式启用本机绑定加密保存） | |
 | `--config` | 指定 Profile 配置文件路径（支持 `MONGO_GO_CONFIG`） | `~/.mongo-go/profiles.json` |
 | `--timeout` / `--connect-timeout` | 单次操作超时 / 初始连接与选主超时 | `30s` / `10s` |
 | `--slow-query` | 慢查询告警阈值（如 `500ms`、`1s`） | `0`（关闭） |

@@ -32,8 +32,11 @@ mongo-go --yes mongodb://127.0.0.1:27017/shop --eval 'DELETE FROM users;'
 Save and use connection profiles without storing plaintext passwords:
 
 ```bash
-# Save a profile (any password in URI or -p is stripped; never written to disk)
+# Save a profile without storing a password (default; any password in URI or -p is stripped)
 mongo-go --host db.example.com --port 27017 -u alice --authenticationDatabase admin --save-profile prod
+
+# Opt in to saving a machine-bound encrypted password (prompts interactively on stderr with no echo)
+mongo-go --host db.example.com --port 27017 -u alice --authenticationDatabase admin --save-profile prod --save-password
 
 # List and delete profiles
 mongo-go --list-profiles
@@ -100,11 +103,12 @@ In non-interactive JS runs, even if a script catches `SecurityError` in `try/cat
 Password sources are resolved in this priority order:
 
 1. Explicit `-p <value>` / `--password=<value>`
-2. Bare `-p` (explicitly requests an interactive password prompt; in non-TTY mode it exits with code `1` and does **not** fall back to `MONGO_GO_PASSWORD`)
-3. `MONGO_GO_PASSWORD` environment variable (used when a loaded profile or username needs a password)
-4. Interactive prompt on a TTY; in non-TTY mode the CLI exits with code `1` before connecting
+2. Bare `-p` (explicitly requests an interactive `Enter password: ` prompt on stderr with no echo; in non-TTY mode it exits with code `1` and does **not** fall back to `MONGO_GO_PASSWORD` or a saved profile password)
+3. Encrypted password saved in the loaded profile (`--save-profile --save-password`)
+4. `MONGO_GO_PASSWORD` environment variable (used when a loaded profile or username needs a password)
+5. Interactive prompt on a TTY (`Enter password: ` on stderr, no echo); in non-TTY mode the CLI exits with code `1` before connecting
 
-- **Profiles (`~/.mongo-go/profiles.json` or `--config` / `MONGO_GO_CONFIG`)**: `--save-profile` strips passwords from URIs and omits the `password` field, printing a warning on stderr when a password was provided/stripped. Legacy profiles containing plaintext passwords keep working with a one-time stderr warning; re-saving removes the secret.
+- **Profiles (`~/.mongo-go/profiles.json` or `--config` / `MONGO_GO_CONFIG`)**: `--save-profile` strips passwords by default and prints a stderr warning when a password was provided/stripped. Passing `--save-password` stores the password encrypted (`password_enc`, `AES-256-GCM`) with a key derived from the current machine and OS user (protecting against casual plaintext exposure and cross-machine file leaks, comparable to `mysql_config_editor`; for high-sensitivity production environments, prefer `MONGO_GO_PASSWORD` or interactive `-p`). Legacy profiles containing plaintext passwords keep working with a one-time stderr warning; re-saving removes the plaintext secret.
 - **`-p` argument parsing**: a `-p` immediately followed by a non-flag argument is treated as the password value (`-p <value>`). To pass a script path or positional target after the password, separate flags from positionals with `--` (for example, `mongo-go -u alice -p secret -- script.js`).
 - **Credential redaction**: password masking (`***`) covers connection URIs, `?password=` query parameters, single-line `db.auth("u","p")` calls (including string-mechanism calls such as `db.auth("u","p","SCRAM-SHA-256")` and `db.getSiblingDB("admin").auth(...)` / `connect(...).auth(...)`), profile listings, banners, driver/server errors, and REPL history (applied per line).
 
