@@ -6,10 +6,12 @@
 Output site/assets/demo.gif
 
 Set Shell "zsh"
-Set FontSize 15
-Set Width 1080
-Set Height 680
-Set Padding 20
+Set FontFamily "JetBrains Mono"
+Set FontSize 20
+Set LineHeight 1.15
+Set Width 1120
+Set Height 760
+Set Padding 22
 Set Framerate 30
 Set TypingSpeed 30ms
 Set Theme "Catppuccin Mocha"
