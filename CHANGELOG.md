@@ -7,18 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0-rc1] - 2026-12-21
+
 ### Added
 
-- **Task guides and shell completion guide (`docs/guides/en/`, `docs/guides/zh/`, `README.md`, `README_zh.md`)**:
+- **Go SDK roadmap & design draft (`docs/sdk-roadmap.md`)**: Documented the post-v1.0.0 plan for exposing a lightweight, zero-CLI-dependency `mongosql` compilation/execution package (`v1.1.0`), a standard `database/sql` driver (`v1.2.0`), and an optional headless engine SDK, while keeping `internal/` private during the `v1.0.0` GA stabilization cycle.
+- **Task guides and shell completion guide (`docs/guides/en/`, `docs/guides/zh/`, `README.md`, `README_zh.md`) (#44, #45)**:
   - Added seven bilingual task-oriented guides with a uniform structure (applicable scenarios, prerequisites, copyable commands, redacted expected output, parameters/defaults, troubleshooting, related commands/help): slow-query troubleshooting (`EXPLAIN ANALYZE SELECT` columns, `\format json` fields, `COLLSCAN`/index advice, `\watch --diff`), continuous observation (`\watch` syntax, TTY diff/`--diff-only`, non-TTY count requirement, `\out` exports, machine-readable formats disabling diff), init scripts & automation (`--shell init.js` vs `--eval`, non-zero failure without REPL, init `\connect`, cleared previous query and closed leftover `\out`, persistent `--readonly`, `--no-history`/`MONGO_GO_HISTORY`), multi-environment switching (`\connect` URI rules, failure preservation, URI-authoritative TLS including `?tls=false`, credential/history redaction, `\watch` reset), SQL mode getting started & migration (mysql/psql-style queries, three-valued `NULL`/missing-field semantics, same-database equality `JOIN` limits, unsupported syntax and rewrites, `_id` auto-conversion warning), REPL efficiency (Tab completion coverage, 30s cache TTL/200ms budget/≤20-doc field sampling, history 1000 entries/`~/.mongo-go_history`/legacy migration, `\e` with 1 MiB read cap, `\hints`/`\?`), and standalone shell completion installation/troubleshooting (`mongo-go completion bash|zsh|fish` temporary source and persistent bash-completion/`fpath`+`compinit`/fish installs, outer CLI vs REPL built-in completion, `--nodb` and common failure fixes).
-  - Added English "Task Guides" and Chinese "任务指南" indexes in `README.md`/`README_zh.md` linking all seven language-matched guides, with cross-links between each English/Chinese pair and to `docs/sql-support.md`, `docs/mongosh-compat.md`, `README.md`, and `README_zh.md`; corrected the init-script `\connect` example to use semicolons between shell meta-commands and documented the current field-sampling limitation with completion deadline contexts (newline-only init-command separation and completion sampling issues tracked in #42/#43, not changed in code).
+  - Streamlined `README.md`/`README_zh.md`, moving detailed references into `docs/guides/` and adding English "Task Guides" and Chinese "任务指南" indexes linking all seven language-matched guides.
   - Added a documentation test validating guide completeness, bilingual counterparts, relative links, code-fence language tags, key defaults, and control-character-free files.
 
-- **First-run hints and `\hints` (`internal/hints/`, `internal/engine/`, `cmd/mongo-go/`)**:
+- **First-run hints and `\hints` (`internal/hints/`, `internal/engine/`, `cmd/mongo-go/`) (#41)**:
   - The first interactive REPL startup now prints a five-line (header plus four entries) "Next steps" guide once after the banner and before the prompt, only listing capabilities that exist in this build (`\?`, a placeholder `SELECT ... LIMIT 5;` example, `EXPLAIN ANALYZE SELECT ...`, `\watch`, Tab completion, `\e`, `\history`, `\hints`); `--nodb` includes `\connect <uri>`. The guide is plain text with no ANSI colors, credentials, or host details.
   - Added the repeatable `\hints` shell meta-command (also listed in `\?`, `help("shell")`, `--help`, REPL completion candidates, shell command recognition, and the timing-skip table). Its output bypasses an active `\out` export and the pager, is never written to history, and works under `--readonly`/`--dry-run`.
   - First-run state is stored per user at `os.UserConfigDir()/mongo-go/seen-hints` (directory `0700`, file `0600`) with an injectable path for tests; a second startup does not show the guide, and write failures silently degrade to showing it without blocking startup. `--quiet`, non-TTY stdin/pipes, scripts, `--eval`, `--shell` init scripts, and `completion` never show the guide or consume the first-run state; `--shell` that successfully enters the interactive REPL counts as a normal startup. Runtime `\connect`, `use`, `\watch`, and the pager never repeat the guide.
   - Added unit/CLI tests for first-run once-only display, second-start suppression, repeatable `\hints`, `--quiet`/non-TTY/script/`--eval`/`--shell` init suppression without consuming state, `--shell` REPL entry, state file `0600`/directory `0700` permissions, write-failure degradation, `--nodb` `\connect` line, runtime non-repetition, `\out`/pager bypass, history exclusion, `--readonly`/`--dry-run`/`--no-color`, and capability/doc/control-character checks; updated English/Chinese READMEs, `--help`, `\?`, `help("shell")`, and CHANGELOG.
+
+### Changed
+
+- **Concise 80-column CLI & interactive help (`cmd/mongo-go/`, `internal/engine/`) (#50)**: Streamlined `--help` and interactive `help(...)` / `\?` output to a clean 80-column layout.
+- **Release workflow prerelease support (`.github/workflows/release.yml`)**: Automatically passes `--prerelease` to `gh release create` for prerelease tags (e.g. `v1.0.0-rc1`) and uses `versionsort.suffix=-` when computing changelog comparison tags.
+- **Landing page hero slogan (`docs/`) (#51)**: Redesigned hero slogan typography and hierarchy for bilingual zh/en views.
+
+### Fixed
+
+- **P0/P1/P2 stability, performance, and architecture hardening (#46, #47, #48, #49)**:
+  - Hardened `goja` JS execution (stack/file-size/load-depth caps and interrupt handling), SQL parser recursion depth limits, REPL completion sampling, and `WriteGuard` safety enforcement (#47).
+  - Implemented P1 performance and stability hardening across query execution, cursor tracking, and output paths (#48).
+  - Decomposed oversized `Engine` and internal files into focused modules and hardened persistent history file locking (#49).
+- **SQL keyword Tab completion casing (`internal/repl/`) (#52)**: Matched the user's typed prefix case when completing SQL keywords in the REPL.
 
 ## [0.9.0] - 2026-12-20
 

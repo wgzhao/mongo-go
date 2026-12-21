@@ -182,15 +182,8 @@ func TestGuidesDocumentationLinksAndStructure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read CHANGELOG.md: %v", err)
 	}
-	unreleased := string(changelog)
-	if idx := strings.Index(unreleased, "## [Unreleased]"); idx >= 0 {
-		unreleased = unreleased[idx:]
-		if next := strings.Index(unreleased, "\n## ["); next > 0 {
-			unreleased = unreleased[:next]
-		}
-	}
-	if !strings.Contains(unreleased, "docs/guides/en/") || !strings.Contains(unreleased, "docs/guides/zh/") {
-		t.Fatal("CHANGELOG [Unreleased] must mention the bilingual task guides")
+	if !strings.Contains(string(changelog), "docs/guides/en/") || !strings.Contains(string(changelog), "docs/guides/zh/") {
+		t.Fatal("CHANGELOG.md must mention the bilingual task guides")
 	}
 	for i, r := range string(changelog) {
 		if r == '\n' || r == '\r' || r == '\t' {

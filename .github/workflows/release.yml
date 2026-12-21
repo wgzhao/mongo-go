@@ -87,7 +87,7 @@ jobs:
             echo "Release ${TAG}" > release_notes.md
           fi
 
-          PREV_TAG="$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)"
+          PREV_TAG="$(git -c versionsort.suffix=- tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)"
           {
             echo ""
             echo "### Installation"
@@ -116,6 +116,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          PRERELEASE_ARGS=()
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE_ARGS+=(--prerelease)
+          fi
           gh release create "${GITHUB_REF_NAME}" dist/* \
             --title "${GITHUB_REF_NAME}" \
-            --notes-file release_notes.md
+            --notes-file release_notes.md \
+            "${PRERELEASE_ARGS[@]}"
