@@ -13,6 +13,8 @@
 
 [English](README.md) | [简体中文](README_zh.md)
 
+![mongo-go SQL 查询演示](site/assets/demo.gif)
+
 </div>
 
 ## 为什么选择 mongo-go？
