@@ -143,16 +143,19 @@ Docs: docs/mongosh-compat.md
 Profile collection field types, presence rates, and sample values.
 
 Usage:
-  DESCRIBE <coll> [LIMIT n]   (aliases: DESC, \d <coll> [n])
+  DESCRIBE <coll> [LIMIT n]    Fast sampling via latest _id docs (default n=20)
+  DESCRIBE <coll> SAMPLE [n]   Explicit MongoDB $sample random sampling
+  (aliases: DESC, \d <coll> [n | LIMIT n | SAMPLE [n]])
 
 Notes:
-  - Default sample size n=100 (valid range 1-10000).
+  - Default sample size n=20 (valid range 1-10000); bounded to 5s server timeout.
   - Expands up to 2 nested levels, max 200 fields, 80-char example truncation.
   - Nonexistent collection errors with exit code 1.
 `),
 		examples: []string{
 			`DESCRIBE users`,
-			`DESCRIBE orders LIMIT 200`,
+			`DESCRIBE orders LIMIT 50`,
+			`DESCRIBE orders SAMPLE 100`,
 			`\d users 50`,
 		},
 	},

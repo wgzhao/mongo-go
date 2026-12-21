@@ -653,7 +653,7 @@ func (e *Engine) handleDescribe(cmd describeCommand) error {
 		return fmt.Errorf("Collection %q not found.", ns)
 	}
 
-	sampleRes, err := backend.SampleDocuments(ctx, dbName, cmd.collection, cmd.sampleSize)
+	sampleRes, err := backend.SampleDocuments(ctx, dbName, cmd.collection, cmd.sampleSize, cmd.random)
 	if err != nil {
 		if isNamespaceNotFound(err) {
 			return fmt.Errorf("Collection %q not found.", ns)
@@ -699,6 +699,8 @@ func (e *Engine) handleDescribe(cmd describeCommand) error {
 	switch {
 	case sampleRes.RandomSample:
 		scanKind = "random sample"
+	case sampleRes.LatestSample:
+		scanKind = "latest sample"
 	case sampleRes.PartialScan:
 		scanKind = "partial scan"
 	}

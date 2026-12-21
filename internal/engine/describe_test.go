@@ -37,6 +37,7 @@ type mockInspectBackend struct {
 	existsCalls       int
 	sampleCalls       int
 	sampleLimit       int
+	sampleRandom      bool
 	sampleDB          string
 	sampleColl        string
 	sampleHasDeadline bool
@@ -53,9 +54,10 @@ func (m *mockInspectBackend) CollectionExists(ctx context.Context, dbName, collN
 	return m.exists, m.checked, m.existsErr
 }
 
-func (m *mockInspectBackend) SampleDocuments(ctx context.Context, dbName, collName string, limit int) (InspectSampleResult, error) {
+func (m *mockInspectBackend) SampleDocuments(ctx context.Context, dbName, collName string, limit int, random bool) (InspectSampleResult, error) {
 	m.sampleCalls++
 	m.sampleLimit = limit
+	m.sampleRandom = random
 	m.sampleDB = dbName
 	m.sampleColl = collName
 	if _, ok := ctx.Deadline(); ok {
@@ -124,37 +126,42 @@ func fixedProfileBackend() *mockInspectBackend {
 
 func TestParseDescribeCommand(t *testing.T) {
 	valid := []struct {
-		input     string
-		wantColl  string
-		wantLimit int
+		input      string
+		wantColl   string
+		wantLimit  int
+		wantRandom bool
 	}{
-		{"DESCRIBE users", "users", 100},
-		{"describe users;", "users", 100},
-		{"DESC users", "users", 100},
-		{"desc users;", "users", 100},
-		{"DesC `users`", "users", 100},
-		{`DESCRIBE "my coll"`, "my coll", 100},
-		{`\d users`, "users", 100},
-		{`\d users;`, "users", 100},
-		{`\d users 50`, "users", 50},
-		{`\d users LIMIT 25;`, "users", 25},
-		{"DESCRIBE users LIMIT 500", "users", 500},
-		{"DESC users LIMIT 10000", "users", 10000},
-		{"DESC users SAMPLE 20", "users", 20},
-		{"DESC desc", "desc", 100},
-		{"DESCRIBE desc", "desc", 100},
-		{"-- c\nDESC users", "users", 100},
-		{"/* c */ DESC users;", "users", 100},
-		{"-- c\n/* d */ DESCRIBE desc", "desc", 100},
-		{"  DESC   orders  LIMIT  7  ", "orders", 7},
+		{"DESCRIBE users", "users", 20, false},
+		{"describe users;", "users", 20, false},
+		{"DESC users", "users", 20, false},
+		{"desc users;", "users", 20, false},
+		{"DesC `users`", "users", 20, false},
+		{`DESCRIBE "my coll"`, "my coll", 20, false},
+		{`\d users`, "users", 20, false},
+		{`\d users;`, "users", 20, false},
+		{`\d users 50`, "users", 50, false},
+		{`\d users LIMIT 25;`, "users", 25, false},
+		{`\d users SAMPLE`, "users", 20, true},
+		{`\d users SAMPLE 50`, "users", 50, true},
+		{"DESCRIBE users LIMIT 500", "users", 500, false},
+		{"DESC users LIMIT 10000", "users", 10000, false},
+		{"DESCRIBE users SAMPLE", "users", 20, true},
+		{"DESC users SAMPLE 20", "users", 20, true},
+		{"DESC users SAMPLE 100", "users", 100, true},
+		{"DESC desc", "desc", 20, false},
+		{"DESCRIBE desc", "desc", 20, false},
+		{"-- c\nDESC users", "users", 20, false},
+		{"/* c */ DESC users;", "users", 20, false},
+		{"-- c\n/* d */ DESCRIBE desc", "desc", 20, false},
+		{"  DESC   orders  LIMIT  7  ", "orders", 7, false},
 	}
 	for _, tc := range valid {
 		cmd, matched, err := parseDescribeCommand(tc.input)
 		if err != nil || !matched {
 			t.Fatalf("parseDescribeCommand(%q) = (%+v, %v, %v), want matched with no error", tc.input, cmd, matched, err)
 		}
-		if cmd.collection != tc.wantColl || cmd.sampleSize != tc.wantLimit {
-			t.Fatalf("parseDescribeCommand(%q) = %+v, want coll=%q limit=%d", tc.input, cmd, tc.wantColl, tc.wantLimit)
+		if cmd.collection != tc.wantColl || cmd.sampleSize != tc.wantLimit || cmd.random != tc.wantRandom {
+			t.Fatalf("parseDescribeCommand(%q) = %+v, want coll=%q limit=%d random=%v", tc.input, cmd, tc.wantColl, tc.wantLimit, tc.wantRandom)
 		}
 		if !IsDescribeCommand(tc.input) {
 			t.Fatalf("IsDescribeCommand(%q) = false, want true", tc.input)
@@ -167,11 +174,15 @@ func TestParseDescribeCommand(t *testing.T) {
 	}{
 		{"DESCRIBE users LIMIT 0", "out of range"},
 		{"DESC users LIMIT 99999", "out of range"},
+		{"DESCRIBE users SAMPLE 0", "out of range"},
+		{"DESCRIBE users SAMPLE 10001", "out of range"},
 		{"\\d users 10001", "out of range"},
 		{"\\d users -1", "out of range"},
 		{"DESCRIBE users LIMIT abc", "expected an integer"},
+		{"DESCRIBE users SAMPLE abc", "expected an integer"},
 		{"DESC users LIMIT 1.5", "expected an integer"},
 		{"DESCRIBE users LIMIT", "LIMIT requires"},
+		{"DESCRIBE users SAMPLE 5 extra", `unexpected argument "extra" after SAMPLE`},
 		{"DESCRIBE", "usage:"},
 		{"\\d", "usage:"},
 		{"DESCRIBE users extra", "unexpected argument"},
@@ -996,11 +1007,27 @@ func TestBuildSamplePipelineAndBackendDeadline(t *testing.T) {
 		t.Fatalf("pipeline[0] = %#v, want $sample", pipeline[0])
 	}
 	sizeDoc, ok := stage[0].Value.(bson.D)
-	if !ok || len(sizeDoc) != 1 || sizeDoc[0].Key != "size" || sizeDoc[0].Value != 100 {
-		t.Fatalf("$sample stage = %#v, want {size: 100}", stage[0].Value)
+	if !ok || len(sizeDoc) != 1 || sizeDoc[0].Key != "size" || sizeDoc[0].Value != DefaultDescribeSampleSize {
+		t.Fatalf("$sample stage = %#v, want {size: %d}", stage[0].Value, DefaultDescribeSampleSize)
 	}
 
-	eng, _, _ := newInspectTestEngine(t)
+	// withDescribeSampleTimeout caps long contexts to DefaultDescribeMaxTime and preserves shorter deadlines.
+	longCtx, longCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer longCancel()
+	cappedCtx, cappedCancel := withDescribeSampleTimeout(longCtx)
+	defer cappedCancel()
+	if dl, ok := cappedCtx.Deadline(); !ok || time.Until(dl) > DefaultDescribeMaxTime+100*time.Millisecond {
+		t.Fatalf("expected timeout capped to %v, got remaining %v", DefaultDescribeMaxTime, time.Until(dl))
+	}
+	shortCtx, shortCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer shortCancel()
+	keptCtx, keptCancel := withDescribeSampleTimeout(shortCtx)
+	defer keptCancel()
+	if dl, ok := keptCtx.Deadline(); !ok || time.Until(dl) > 300*time.Millisecond {
+		t.Fatalf("expected shorter parent deadline preserved, got remaining %v", time.Until(dl))
+	}
+
+	eng, out, _ := newInspectTestEngine(t)
 	backend := fixedProfileBackend()
 	eng.SetInspectBackend(backend)
 	if _, err := eng.Eval("DESCRIBE users"); err != nil {
@@ -1009,27 +1036,47 @@ func TestBuildSamplePipelineAndBackendDeadline(t *testing.T) {
 	if !backend.sampleHasDeadline {
 		t.Fatal("describe sampler context must carry a deadline from OpContext")
 	}
-	if backend.sampleLimit != 100 || backend.sampleDB != "test" || backend.sampleColl != "users" {
-		t.Fatalf("unexpected sampler args: limit=%d db=%q coll=%q", backend.sampleLimit, backend.sampleDB, backend.sampleColl)
+	if backend.sampleLimit != DefaultDescribeSampleSize || backend.sampleRandom || backend.sampleDB != "test" || backend.sampleColl != "users" {
+		t.Fatalf("unexpected sampler args: limit=%d random=%v db=%q coll=%q", backend.sampleLimit, backend.sampleRandom, backend.sampleDB, backend.sampleColl)
 	}
 
-	// Explicit LIMIT / \d n / SAMPLE n propagate to the sampler.
+	// Verify LatestSample renders "(latest sample)".
+	out.Reset()
+	latestBackend := newMockInspectBackend()
+	latestBackend.sample = InspectSampleResult{
+		Docs:           fixedProfileDocs(),
+		TotalDocs:      250,
+		LatestSample:   true,
+		TotalEstimated: true,
+	}
+	eng.SetInspectBackend(latestBackend)
+	if _, err := eng.Eval("DESCRIBE users"); err != nil {
+		t.Fatalf("DESCRIBE users (latest sample): %v", err)
+	}
+	if !strings.Contains(out.String(), "Sampled 2 of ~250 documents (latest sample)") {
+		t.Fatalf("expected latest sample summary, got:\n%s", out.String())
+	}
+
+	// Explicit LIMIT / \d n / SAMPLE [n] propagate limit and random mode to the sampler.
 	for _, tc := range []struct {
-		cmd  string
-		want int
+		cmd        string
+		want       int
+		wantRandom bool
 	}{
-		{"DESC users LIMIT 25", 25},
-		{"\\d users 10", 10},
-		{"DESCRIBE users SAMPLE 5", 5},
-		{"\\d users LIMIT 10000", 10000},
+		{"DESC users LIMIT 25", 25, false},
+		{"\\d users 10", 10, false},
+		{"DESCRIBE users SAMPLE", DefaultDescribeSampleSize, true},
+		{"DESCRIBE users SAMPLE 5", 5, true},
+		{"\\d users SAMPLE 15", 15, true},
+		{"\\d users LIMIT 10000", 10000, false},
 	} {
 		m := fixedProfileBackend()
 		eng.SetInspectBackend(m)
 		if _, err := eng.Eval(tc.cmd); err != nil {
 			t.Fatalf("Eval(%q): %v", tc.cmd, err)
 		}
-		if m.sampleLimit != tc.want {
-			t.Fatalf("Eval(%q) sampler limit = %d, want %d", tc.cmd, m.sampleLimit, tc.want)
+		if m.sampleLimit != tc.want || m.sampleRandom != tc.wantRandom {
+			t.Fatalf("Eval(%q) sampler = (limit=%d, random=%v), want (limit=%d, random=%v)", tc.cmd, m.sampleLimit, m.sampleRandom, tc.want, tc.wantRandom)
 		}
 	}
 

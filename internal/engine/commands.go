@@ -382,7 +382,7 @@ func (e *Engine) printHelp() {
   use <db>                     Switch current database
   show collections / tables    List collections in current database
   show indexes [from|on] <c>   List indexes on a collection
-  DESCRIBE / \d <c> [LIMIT n]  Profile collection schema (default n=100)
+  DESCRIBE / \d <c> [LIMIT n]  Profile collection schema (default n=20; SAMPLE for random)
   show users / roles           List users or roles in current database
   show profile                 Show 5 recent system.profile entries
   show log [global|rs]         Show recent server log entries

@@ -144,7 +144,7 @@ hint: see the SQL support matrix (docs/sql-support.md / help("sql")) (暂不支�
 | --- | --- |
 | `SHOW TABLES` / `\dt` | `show collections` or `show tables` |
 | `USE db` / `\c db` | shell `use db` or `\connect mongodb://host/db` |
-| `DESCRIBE t` / `\d t` | `DESCRIBE <coll> [LIMIT n]` / `DESC` / `\d <coll> [n]` |
+| `DESCRIBE t` / `\d t` | `DESCRIBE <coll> [LIMIT n \| SAMPLE [n]]` / `DESC` / `\d <coll> [n]` |
 | mysql `\G` | `\format vertical` (alias `\format v`) |
 | `LIMIT offset, count` / `LIMIT count OFFSET offset` | both forms supported |
 | `LIKE` / `ILIKE` / `ESCAPE 'c'` | supported; pattern anchored (`^...$`), `%` any run, `_` one char, regex metacharacters quoted |
@@ -190,7 +190,7 @@ hint: see the SQL support matrix (docs/sql-support.md / help("sql")) (暂不支�
 
 ### Schema & index inspection (`DESCRIBE` / `SHOW INDEXES`)
 
-- **`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`**: default sample limit is `100` (allowed range `1-10000`). The document total comes from MongoDB `EstimatedDocumentCount`: when estimated `M <= N`, up to `N+1` docs are read to verify exhaustion (exhausted scans are labeled `(full scan)` with an exact total; otherwise only the first `N` are analyzed and labeled `(partial scan)` with `~M >= N`); when `M > N`, MongoDB `$sample` with size `N` is used and labeled `(random sample)` with estimated total `~M`. Expands up to 2 nested levels (`a -> a.b -> a.b.c`), truncates examples to 80 chars, and caps display at 200 fields. Sampling metadata goes to stderr for `json`/`csv`/`tsv` and any `\out` export.
+- **`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n | SAMPLE [n]]`**: default sample limit is `20` (allowed range `1-10000`, capped at a `5s` server-side timeout). The document total comes from MongoDB `EstimatedDocumentCount`: by default, when estimated `M <= N`, up to `N+1` docs are read to verify exhaustion (exhausted scans are labeled `(full scan)` with an exact total; otherwise only the first `N` are analyzed and labeled `(partial scan)` with `~M >= N`); when `M > N`, fast `_id`-descending sampling (`find().sort({_id: -1}).limit(N)`) is used and labeled `(latest sample)` to avoid expensive `$sample` scans on large collections (automatically falling back to `find().limit(N)` when `_id` sorting is unavailable). Pass `SAMPLE [n]` explicitly to run MongoDB `$sample(size=N)` random sampling, labeled `(random sample)`. Estimated totals are shown as `~M`. Expands up to 2 nested levels (`a -> a.b -> a.b.c`), truncates examples to 80 chars, and caps display at 200 fields. Sampling metadata goes to stderr for `json`/`csv`/`tsv` and any `\out` export.
 - **Standalone `desc` identifier**: a bare `desc` statement (trailing `;`/whitespace/comment only) is parsed as `DESC` and reports a missing-collection syntax error; JS expressions such as `desc = 1`, `desc()`, `desc.x`, `var desc = 1`, `print(desc)`, and `db.desc.find()` keep executing as JS.
 - **`SHOW INDEXES [FROM|ON] <coll>`**: nonexistent collections return `Collection "<db>.<coll>" not found.` (exit `1`), matching `DESCRIBE`; an existing collection with no indexes returns a friendly empty result (exit `0`). JSON output uses consistent column types (`unique`/`sparse`/`hidden` booleans, `v`/`expireAfterSeconds` numbers or `null`, `partialFilterExpression` JSON object or `null`).
 

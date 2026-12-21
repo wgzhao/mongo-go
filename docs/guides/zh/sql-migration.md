@@ -144,7 +144,7 @@ hint: see the SQL support matrix (docs/sql-support.md / help("sql")) (暂不支�
 | --- | --- |
 | `SHOW TABLES` / `\dt` | `show collections` 或 `show tables` |
 | `USE db` / `\c db` | Shell 命令 `use db` 或 `\connect mongodb://host/db` |
-| `DESCRIBE t` / `\d t` | `DESCRIBE <coll> [LIMIT n]` / `DESC` / `\d <coll> [n]` |
+| `DESCRIBE t` / `\d t` | `DESCRIBE <coll> [LIMIT n \| SAMPLE [n]]` / `DESC` / `\d <coll> [n]` |
 | mysql `\G` | `\format vertical`（别名 `\format v`） |
 | `LIMIT offset, count` / `LIMIT count OFFSET offset` | 两种写法都支持 |
 | `LIKE` / `ILIKE` / `ESCAPE 'c'` | 支持；模式锚定 `^...$`，`%` 任意长度、`_` 单字符，正则元字符会转义 |
@@ -190,7 +190,7 @@ hint: see the SQL support matrix (docs/sql-support.md / help("sql")) (暂不支�
 
 ### 字段画像与索引查看（`DESCRIBE` / `SHOW INDEXES`）
 
-- **`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n]`**：默认采样 `100` 条（显式 `LIMIT` 合法范围 `1-10000`）。集合总数来自 MongoDB `EstimatedDocumentCount`（估算值）：当估算 `M <= N` 时最多读取 `N+1` 条以确认是否耗尽（仅确认耗尽时标注 `(full scan)` 与精确总数；若实际存在 `N+1` 条，则只分析前 `N` 条并标注 `(partial scan)`，且 `~M` 不低于 `N`）；当 `M > N` 时使用 `$sample(size=N)` 并标注 `(random sample)`，估算总数统一显示为 `~M`。最多展开两层嵌套（`a -> a.b -> a.b.c`），示例值截断至 80 字符，最多展示 200 个字段；`json`/`csv`/`tsv` 或任意 `\out` 导出时采样元信息统一输出到 stderr。
+- **`DESCRIBE` / `DESC` / `\d <coll> [LIMIT n | SAMPLE [n]]`**：默认采样 `20` 条（合法范围 `1-10000`，服务端超时上限 `5s`）。集合总数来自 MongoDB `EstimatedDocumentCount`（估算值）：默认模式下，当估算 `M <= N` 时最多读取 `N+1` 条以确认是否耗尽（仅确认耗尽时标注 `(full scan)` 与精确总数；若实际存在 `N+1` 条，则只分析前 `N` 条并标注 `(partial scan)`，且 `~M` 不低于 `N`）；当 `M > N` 时默认走 `_id` 倒序快速采样（`find().sort({_id: -1}).limit(N)`）并标注 `(latest sample)`，避免大表 `$sample` 扫描带来的高负载（不支持 `_id` 排序时自动回退为 `find().limit(N)`）。需要随机抽样时可显式指定 `SAMPLE [n]`（触发 `$sample(size=N)` 并标注 `(random sample)`）。估算总数统一显示为 `~M`；最多展开两层嵌套（`a -> a.b -> a.b.c`），示例值截断至 80 字符，最多展示 200 个字段；`json`/`csv`/`tsv` 或任意 `\out` 导出时采样元信息统一输出到 stderr。
 - **独立 `desc` 标识符**：裸 `desc`/`DESCRIBE` 语句（仅含尾随分号/空白/注释）会识别为缺少集合名的语法错误并给出行列号与修复提示；`desc = 1`、`desc()`、`desc.x`、`var desc = 1`、`print(desc)`、`db.desc.find()` 等表达式仍按 JS 执行。
 - **`SHOW INDEXES [FROM|ON] <coll>`**：不存在的集合报错 `Collection "<db>.<coll>" not found.`（退出码 `1`，与 `DESCRIBE` 一致），存在但无索引时输出友好空结果（退出码 `0`）。JSON 输出保持列类型一致（`unique`/`sparse`/`hidden` 为布尔值，`v`/`expireAfterSeconds` 为数字或 `null`，`partialFilterExpression` 为 JSON 对象或 `null`）。
 
