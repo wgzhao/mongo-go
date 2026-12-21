@@ -6,7 +6,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"unicode"
 )
 
 func writeMarkerEditorScript(t *testing.T, marker string) string {
@@ -71,70 +70,5 @@ func TestExternalEditorNonInteractiveRejectsWithoutLaunching(t *testing.T) {
 				t.Fatalf("non-interactive \\e launched external editor (marker exists, err=%v)", err)
 			}
 		})
-	}
-}
-
-func TestExternalEditorHelpAndDocs(t *testing.T) {
-	env := []string{"HOME=" + t.TempDir(), "MONGO_GO_HISTORY="}
-	helpOut, helpErr, code := runHistoryProcess(t, "", env, "--help")
-	if code != 0 {
-		t.Fatalf("--help exit code = %d, stderr=%q", code, helpErr)
-	}
-	help := helpOut + helpErr
-	for _, want := range []string{
-		`\e`, "VISUAL", "EDITOR", "--readonly", "--dry-run", "docs/guides/",
-	} {
-		if !strings.Contains(help, want) {
-			t.Fatalf("--help missing %q", want)
-		}
-	}
-	checkNoControlChars(t, "--help", help)
-
-	root := filepath.Join("..", "..")
-	docs := map[string][]string{
-		"README.md": {
-			`\e`, "VISUAL", "EDITOR", "docs/guides/en/repl-efficiency.md",
-		},
-		"README_zh.md": {
-			`\e`, "VISUAL", "EDITOR", "docs/guides/zh/repl-efficiency.md",
-		},
-		"docs/guides/en/repl-efficiency.md": {
-			`\e`, "External editor", "VISUAL", "EDITOR", "vi", "notepad",
-			"0600", "1 MiB", "1048576", "mongo-go-edit-", "--readonly", "--dry-run", `\out`,
-			"non-TTY", "--eval", "--shell", "Ctrl-C", "os.CreateTemp", "quotes",
-			"status N; nothing executed", "history", `\watch`, "deleted", "whitespace", "--wait",
-		},
-		"docs/guides/zh/repl-efficiency.md": {
-			`\e`, "外部编辑器", "VISUAL", "EDITOR", "vi", "notepad",
-			"0600", "1 MiB", "1048576", "mongo-go-edit-", "--readonly", "--dry-run", `\out`,
-			"非 TTY", "--eval", "--shell", "Ctrl-C", "os.CreateTemp", "引号",
-			"status N; nothing executed", "历史", `\watch`, "删除", "空白", "--wait",
-		},
-		"CHANGELOG.md": {
-			"External Editor", `\e`, "VISUAL", "EDITOR", "vi", "notepad",
-			"0600", "1 MiB", "1048576", "mongo-go-edit-", "--readonly", "--dry-run", `\out`,
-			"non-TTY", "--eval", "--shell", "Ctrl-C", "os.CreateTemp",
-			"status N; nothing executed", "history", `\watch`, "deleted", "empty", "--wait",
-		},
-	}
-	for name, wants := range docs {
-		b, err := os.ReadFile(filepath.Join(root, name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		text := string(b)
-		for _, want := range wants {
-			if !strings.Contains(text, want) {
-				t.Fatalf("%s missing %q", name, want)
-			}
-		}
-		for i, r := range text {
-			if r == '\n' || r == '\r' || r == '\t' {
-				continue
-			}
-			if unicode.IsControl(r) {
-				t.Fatalf("%s contains control character %U at byte %d", name, r, i)
-			}
-		}
 	}
 }

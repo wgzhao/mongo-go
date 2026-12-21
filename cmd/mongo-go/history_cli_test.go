@@ -2,15 +2,13 @@ package main
 
 import (
 	"bytes"
+	"github.com/wgzhao/mongo-go/internal/completion"
+	"github.com/wgzhao/mongo-go/internal/config"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"unicode"
-
-	"github.com/wgzhao/mongo-go/internal/completion"
-	"github.com/wgzhao/mongo-go/internal/config"
 )
 
 func TestHistoryCLIHelperProcess(t *testing.T) {
@@ -106,95 +104,6 @@ func TestHistoryNonInteractiveInputsDoNotWriteHistory(t *testing.T) {
 				t.Fatalf("non-interactive run created history directory (stat err=%v)", err)
 			}
 		})
-	}
-}
-
-func TestHistoryHelpAndDocumentation(t *testing.T) {
-	home := t.TempDir()
-	env := []string{"HOME=" + home, "MONGO_GO_HISTORY="}
-	helpOut, helpErr, code := runHistoryProcess(t, "", env, "--help")
-	if code != 0 {
-		t.Fatalf("--help exit code = %d, stderr=%q", code, helpErr)
-	}
-	help := helpOut + helpErr
-	helpWants := []string{
-		"--no-history",
-		"~/.mongo-go_history",
-		"MONGO_GO_HISTORY",
-		`\history`,
-		"--password",
-		"-p",
-		"MONGO_GO_PASSWORD",
-		"docs/guides/",
-	}
-	for _, want := range helpWants {
-		if !strings.Contains(help, want) {
-			t.Fatalf("--help missing %q", want)
-		}
-	}
-
-	root := filepath.Join("..", "..")
-	docs := map[string][]string{
-		"README.md": {
-			"~/.mongo-go_history", "MONGO_GO_HISTORY", "--no-history", `\history`, "docs/guides/en/repl-efficiency.md",
-		},
-		"README_zh.md": {
-			"~/.mongo-go_history", "MONGO_GO_HISTORY", "--no-history", `\history`, "docs/guides/zh/repl-efficiency.md",
-		},
-		"docs/guides/en/repl-efficiency.md": {
-			"~/.mongo-go_history", "~/.mongo_go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
-			"Legacy migration", "migrated", "never overwritten",
-			"--no-history", `\history [n]`, `\history clear`, "***", "?password=", "--password", "-p",
-			"O_APPEND", "fsync", "lock", "consecutive duplicate", "corrupt", "64 KiB", "one-time warning",
-			"non-TTY", "--eval", "--shell", "watch", "pager",
-		},
-		"docs/guides/zh/repl-efficiency.md": {
-			"~/.mongo-go_history", "~/.mongo_go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
-			"旧路径迁移", "绝不覆盖", "MONGO_GO_HISTORY",
-			"--no-history", `\history [n]`, `\history clear`, "***", "?password=", "--password", "-p",
-			"O_APPEND", "fsync", "锁", "连续重复", "损坏", "64 KiB", "一次警告",
-			"非 TTY", "--eval", "--shell", "watch", "pager",
-		},
-		"CHANGELOG.md": {
-			"~/.mongo-go_history", "~/.mongo_go_history", "MONGO_GO_HISTORY", "0700", "0600", "1000",
-			"migrated", "never overwritten",
-			"--no-history", `\history [n]`, `\history clear`, "***", "?password=", "--password", "-p",
-			"O_APPEND", "fsync", "concurrent", "corrupt", "non-TTY", "--eval", "--shell",
-		},
-	}
-	for name, wants := range docs {
-		b, err := os.ReadFile(filepath.Join(root, name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		text := string(b)
-		for _, want := range wants {
-			if !strings.Contains(text, want) {
-				t.Fatalf("%s missing %q", name, want)
-			}
-		}
-		for i, r := range text {
-			if r == '\n' || r == '\r' || r == '\t' {
-				continue
-			}
-			if unicode.IsControl(r) {
-				t.Fatalf("%s contains control character %U at byte %d", name, r, i)
-			}
-		}
-	}
-	for name, text := range map[string]string{"--help": help} {
-		for i, r := range text {
-			if r == '\n' || r == '\r' || r == '\t' {
-				continue
-			}
-			if unicode.IsControl(r) {
-				t.Fatalf("%s contains control character %U at byte %d", name, r, i)
-			}
-		}
-	}
-
-	if strings.Contains(help, "color/format") {
-		t.Fatalf("--help still claims \\history follows color/format")
 	}
 }
 

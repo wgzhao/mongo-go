@@ -19,6 +19,7 @@ import (
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/output"
 	"github.com/wgzhao/mongo-go/internal/sql"
+	"runtime"
 )
 
 func TestIsIncomplete(t *testing.T) {
@@ -1529,4 +1530,146 @@ func TestExecuteSingleUpsertDuplicateKeyHandling(t *testing.T) {
 			t.Fatalf("expected upserted result, got res=%#v err=%v", res, err)
 		}
 	})
+}
+
+func newNoDBHardeningEngine(t *testing.T) (*Engine, *bytes.Buffer) {
+	t.Helper()
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	var buf bytes.Buffer
+	return New(sess, output.New(&buf, "", false)), &buf
+}
+
+func TestInterruptJSWhileLoop(t *testing.T) {
+	eng, buf := newNoDBHardeningEngine(t)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := eng.Eval("while (true) {}")
+		done <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !eng.InterruptJS() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for JS execution to become interruptible")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error when interrupting infinite loop, got nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("infinite JS loop did not terminate after InterruptJS")
+	}
+
+	// Engine must recover cleanly for subsequent evaluations.
+	buf.Reset()
+	if _, err := eng.Eval("1 + 2"); err != nil {
+		t.Fatalf("subsequent Eval failed after interrupt: %v", err)
+	}
+	if !strings.Contains(buf.String(), "3") {
+		t.Fatalf("expected 3 in output, got %q", buf.String())
+	}
+}
+
+func TestInterruptJSSleep(t *testing.T) {
+	eng, buf := newNoDBHardeningEngine(t)
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := eng.Eval("sleep(60000)")
+		done <- err
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !eng.InterruptJS() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for sleep() to become interruptible")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("expected error when interrupting sleep(), got nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sleep() did not terminate after InterruptJS")
+	}
+
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("sleep() took too long to interrupt: %v", elapsed)
+	}
+
+	buf.Reset()
+	if _, err := eng.Eval("40 + 2"); err != nil {
+		t.Fatalf("subsequent Eval failed after sleep interrupt: %v", err)
+	}
+	if !strings.Contains(buf.String(), "42") {
+		t.Fatalf("expected 42 in output, got %q", buf.String())
+	}
+}
+
+func TestJSCallStackLimit(t *testing.T) {
+	eng, _ := newNoDBHardeningEngine(t)
+	_, err := eng.Eval("(function f() { return f(); })()")
+	if err == nil {
+		t.Fatal("expected stack overflow error, got nil")
+	}
+}
+
+func TestReadBoundedFileLimits(t *testing.T) {
+	dir := t.TempDir()
+	small := filepath.Join(dir, "small.txt")
+	if err := os.WriteFile(small, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	data, err := readBoundedFile(small, 10)
+	if err != nil {
+		t.Fatalf("unexpected error reading small file: %v", err)
+	}
+	if string(data) != "hello" {
+		t.Fatalf("expected 'hello', got %q", string(data))
+	}
+
+	if _, err := readBoundedFile(small, 3); err == nil || !strings.Contains(err.Error(), "exceeds maximum allowed size") {
+		t.Fatalf("expected size limit error, got %v", err)
+	}
+
+	// Directory is not a regular file.
+	if _, err := readBoundedFile(dir, 1024); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+		t.Fatalf("expected non-regular file error for directory, got %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		if _, err := readBoundedFile("/dev/zero", 1024); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+			t.Fatalf("expected non-regular file error for /dev/zero, got %v", err)
+		}
+	}
+}
+
+func TestLoadRecursionDepthLimit(t *testing.T) {
+	eng, _ := newNoDBHardeningEngine(t)
+	dir := t.TempDir()
+	self := filepath.Join(dir, "self.js")
+	script := "load(" + `"` + filepath.ToSlash(self) + `"` + ");\n"
+	if err := os.WriteFile(self, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := eng.EvalFile(self)
+	if err == nil || !strings.Contains(err.Error(), "maximum nesting depth") {
+		t.Fatalf("expected maximum nesting depth error, got %v", err)
+	}
 }

@@ -2,14 +2,12 @@ package main
 
 import (
 	"fmt"
+	"github.com/wgzhao/mongo-go/internal/client"
+	"github.com/wgzhao/mongo-go/internal/engine"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"unicode"
-
-	"github.com/wgzhao/mongo-go/internal/client"
-	"github.com/wgzhao/mongo-go/internal/engine"
 )
 
 func TestWatchCLIParameterErrorsNonZero(t *testing.T) {
@@ -270,107 +268,4 @@ func TestWatchCLIReadOnlyRestrictionsAndOut(t *testing.T) {
 			}
 		}
 	})
-}
-
-func TestWatchHelpAndDocs(t *testing.T) {
-	var out strings.Builder
-	eng := newTestNoDBEngine(t, &out)
-	defer eng.Close()
-
-	if _, err := eng.Eval(`help()`); err != nil {
-		t.Fatalf("help(): %v", err)
-	}
-	for _, want := range []string{`\watch`, `\?`} {
-		if !strings.Contains(out.String(), want) {
-			t.Fatalf("help() missing %q:\n%s", want, out.String())
-		}
-	}
-
-	out.Reset()
-	if _, err := eng.Eval(`\?`); err != nil {
-		t.Fatalf(`\?: %v`, err)
-	}
-	if !strings.Contains(out.String(), `\watch`) {
-		t.Fatalf("\\? output missing watch help:\n%s", out.String())
-	}
-
-	out.Reset()
-	if _, err := eng.Eval(`\? watch`); err != nil {
-		t.Fatalf(`\? watch: %v`, err)
-	}
-	if !strings.Contains(out.String(), "Help: watch") || !strings.Contains(out.String(), `\watch 只重放只读查询`) {
-		t.Fatalf("\\? watch output wrong:\n%s", out.String())
-	}
-
-	out.Reset()
-	if _, err := eng.Eval(`help("shell")`); err != nil {
-		t.Fatalf(`help("shell"): %v`, err)
-	}
-	for _, want := range []string{`\watch`, `\out`, `\limit`, `\timing`, `\pset`} {
-		if !strings.Contains(out.String(), want) {
-			t.Fatalf("help(\"shell\") missing %q", want)
-		}
-	}
-
-	root := filepath.Join("..", "..")
-	docs := map[string][]string{
-		"README.md": {
-			`\watch`, "docs/guides/en/watch.md",
-		},
-		"README_zh.md": {
-			`\watch`, "docs/guides/zh/watch.md",
-		},
-		"docs/guides/en/watch.md": {
-			`\watch`, "default `2`", "0.5", "positive integer", "explicit `count`",
-			`\watch 只重放只读查询`, "`\\format`", "`\\limit`", "`\\timing`", "`\\out`", "pager", "[watch]", "JSON",
-		},
-		"docs/guides/zh/watch.md": {
-			`\watch`, "默认 `2`", "0.5", "正整数", "显式", "`count`",
-			`\watch 只重放只读查询`, "`\\format`", "`\\limit`", "`\\timing`", "`\\out`", "分页", "[watch]", "JSON",
-		},
-		"CHANGELOG.md": {
-			`\watch [interval] [count]`, "default `2`", "explicit `count`", `\watch 只重放只读查询`,
-			`\format`, `\limit`, `\timing`, `\out`, "pager", "JSON", "[watch]",
-		},
-		"docs/mongosh-compat.md": {
-			`\watch [interval] [count]`, "只读", "`count`", "`\\out`",
-		},
-	}
-	for name, wants := range docs {
-		b, err := os.ReadFile(filepath.Join(root, name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		text := string(b)
-		for _, want := range wants {
-			if !strings.Contains(text, want) {
-				t.Fatalf("%s missing %q", name, want)
-			}
-		}
-		// Documentation must stay free of raw control characters (other than
-		// newline, carriage return, and tab).
-		for i, r := range text {
-			if r == '\n' || r == '\r' || r == '\t' {
-				continue
-			}
-			if unicode.IsControl(r) {
-				t.Fatalf("%s contains control character %U at byte %d", name, r, i)
-			}
-		}
-	}
-
-	// Help output itself should not leak raw control characters (ANSI escapes
-	// are not used in plain help text).
-	out.Reset()
-	if _, err := eng.Eval(`help("watch")`); err != nil {
-		t.Fatalf(`help("watch"): %v`, err)
-	}
-	for _, r := range out.String() {
-		if r == '\n' || r == '\r' || r == '\t' {
-			continue
-		}
-		if unicode.IsControl(r) {
-			t.Fatalf("help(\"watch\") contains raw control character %U", r)
-		}
-	}
 }

@@ -1027,3 +1027,231 @@ var arr = r.sort({a:1}).limit(5).toArray(); print(arr.length);`
 		}
 	})
 }
+
+func TestWriteGuardAdminAndFacetClassification(t *testing.T) {
+	g := NewWriteGuard()
+	nonREPL := SafetyPolicy{}
+
+	cases := []struct {
+		name     string
+		cmd      bson.D
+		wantCat  OpCategory
+		wantWarn string
+	}{
+		{
+			name: "raw delete empty filter limit 0 is destructive",
+			cmd: bson.D{
+				{Key: "delete", Value: "users"},
+				{Key: "deletes", Value: bson.A{
+					bson.D{{Key: "q", Value: bson.D{}}, {Key: "limit", Value: 0}},
+				}},
+			},
+			wantCat:  OpDestructive,
+			wantWarn: "DELETE ALL DOCUMENTS",
+		},
+		{
+			name: "raw delete empty filter limit 1 is plain write",
+			cmd: bson.D{
+				{Key: "delete", Value: "users"},
+				{Key: "deletes", Value: bson.A{
+					bson.D{{Key: "q", Value: bson.D{}}, {Key: "limit", Value: 1}},
+				}},
+			},
+			wantCat: OpWrite,
+		},
+		{
+			name: "raw delete non-empty filter limit 0 is plain write",
+			cmd: bson.D{
+				{Key: "delete", Value: "users"},
+				{Key: "deletes", Value: bson.A{
+					bson.D{{Key: "q", Value: bson.D{{Key: "active", Value: false}}}, {Key: "limit", Value: 0}},
+				}},
+			},
+			wantCat: OpWrite,
+		},
+		{
+			name: "raw update empty filter multi true is destructive",
+			cmd: bson.D{
+				{Key: "update", Value: "users"},
+				{Key: "updates", Value: bson.A{
+					bson.D{
+						{Key: "q", Value: bson.D{}},
+						{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "x", Value: 1}}}}},
+						{Key: "multi", Value: true},
+					},
+				}},
+			},
+			wantCat:  OpDestructive,
+			wantWarn: "UPDATE ALL DOCUMENTS",
+		},
+		{
+			name: "raw update empty filter multi false is plain write",
+			cmd: bson.D{
+				{Key: "update", Value: "users"},
+				{Key: "updates", Value: bson.A{
+					bson.D{
+						{Key: "q", Value: bson.D{}},
+						{Key: "u", Value: bson.D{{Key: "$set", Value: bson.D{{Key: "x", Value: 1}}}}},
+						{Key: "multi", Value: false},
+					},
+				}},
+			},
+			wantCat: OpWrite,
+		},
+		{
+			name:     "shutdown is destructive",
+			cmd:      bson.D{{Key: "shutdown", Value: 1}},
+			wantCat:  OpDestructive,
+			wantWarn: "SHUT DOWN",
+		},
+		{
+			name:     "replSetStepDown is destructive",
+			cmd:      bson.D{{Key: "replSetStepDown", Value: 60}},
+			wantCat:  OpDestructive,
+			wantWarn: "STEP DOWN",
+		},
+		{
+			name:     "replSetReconfig is destructive",
+			cmd:      bson.D{{Key: "replSetReconfig", Value: bson.D{{Key: "_id", Value: "rs0"}}}},
+			wantCat:  OpDestructive,
+			wantWarn: "RECONFIGURE",
+		},
+		{
+			name:     "fsync with lock true is destructive",
+			cmd:      bson.D{{Key: "fsync", Value: 1}, {Key: "lock", Value: true}},
+			wantCat:  OpDestructive,
+			wantWarn: "LOCK",
+		},
+		{
+			name:    "fsync without lock is plain write",
+			cmd:     bson.D{{Key: "fsync", Value: 1}},
+			wantCat: OpWrite,
+		},
+		{
+			name:    "killOp remains plain write",
+			cmd:     bson.D{{Key: "killOp", Value: 1}, {Key: "op", Value: 42}},
+			wantCat: OpWrite,
+		},
+		{
+			name: "aggregate $facet branch with $out is destructive",
+			cmd: bson.D{
+				{Key: "aggregate", Value: "orders"},
+				{Key: "pipeline", Value: bson.A{
+					bson.D{{Key: "$facet", Value: bson.D{
+						{Key: "branchA", Value: bson.A{bson.D{{Key: "$out", Value: "leaked"}}}},
+					}}},
+				}},
+			},
+			wantCat:  OpDestructive,
+			wantWarn: "$out",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := g.Check(WriteOp{
+				Kind:    OpKindCommand,
+				DB:      "shop",
+				Command: tc.cmd,
+			}, nonREPL)
+			if res.Category != tc.wantCat {
+				t.Fatalf("got category %v, want %v", res.Category, tc.wantCat)
+			}
+			if tc.wantWarn != "" && !strings.Contains(res.Warning, tc.wantWarn) {
+				t.Fatalf("expected warning containing %q, got %q", tc.wantWarn, res.Warning)
+			}
+		})
+	}
+
+	// Also verify pipelineHasMerge detects $merge inside $facet.
+	facetMerge := bson.A{
+		bson.D{{Key: "$facet", Value: bson.D{
+			{Key: "b", Value: bson.A{bson.D{{Key: "$merge", Value: "out"}}}},
+		}}},
+	}
+	if !pipelineHasMerge(facetMerge) || classifyPipeline(facetMerge) != OpWrite {
+		t.Fatalf("expected $facet $merge to be detected as OpWrite")
+	}
+}
+
+func TestReadOnlyBlocksServerSideJSOperators(t *testing.T) {
+	cases := []struct {
+		name string
+		expr string
+		op   string
+	}{
+		{
+			name: "find with $where",
+			expr: `db.users.find({ $where: "this.age > 18" })`,
+			op:   "$where",
+		},
+		{
+			name: "find nested $where",
+			expr: `db.users.find({ $and: [{ active: true }, { $where: "1 == 1" }] })`,
+			op:   "$where",
+		},
+		{
+			name: "findOne with $where",
+			expr: `db.users.findOne({ $where: "this.x == 1" })`,
+			op:   "$where",
+		},
+		{
+			name: "countDocuments with $where",
+			expr: `db.users.countDocuments({ $where: "this.x == 1" })`,
+			op:   "$where",
+		},
+		{
+			name: "distinct with $where",
+			expr: `db.users.distinct("name", { $where: "this.x == 1" })`,
+			op:   "$where",
+		},
+		{
+			name: "aggregate with $function",
+			expr: `db.users.aggregate([{ $addFields: { y: { $function: { body: "function(x){return x}", args: ["$x"], lang: "js" } } } }])`,
+			op:   "$function",
+		},
+		{
+			name: "aggregate with $accumulator",
+			expr: `db.users.aggregate([{ $group: { _id: null, total: { $accumulator: { init: "function(){return 0}", accumulate: "function(s,v){return s+v}", accumulateArgs: ["$v"], merge: "function(a,b){return a+b}", lang: "js" } } } }])`,
+			op:   "$accumulator",
+		},
+		{
+			name: "runCommand find with $where",
+			expr: `db.runCommand({ find: "users", filter: { $where: "true" } })`,
+			op:   "$where",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			opts, _, err := config.Parse([]string{"--nodb"})
+			if err != nil {
+				t.Fatalf("config.Parse: %v", err)
+			}
+			sess, err := client.Connect(context.Background(), opts)
+			if err != nil {
+				t.Fatalf("client.Connect: %v", err)
+			}
+			defer sess.Close(context.Background())
+
+			var buf bytes.Buffer
+			eng := New(sess, output.New(&buf, "", false))
+			defer eng.Close()
+			eng.SetSafetyPolicy(SafetyPolicy{ReadOnly: true})
+
+			_, evalErr := eng.Eval(tc.expr)
+			if evalErr == nil {
+				t.Fatalf("expected --readonly to block %s, got nil error", tc.expr)
+			}
+			if !IsSecurityError(evalErr) {
+				t.Fatalf("expected SecurityError, got %T: %v", evalErr, evalErr)
+			}
+			if !strings.Contains(evalErr.Error(), tc.op) {
+				t.Fatalf("expected error to mention %s, got %q", tc.op, evalErr.Error())
+			}
+			if !eng.SecurityBlocked() {
+				t.Fatal("expected SecurityBlocked() to be true")
+			}
+		})
+	}
+}

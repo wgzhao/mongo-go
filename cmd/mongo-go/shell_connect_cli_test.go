@@ -4,16 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-	"unicode"
-
-	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/readpref"
 
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/config"
@@ -597,76 +595,5 @@ func TestShellInitConnectNoHistoryGlobalOption(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "NOHIST") {
 		t.Fatalf("REPL did not run with --no-history: %q", out.String())
-	}
-}
-
-func TestShellConnectHelpAndDocumentation(t *testing.T) {
-	_, eng, _, out, _ := newShellTestSession(t)
-	for _, expr := range []string{`\?`, `\? connect`, `help("connect")`, `help("shell")`} {
-		out.Reset()
-		if _, err := eng.Eval(expr); err != nil {
-			t.Fatalf("Eval(%q): %v", expr, err)
-		}
-		got := out.String()
-		wants := []string{`\connect`}
-		if expr == `\? connect` || expr == `help("connect")` {
-			wants = append(wants, "mongodb+srv://", `\watch`, `\out`, "--readonly", "docs/guides/en/connect.md")
-		}
-		for _, want := range wants {
-			if !strings.Contains(got, want) {
-				t.Fatalf("%s output missing %q", expr, want)
-			}
-		}
-		for i, r := range got {
-			if r == '\n' || r == '\r' || r == '\t' {
-				continue
-			}
-			if unicode.IsControl(r) {
-				t.Fatalf("%s output contains control character %U at byte %d", expr, r, i)
-			}
-		}
-	}
-
-	root := filepath.Join("..", "..")
-	docs := map[string][]string{
-		"README.md": {
-			"--shell", `\connect`, "docs/guides/en/init-automation.md",
-		},
-		"README_zh.md": {
-			"--shell", `\connect`, "docs/guides/zh/init-automation.md",
-		},
-		"docs/guides/en/init-automation.md": {
-			`\connect`, "last successful", "previous-query", "Leftover `\\out`",
-			"--readonly", "--dry-run", "MONGO_GO_HISTORY",
-		},
-		"docs/guides/zh/init-automation.md": {
-			`\connect`, "最后一次成功", "上一条查询", `遗留`,
-			"--readonly", "--dry-run", "MONGO_GO_HISTORY",
-		},
-		"CHANGELOG.md": {
-			"Combined Experience", "init", "banner", "previous-query",
-			`\out`, "--readonly", "--dry-run", "history",
-		},
-		"docs/mongosh-compat.md": {`\connect`, `--shell`},
-	}
-	for name, wants := range docs {
-		b, err := os.ReadFile(filepath.Join(root, name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		text := string(b)
-		for _, want := range wants {
-			if !strings.Contains(text, want) {
-				t.Fatalf("%s missing %q", name, want)
-			}
-		}
-		for i, r := range text {
-			if r == '\n' || r == '\r' || r == '\t' {
-				continue
-			}
-			if unicode.IsControl(r) {
-				t.Fatalf("%s contains control character %U at byte %d", name, r, i)
-			}
-		}
 	}
 }

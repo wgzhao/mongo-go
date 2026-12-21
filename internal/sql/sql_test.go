@@ -409,7 +409,7 @@ func TestCompileObjectIDAutoCoercion(t *testing.T) {
 	}
 }
 
-func TestIssue4Fixes(t *testing.T) {
+func TestCompileAggregatesDistinctAndIdentifiers(t *testing.T) {
 	// #1: EmptyAggregateRow populated for ungrouped aggregates without HAVING
 	stmt, err := ParseStmt(`SELECT COUNT(*) AS c, SUM(salary) AS s FROM users WHERE _id > 999`)
 	if err != nil {
@@ -575,7 +575,7 @@ func TestIssue4Fixes(t *testing.T) {
 	}
 }
 
-func TestPR5ReviewEdgeCases(t *testing.T) {
+func TestCompileEmptyHavingAndConstantPredicates(t *testing.T) {
 	// JS bare SQL-verb assignment must not be classified as SQL.
 	for _, js := range []string{"select = 1;", "update = 2;", "select(1)"} {
 		if IsSQLQuery(js) {
@@ -848,7 +848,7 @@ func TestCompileNullMathWhereAndGroupByExpr(t *testing.T) {
 	}
 }
 
-func TestCompileReviewRegressions(t *testing.T) {
+func TestCompileSelectStarAndAliasOrderBy(t *testing.T) {
 	// 1. SELECT *, <expr> must emit $addFields (not an empty pipeline) and clear Plan.Columns.
 	stmt, err := Parse(`SELECT *, LOWER(name) AS lname FROM users`)
 	if err != nil {
@@ -1578,7 +1578,7 @@ func TestUnifiedScannerSplitStatements(t *testing.T) {
 	}
 }
 
-func TestP2SQLCompilerEdgeCases(t *testing.T) {
+func TestCompileEmptyAggregateExpressionsAndSubqueries(t *testing.T) {
 	// 1. Compound expressions in EmptyAggregateRow and HAVING on empty collections.
 	stmt, err := ParseStmt(`SELECT COUNT(*) AS c, COUNT(*) + 1 AS c1, COALESCE(SUM(x), 0) AS s0, SUM(x) + 10 AS s_null, CASE WHEN COUNT(*) = 0 THEN 'empty' ELSE 'has_rows' END AS lbl FROM empty_coll`)
 	if err != nil {
@@ -1746,4 +1746,40 @@ func TestP2SQLCompilerEdgeCases(t *testing.T) {
 	if len(notNullCmpPlan.EmptyAggregateRow) != 0 {
 		t.Fatalf("expected no synthesized empty row for HAVING NOT (SUM(x) > 0), got %#v", notNullCmpPlan.EmptyAggregateRow)
 	}
+}
+
+func TestParserRecursionDepthLimit(t *testing.T) {
+	t.Run("deeply nested parentheses", func(t *testing.T) {
+		depth := maxParseDepth + 20
+		q := "SELECT 1 FROM t WHERE " + strings.Repeat("(", depth) + "a = 1" + strings.Repeat(")", depth)
+		_, err := Parse(q)
+		if err == nil || !strings.Contains(err.Error(), "nesting depth exceeds limit") {
+			t.Fatalf("expected nesting depth error, got %v", err)
+		}
+	})
+
+	t.Run("deeply nested NOT", func(t *testing.T) {
+		depth := maxParseDepth + 20
+		q := "SELECT 1 FROM t WHERE " + strings.Repeat("NOT ", depth) + "a = 1"
+		_, err := Parse(q)
+		if err == nil || !strings.Contains(err.Error(), "nesting depth exceeds limit") {
+			t.Fatalf("expected nesting depth error, got %v", err)
+		}
+	})
+
+	t.Run("deeply nested subqueries", func(t *testing.T) {
+		depth := maxParseDepth + 20
+		q := strings.Repeat("SELECT * FROM (", depth) + "t" + strings.Repeat(")", depth)
+		_, err := Parse(q)
+		if err == nil || !strings.Contains(err.Error(), "nesting depth exceeds limit") {
+			t.Fatalf("expected nesting depth error, got %v", err)
+		}
+	})
+
+	t.Run("moderate nesting still succeeds", func(t *testing.T) {
+		q := "SELECT 1 FROM t WHERE " + strings.Repeat("(", 10) + "a = 1" + strings.Repeat(")", 10)
+		if _, err := Parse(q); err != nil {
+			t.Fatalf("expected moderate nesting to parse, got %v", err)
+		}
+	})
 }
