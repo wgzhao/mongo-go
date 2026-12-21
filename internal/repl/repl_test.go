@@ -13,6 +13,8 @@ import (
 
 	"github.com/wgzhao/mongo-go/internal/client"
 	"github.com/wgzhao/mongo-go/internal/config"
+	"github.com/wgzhao/mongo-go/internal/engine"
+	"github.com/wgzhao/mongo-go/internal/output"
 )
 
 type mockProvider struct {
@@ -282,5 +284,99 @@ func TestStartInterruptHandlerStopsCleanly(t *testing.T) {
 
 	if !strings.Contains(errOut.String(), "Operation cancelled.") {
 		t.Fatalf("expected cancellation message, got %q", errOut.String())
+	}
+}
+
+func TestEvalWithRecoverCatchesPanicAndRedactsSecrets(t *testing.T) {
+	shouldExit, err := evalWithRecover(func() (bool, error) {
+		panic("boom mongodb://admin:supersecret@db.internal:27017/prod")
+	})
+	if shouldExit {
+		t.Fatal("recovered panic must not exit the REPL")
+	}
+	if err == nil {
+		t.Fatal("expected error from recovered panic")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "recovered from panic") {
+		t.Fatalf("unexpected error message: %q", msg)
+	}
+	if strings.Contains(msg, "supersecret") {
+		t.Fatalf("panic message leaked secret: %q", msg)
+	}
+}
+
+type panickingLineEditor struct{}
+
+func (panickingLineEditor) ReadLine() (string, error) {
+	panic("readline exploded mongodb://u:topsecret@localhost/db")
+}
+func (panickingLineEditor) SetPrompt(string)           {}
+func (panickingLineEditor) SaveToHistory(string) error { return nil }
+
+func TestRunREPLLoopRecoversTopLevelPanic(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer sess.Close(context.Background())
+
+	var out, errOut bytes.Buffer
+	eng := engine.New(sess, output.New(&out, "", false))
+	defer eng.Close()
+
+	runErr := runREPLLoop(panickingLineEditor{}, replLoopConfig{
+		session: sess,
+		eng:     eng,
+		stderr:  &errOut,
+	})
+	if runErr == nil {
+		t.Fatal("expected error from top-level REPL panic recovery")
+	}
+	if !strings.Contains(runErr.Error(), "recovered from panic") {
+		t.Fatalf("unexpected error: %v", runErr)
+	}
+	if strings.Contains(runErr.Error(), "topsecret") || strings.Contains(errOut.String(), "topsecret") {
+		t.Fatalf("secret leaked in recovered panic output: err=%q stderr=%q", runErr.Error(), errOut.String())
+	}
+}
+
+func TestMongoshCompatCompletionAndHighlighting(t *testing.T) {
+	c := &completer{provider: mockProvider{dbs: []string{"admin"}, colls: []string{"users"}}}
+
+	got, length := c.Do([]rune("db.getMo"), len([]rune("db.getMo")))
+	if length != len("getMo") {
+		t.Fatalf("db.getMo completion length = %d, want %d", length, len("getMo"))
+	}
+	if txt := strings.Join(toSortedStrings(got), ","); txt != "ngo()" {
+		t.Fatalf("db.getMo completion = %q, want %q", txt, "ngo()")
+	}
+
+	got, length = c.Do([]rune("EJSON.str"), len([]rune("EJSON.str")))
+	if length != len("str") {
+		t.Fatalf("EJSON.str completion length = %d, want %d", length, len("str"))
+	}
+	if txt := strings.Join(toSortedStrings(got), ","); txt != "ingify(" {
+		t.Fatalf("EJSON.str completion = %q, want %q", txt, "ingify(")
+	}
+
+	got, length = c.Do([]rune("EJSON.pa"), len([]rune("EJSON.pa")))
+	if length != len("pa") {
+		t.Fatalf("EJSON.pa completion length = %d, want %d", length, len("pa"))
+	}
+	if txt := strings.Join(toSortedStrings(got), ","); txt != "rse(" {
+		t.Fatalf("EJSON.pa completion = %q, want %q", txt, "rse(")
+	}
+
+	highlighted := string(highlightLine([]rune(`EJSON.stringify({ _id: ObjectId("507f1f77bcf86cd799439011") })`), highlightState{}))
+	if !strings.Contains(highlighted, "\x1b[") {
+		t.Fatalf("expected EJSON/ObjectId line to be highlighted, got %q", highlighted)
+	}
+	if !strings.Contains(highlighted, "EJSON") || !strings.Contains(highlighted, "ObjectId") {
+		t.Fatalf("highlighting altered identifiers: %q", highlighted)
 	}
 }

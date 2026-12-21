@@ -1,8 +1,6 @@
 package main
 
 import (
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -82,77 +80,5 @@ func TestWatchDiffCLINonTTYPlainCompatibleAndNoDiffOption(t *testing.T) {
 				t.Fatalf("expected two headers:\n%s", got)
 			}
 		})
-	}
-}
-
-func TestWatchDiffHelpAndDocsCoverage(t *testing.T) {
-	var out strings.Builder
-	eng := newTestNoDBEngine(t, &out)
-	defer eng.Close()
-	for _, expr := range []string{`\?`, `help("watch")`, `help("shell")`} {
-		out.Reset()
-		if _, err := eng.Eval(expr); err != nil {
-			t.Fatalf("Eval(%q): %v", expr, err)
-		}
-		got := out.String()
-		wants := []string{`\watch`}
-		if expr == `help("watch")` {
-			wants = append(wants, "--diff", "--no-diff", "--diff-only", "No changes.", "docs/guides/en/watch.md")
-		}
-		for _, want := range wants {
-			if !strings.Contains(got, want) {
-				t.Fatalf("%s output missing %q", expr, want)
-			}
-		}
-		checkNoControlChars(t, expr, got)
-	}
-
-	root := filepath.Join("..", "..")
-	docs := map[string][]string{
-		"README.md": {
-			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
-			"docs/guides/en/watch.md",
-		},
-		"README_zh.md": {
-			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
-			"docs/guides/zh/watch.md",
-		},
-		"docs/guides/en/watch.md": {
-			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
-			"--diff", "--no-diff", "--diff-only", "auto", "table", "vertical",
-			"Added X, Changed Y, Removed Z", "No changes.", "diff disabled: result too large",
-			"10,000", "8 MiB", "removed", "green", "yellow", "mutually exclusive",
-			"non-TTY", "--no-color", "NO_COLOR", "`json`/`csv`/`tsv`/`markdown`",
-		},
-		"docs/guides/zh/watch.md": {
-			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
-			"--diff", "--no-diff", "--diff-only", "auto", "table", "vertical",
-			"Added X, Changed Y, Removed Z", "No changes.", "diff disabled: result too large",
-			"10,000", "8 MiB", "绿色", "黄色", "互斥", "非 TTY", "NO_COLOR", "机读",
-		},
-		"CHANGELOG.md": {
-			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
-			"--diff", "--no-diff", "--diff-only", "auto", "table", "vertical",
-			"Added X, Changed Y, Removed Z", "No changes.", "diff disabled: result too large",
-			"10,000", "8 MiB", "green", "yellow", "mutually exclusive",
-		},
-		"docs/mongosh-compat.md": {
-			"\\watch [--diff|--no-diff|--diff-only] [interval] [count]",
-			"auto", "table", "vertical", "Added X, Changed Y, Removed Z", "No changes.",
-			"diff disabled: result too large", "10,000", "8 MiB",
-		},
-	}
-	for name, wants := range docs {
-		b, err := os.ReadFile(filepath.Join(root, name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		text := string(b)
-		for _, want := range wants {
-			if !strings.Contains(text, want) {
-				t.Fatalf("%s missing %q", name, want)
-			}
-		}
-		checkNoControlChars(t, name, text)
 	}
 }

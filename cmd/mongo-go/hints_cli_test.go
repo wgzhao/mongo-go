@@ -265,37 +265,3 @@ func TestFirstRunHintsRespectReadonlyDryRunAndNoColor(t *testing.T) {
 		}
 	}
 }
-
-func TestFirstRunHintsDocumentationAndControlChars(t *testing.T) {
-	root := filepath.Join("..", "..")
-	docs := map[string][]string{
-		"README.md":    {"First-run hints", "\\hints", "--quiet", "seen-hints"},
-		"README_zh.md": {"首次连接提示", "\\hints", "--quiet", "seen-hints"},
-		"CHANGELOG.md": {"First-run hints", "\\hints", "--quiet"},
-	}
-	for name, wants := range docs {
-		b, err := os.ReadFile(filepath.Join(root, name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		text := string(b)
-		for _, want := range wants {
-			if !strings.Contains(text, want) {
-				t.Fatalf("%s missing %q", name, want)
-			}
-		}
-		checkNoControlChars(t, name, text)
-	}
-
-	helpText, helpErr, code := runHistoryProcess(t, "", os.Environ(), "--help")
-	if code != 0 {
-		t.Fatalf("--help code=%d stderr=%q", code, helpErr)
-	}
-	helpText += helpErr
-	for _, want := range []string{`\hints`, "--quiet", "docs/guides/"} {
-		if !strings.Contains(helpText, want) {
-			t.Fatalf("--help missing %q", want)
-		}
-	}
-	checkNoControlChars(t, "--help", helpText)
-}

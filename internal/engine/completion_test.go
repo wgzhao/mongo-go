@@ -165,3 +165,49 @@ func TestCompletionRevisionTracksSessionChanges(t *testing.T) {
 		t.Fatalf("Adopt did not change CatalogRevision (%d)", afterUse)
 	}
 }
+
+func TestRecordJSVariablesSkippedWhenNonInteractive(t *testing.T) {
+	opts, _, err := config.Parse([]string{"--nodb"})
+	if err != nil {
+		t.Fatalf("config.Parse: %v", err)
+	}
+	sess, err := client.Connect(context.Background(), opts)
+	if err != nil {
+		t.Fatalf("client.Connect: %v", err)
+	}
+	defer sess.Close(context.Background())
+
+	var buf bytes.Buffer
+	eng := New(sess, output.New(&buf, "", false))
+	defer eng.Close()
+
+	// Default non-interactive engine should skip recordJSVariables AST parsing.
+	if _, err := eng.Eval(`let skippedLet = 1; const skippedConst = 2;`); err != nil {
+		t.Fatalf("Eval non-interactive: %v", err)
+	}
+	eng.varsMu.RLock()
+	n := len(eng.declaredVars)
+	eng.varsMu.RUnlock()
+	if n != 0 {
+		t.Fatalf("declaredVars populated in non-interactive mode: %d entries", n)
+	}
+
+	// Enabling TrackJSVars (used by --shell init scripts) records declarations.
+	eng.SetTrackJSVars(true)
+	if _, err := eng.Eval(`let trackedLet = 3; const trackedConst = 4;`); err != nil {
+		t.Fatalf("Eval tracked: %v", err)
+	}
+	got := eng.CompletionJSVariables()
+	for _, want := range []string{"trackedLet", "trackedConst"} {
+		found := false
+		for _, name := range got {
+			if name == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("CompletionJSVariables() = %v missing %q", got, want)
+		}
+	}
+}

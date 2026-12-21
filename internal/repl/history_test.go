@@ -14,6 +14,8 @@ import (
 	"github.com/wgzhao/mongo-go/internal/config"
 	"github.com/wgzhao/mongo-go/internal/engine"
 	"github.com/wgzhao/mongo-go/internal/output"
+	"sync/atomic"
+	"time"
 )
 
 func TestRecordHistoryRedactsBeforeSaving(t *testing.T) {
@@ -687,5 +689,81 @@ func TestRecordHistoryIfNewSkipsReadlineDuplicateSync(t *testing.T) {
 		if saved[i] != want[i] {
 			t.Fatalf("saved[%d] = %q, want %q", i, saved[i], want[i])
 		}
+	}
+}
+
+func TestAcquireHistoryLockMutualExclusion(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "history.lock")
+
+	var active atomic.Int32
+	var overlap atomic.Bool
+	var wg sync.WaitGroup
+
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				unlock, err := acquireHistoryLock(lockPath)
+				if err != nil {
+					t.Errorf("acquireHistoryLock: %v", err)
+					return
+				}
+				if active.Add(1) > 1 {
+					overlap.Store(true)
+				}
+				time.Sleep(time.Millisecond)
+				active.Add(-1)
+				unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if overlap.Load() {
+		t.Fatal("detected overlapping critical sections under acquireHistoryLock")
+	}
+}
+
+func TestAcquireHistoryLockUnwritableDirFailsImmediately(t *testing.T) {
+	badPath := filepath.Join(t.TempDir(), "no-such-dir", "history.lock")
+	unlock, err := acquireHistoryLock(badPath)
+	if err == nil {
+		unlock()
+		t.Fatal("expected error for nonexistent directory")
+	}
+	if isHistoryLockTimeout(err) {
+		t.Fatalf("expected non-timeout error, got %v", err)
+	}
+}
+
+func TestHintsCommandRecordsOnlyCommandInHistory(t *testing.T) {
+	path := t.TempDir() + "/repl-history"
+	var out, errOut bytes.Buffer
+	sess, eng := newHistoryRunFixture(t, &out)
+	opts := RunOptions{
+		HistoryPath: path,
+		Stdin:       strings.NewReader("\\hints\nquit\n"),
+		Stdout:      &out,
+		Stderr:      &errOut,
+		IsTerminal:  func() bool { return false },
+		MakeRaw:     func() error { return nil },
+		ExitRaw:     func() error { return nil },
+	}
+	if err := RunWithOptions(sess, eng, opts); err != nil {
+		t.Fatalf("RunWithOptions: %v", err)
+	}
+	text := out.String()
+	if !strings.Contains(text, "Next steps") || !strings.Contains(text, `\connect <uri>`) {
+		t.Fatalf("\\hints REPL output missing guide:\n%s", text)
+	}
+	if strings.Contains(text, "\x1b") {
+		t.Fatalf("\\hints output contains ANSI escapes: %q", text)
+	}
+	raw := readHistoryFileRaw(t, path)
+	if raw != "\\hints\nquit\n" {
+		t.Fatalf("history = %q, want only executed commands", raw)
+	}
+	if strings.Contains(raw, "Next steps") || strings.Contains(raw, "SELECT * FROM users") {
+		t.Fatalf("hint text leaked into history file: %q", raw)
 	}
 }

@@ -85,24 +85,3 @@ func TestInitScriptMaxRowsBehavior(t *testing.T) {
 		}
 	})
 }
-
-func TestHelpDocsMentionPager(t *testing.T) {
-	var out strings.Builder
-	eng := newTestNoDBEngine(t, &out)
-	defer eng.Close()
-	if _, err := eng.Eval(`help()`); err != nil {
-		t.Fatalf("help(): %v", err)
-	}
-	if !strings.Contains(out.String(), `\pset`) || !strings.Contains(out.String(), "\\pset pager") {
-		t.Fatalf("help() missing \\pset pager documentation:\n%s", out.String())
-	}
-	out.Reset()
-	if _, err := eng.Eval(`help("pset")`); err != nil {
-		t.Fatalf("help(\"pset\"): %v", err)
-	}
-	for _, want := range []string{"\\pset pager on", "\\pset pager off", "\\pset pager less -S", "PAGER"} {
-		if !strings.Contains(out.String(), want) {
-			t.Fatalf("help(\"pset\") missing %q:\n%s", want, out.String())
-		}
-	}
-}

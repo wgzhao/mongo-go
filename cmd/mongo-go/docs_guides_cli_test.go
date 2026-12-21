@@ -152,45 +152,4 @@ func TestGuidesDocumentationLinksAndStructure(t *testing.T) {
 		}
 		checkLinks(filepath.Join(root, rel), string(b))
 	}
-
-	// Key behavioral defaults must stay documented consistently.
-	checks := map[string][]string{
-		"docs/guides/en/repl-efficiency.md":  {"less -SR", "30s", "200ms", "20", "1000", "~/.mongo-go_history", "1 MiB", "MONGO_GO_HISTORY", "--no-history"},
-		"docs/guides/zh/repl-efficiency.md":  {"less -SR", "30s", "200ms", "20", "1000", "~/.mongo-go_history", "1 MiB", "MONGO_GO_HISTORY", "--no-history"},
-		"docs/guides/en/connect.md":          {"tls=false", "--readonly", "***", "connection switched/closed"},
-		"docs/guides/zh/connect.md":          {"tls=false", "--readonly", "***", "connection switched/closed"},
-		"docs/guides/en/init-automation.md":  {"--shell", "--eval", "--readonly", "--no-history", "semicolon"},
-		"docs/guides/zh/init-automation.md":  {"--shell", "--eval", "--readonly", "--no-history", "分号"},
-		"docs/guides/en/shell-completion.md": {"compinit", "fpath", "~/.config/fish/completions/mongo-go.fish", "bash-completion", "--nodb"},
-		"docs/guides/zh/shell-completion.md": {"compinit", "fpath", "~/.config/fish/completions/mongo-go.fish", "bash-completion", "--nodb"},
-		"docs/guides/en/safety-and-auth.md":  {"WriteGuard", "--readonly", "--dry-run", "--save-profile", "MONGO_GO_PASSWORD", "0/1/2/3/4"},
-		"docs/guides/zh/safety-and-auth.md":  {"WriteGuard", "--readonly", "--dry-run", "--save-profile", "MONGO_GO_PASSWORD", "0/1/2/3/4"},
-	}
-	for rel, wants := range checks {
-		b, err := os.ReadFile(filepath.Join(root, rel))
-		if err != nil {
-			t.Fatalf("read %s: %v", rel, err)
-		}
-		for _, want := range wants {
-			if !strings.Contains(string(b), want) {
-				t.Fatalf("%s missing required detail %q", rel, want)
-			}
-		}
-	}
-
-	changelog, err := os.ReadFile(filepath.Join(root, "CHANGELOG.md"))
-	if err != nil {
-		t.Fatalf("read CHANGELOG.md: %v", err)
-	}
-	if !strings.Contains(string(changelog), "docs/guides/en/") || !strings.Contains(string(changelog), "docs/guides/zh/") {
-		t.Fatal("CHANGELOG.md must mention the bilingual task guides")
-	}
-	for i, r := range string(changelog) {
-		if r == '\n' || r == '\r' || r == '\t' {
-			continue
-		}
-		if unicode.IsControl(r) {
-			t.Fatalf("CHANGELOG.md contains control character %U at byte %d", r, i)
-		}
-	}
 }

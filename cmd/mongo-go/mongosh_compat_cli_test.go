@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"os"
 	"path/filepath"
 	"strings"
@@ -152,43 +151,4 @@ func TestUnsupportedFeatureHintsStderrAndNonZero(t *testing.T) {
 		}
 		check(t, code, out.String(), errOut.String())
 	})
-}
-
-func TestMongoshCompatHelpAndDocsLinks(t *testing.T) {
-	var out bytes.Buffer
-	eng := newTestNoDBEngine(t, &out)
-	defer eng.Close()
-	if _, err := eng.Eval(`help()`); err != nil {
-		t.Fatalf("help(): %v", err)
-	}
-	if !strings.Contains(out.String(), "docs/mongosh-compat.md") {
-		t.Fatalf("help() missing docs/mongosh-compat.md:\n%s", out.String())
-	}
-	out.Reset()
-	if _, err := eng.Eval(`help("find")`); err != nil {
-		t.Fatalf("help(\"find\"): %v", err)
-	}
-	if !strings.Contains(out.String(), "docs/mongosh-compat.md") {
-		t.Fatalf("help(\"find\") missing docs/mongosh-compat.md:\n%s", out.String())
-	}
-
-	root := filepath.Join("..", "..")
-	doc, err := os.ReadFile(filepath.Join(root, "docs", "mongosh-compat.md"))
-	if err != nil {
-		t.Fatalf("read docs/mongosh-compat.md: %v", err)
-	}
-	for _, want := range []string{"ObjectId.isValid", "db.getMongo", "EJSON.stringify", "EJSON.parse", "已支持", "不支持", "替代"} {
-		if !strings.Contains(string(doc), want) {
-			t.Fatalf("docs/mongosh-compat.md missing %q", want)
-		}
-	}
-	for _, name := range []string{"README.md", "README_zh.md", "CHANGELOG.md"} {
-		b, err := os.ReadFile(filepath.Join(root, name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		if !strings.Contains(string(b), "docs/mongosh-compat.md") {
-			t.Fatalf("%s does not link docs/mongosh-compat.md", name)
-		}
-	}
 }

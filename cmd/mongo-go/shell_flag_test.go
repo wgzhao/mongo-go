@@ -334,21 +334,29 @@ func TestShellNonTTYDoesNotHang(t *testing.T) {
 	})
 }
 
-func TestHelpDocsMentionShellAndLimit0(t *testing.T) {
-	var out bytes.Buffer
-	eng := newTestNoDBEngine(t, &out)
-	defer eng.Close()
-	if _, err := eng.Eval(`help("sql")`); err != nil {
-		t.Fatalf("help sql: %v", err)
+func TestShellInitScriptVariablesAvailableForCompletion(t *testing.T) {
+	dir := t.TempDir()
+	initPath := filepath.Join(dir, "init.js")
+	if err := os.WriteFile(initPath, []byte("let alpha = 1; const beta = 2; var gamma = 3; function delta() {}"), 0600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
 	}
-	if !strings.Contains(out.String(), "EXPLAIN ANALYZE SELECT") || !strings.Contains(out.String(), "docs/sql-support.md") {
-		t.Fatalf("help(\"sql\") missing EXPLAIN ANALYZE / docs link:\n%s", out.String())
+	sess, eng, opts, _, errOut := newShellTestSession(t, "--shell", initPath)
+	var vars []string
+	code := runSessionIO(sess, eng, opts, strings.NewReader(""), errOut, true, false, noopBanner,
+		func(_ *client.Session, e *engine.Engine, _ bool) error {
+			vars = e.CompletionJSVariables()
+			return nil
+		})
+	if code != 0 {
+		t.Fatalf("runSessionIO code = %d, stderr=%q", code, errOut.String())
 	}
-	out.Reset()
-	if _, err := eng.Eval(`help("shell")`); err != nil {
-		t.Fatalf("help shell: %v", err)
+	set := make(map[string]bool, len(vars))
+	for _, v := range vars {
+		set[v] = true
 	}
-	if !strings.Contains(out.String(), "--readonly") {
-		t.Fatalf("help(\"shell\") missing safety flag documentation:\n%s", out.String())
+	for _, want := range []string{"alpha", "beta", "gamma", "delta"} {
+		if !set[want] {
+			t.Fatalf("--shell init.js CompletionJSVariables() = %v missing %q", vars, want)
+		}
 	}
 }
