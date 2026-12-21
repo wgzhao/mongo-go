@@ -3,6 +3,7 @@
 # mongo-go
 
 [![badge](https://github.com/wgzhao/mongo-go/actions/workflows/ci.yml/badge.svg)](https://github.com/wgzhao/mongo-go/actions/workflows/ci.yml)
+[![GitHub Downloads](https://img.shields.io/github/downloads/wgzhao/mongo-go/total?logo=github)](https://github.com/wgzhao/mongo-go/releases)
 [![badge](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![badge](https://img.shields.io/badge/MongoDB-7%20%7C%208%20Tested-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
 [![badge](https://img.shields.io/badge/CGO-0%20Static%20Binary-2EA44F)](#installation)
