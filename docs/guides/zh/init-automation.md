@@ -10,7 +10,7 @@
 
 ## 前置条件
 
-- `mongo-go` 在 `PATH` 中，目标 URI 可达 MongoDB 7/8。
+- `mongo-go` 在 `PATH` 中，目标 URI 可达 MongoDB 4.0+。
 - 示例使用集合 `users`（**示例集合名，请替换为你的集合**）。
 - 当前构建中，`.js` 初始化脚本里的多条 shell 元命令需要用 `;` 分隔；脚本内仅用换行分隔 shell 命令的问题记录在 issue #42，目前会报 `\connect` 用法错误。
 - `--readonly`/`--dry-run`/`--yes` 沿用非 REPL 规则与退出码（`0/1/2/3/4`）。

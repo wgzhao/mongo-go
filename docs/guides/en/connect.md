@@ -10,7 +10,7 @@ English | [简体中文](../zh/connect.md)
 
 ## Prerequisites
 
-- `mongo-go` on your `PATH` and reachable MongoDB 7/8 targets.
+- `mongo-go` on your `PATH` and reachable MongoDB 4.0+ targets.
 - Only `mongodb://` and `mongodb+srv://` URIs are accepted by `\connect`; saved profiles/aliases are not accepted there (use `--profile` at startup).
 - Credentials must be embedded in the URI or supplied by the URI's auth options; passwords are never passed through a shell.
 - Example collection `users` (**example collection name, replace it with your collection**).

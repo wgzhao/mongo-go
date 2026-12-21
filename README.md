@@ -27,7 +27,7 @@ The official `mongosh` ships with an embedded Node.js runtime, making it heavy t
 | **Cold Start** | Instant (milliseconds) | Noticeable Node.js startup overhead |
 | **Containers & Bastion Hosts** | Copy one binary (`alpine` / `scratch` ready) | Heavy image layer or package install |
 | **Query Language** | `mongosh`-compatible JS (`goja`) + built-in SQL engine | Full JavaScript / `mongosh` API |
-| **Verified Compatibility** | Tested against MongoDB 7 & 8 (Replica Set) in CI | Full official MongoDB feature matrix |
+| **Compatibility** | MongoDB 4.0+ supported (CI tested against MongoDB 7 & 8 Replica Set) | MongoDB 4.0+ (full official feature matrix) |
 
 **Key Use Cases**:
 - **DevOps & SREs**: Single binary for Alpine/Debian containers, Kubernetes pods, or air-gapped bastion hosts—no Node.js or shared library dependencies.

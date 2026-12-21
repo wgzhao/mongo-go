@@ -10,7 +10,7 @@ English | [简体中文](../zh/sql-migration.md)
 
 ## Prerequisites
 
-- `mongo-go` on your `PATH` and a reachable MongoDB 7/8 connection (SQL compiles to Find/Aggregation; `EXPLAIN` also works offline with `--nodb`).
+- `mongo-go` on your `PATH` and a reachable MongoDB 4.0+ connection (SQL compiles to Find/Aggregation; `EXPLAIN` also works offline with `--nodb`).
 - Example collections `users` and `orders` (**example collection names, replace them with your collections**). Example `users` rows include `age`, `dept`, `role`, `active`, and `role` is `null` or missing in some rows.
 - Write protection: `--readonly`, `--dry-run`, `--yes`, and REPL destructive confirmation follow the same rules as JS writes.
 

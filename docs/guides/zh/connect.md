@@ -10,7 +10,7 @@
 
 ## 前置条件
 
-- `mongo-go` 在 `PATH` 中，目标 MongoDB 7/8 可达。
+- `mongo-go` 在 `PATH` 中，目标 MongoDB 4.0+ 可达。
 - `\connect` 仅接受 `mongodb://` 与 `mongodb+srv://` URI，不支持 profile/别名（profile 请在启动时用 `--profile`）。
 - 凭据必须来自 URI 或其认证选项，密码不经过 shell。
 - 示例使用集合 `users`（**示例集合名，请替换为你的集合**）。

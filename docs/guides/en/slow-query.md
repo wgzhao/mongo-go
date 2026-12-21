@@ -11,7 +11,7 @@ English | [简体中文](../zh/slow-query.md)
 ## Prerequisites
 
 - `mongo-go` on your `PATH` (this guide matches the current `master` build including #41).
-- A reachable MongoDB 7 or 8 deployment, and a database/collection to inspect.
+- A reachable MongoDB 4.0+ deployment, and a database/collection to inspect.
 - Examples use the collection `users` (**example collection name, replace it with your collection**) with documents such as `{ _id: 1, name: "Alice", age: 30 }`.
 - `EXPLAIN` works offline with `--nodb`, but `EXPLAIN ANALYZE` requires a live connection (read-only queries only).
 
