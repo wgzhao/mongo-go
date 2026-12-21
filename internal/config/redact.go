@@ -109,6 +109,25 @@ func URIHasPassword(rawURI string) bool {
 	return ok && colon >= 0
 }
 
+// URIPassword returns the unescaped password embedded in rawURI's userinfo, if any.
+func URIPassword(rawURI string) (string, bool) {
+	if u, err := url.Parse(rawURI); err == nil && u.User != nil {
+		if pw, ok := u.User.Password(); ok {
+			return pw, true
+		}
+	}
+	schemeEnd, authorityEnd, userinfoEnd, colon, _, ok := uriUserInfo(rawURI)
+	if !ok || colon < 0 {
+		return "", false
+	}
+	authority := rawURI[schemeEnd:authorityEnd]
+	raw := authority[colon+1 : userinfoEnd]
+	if unescaped, err := url.PathUnescape(raw); err == nil {
+		return unescaped, true
+	}
+	return raw, true
+}
+
 // URIUsername returns the username embedded in rawURI's userinfo, if any.
 func URIUsername(rawURI string) string {
 	schemeEnd, authorityEnd, ok := splitURIAuthority(rawURI)

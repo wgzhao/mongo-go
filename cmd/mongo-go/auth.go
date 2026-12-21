@@ -3,24 +3,41 @@ package main
 import (
 	"errors"
 	"fmt"
+	"os"
 
 	"github.com/ergochat/readline"
 
 	"github.com/wgzhao/mongo-go/internal/config"
 )
 
-// promptPassword reads a password from the terminal without echoing it.
+// promptPassword reads a password from the terminal without echoing it,
+// writing the prompt to stderr so stdout stays clean for redirected output.
 func promptPassword(prompt string) (string, error) {
-	rl, err := readline.New("")
+	return promptPasswordWithConfig(prompt, &readline.Config{
+		Stdin:  os.Stdin,
+		Stdout: os.Stderr,
+		Stderr: os.Stderr,
+	})
+}
+
+func promptPasswordWithConfig(prompt string, base *readline.Config) (string, error) {
+	cfg := *base
+	cfg.Prompt = prompt
+	cfg.EnableMask = true
+	cfg.MaskRune = 0
+	cfg.InterruptPrompt = "\n"
+	cfg.EOFPrompt = "\n"
+	cfg.HistoryLimit = -1
+	rl, err := readline.NewFromConfig(&cfg)
 	if err != nil {
 		return "", err
 	}
 	defer func() { _ = rl.Close() }()
-	pw, err := rl.ReadPassword(prompt)
+	pw, err := rl.ReadLine()
 	if err != nil {
 		return "", err
 	}
-	return string(pw), nil
+	return pw, nil
 }
 
 // resolveAuth selects the authentication password according to the frozen

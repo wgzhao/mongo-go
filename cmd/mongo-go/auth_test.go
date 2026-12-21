@@ -2,9 +2,14 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ergochat/readline"
 
 	"github.com/wgzhao/mongo-go/internal/config"
 )
@@ -216,4 +221,125 @@ func TestIsTerminalTreatsDevNullAsNonTTY(t *testing.T) {
 	if isTerminal(f) {
 		t.Fatalf("%s must not be treated as an interactive TTY", f.Name())
 	}
+}
+
+func TestPromptPasswordDisplaysPromptOnStderrWithoutEcho(t *testing.T) {
+	var errOut bytes.Buffer
+	secret := "s3cr3tP@ss"
+	pw, err := promptPasswordWithConfig("Enter password: ", &readline.Config{
+		Stdin:          io.NopCloser(strings.NewReader(secret + "\r")),
+		Stdout:         &errOut,
+		Stderr:         &errOut,
+		FuncIsTerminal: func() bool { return true },
+		FuncMakeRaw:    func() error { return nil },
+		FuncExitRaw:    func() error { return nil },
+	})
+	if err != nil {
+		t.Fatalf("promptPasswordWithConfig: %v", err)
+	}
+	if pw != secret {
+		t.Fatalf("password = %q, want %q", pw, secret)
+	}
+	printed := errOut.String()
+	if !strings.Contains(printed, "Enter password: ") {
+		t.Fatalf("expected prompt on stderr, got %q", printed)
+	}
+	if strings.Contains(printed, secret) || strings.Contains(printed, "*") {
+		t.Fatalf("password must not be echoed (no plaintext or *), got %q", printed)
+	}
+}
+
+func TestSaveProfileWithEncryptedPasswordFlows(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "profiles.json")
+
+	t.Run("interactive_prompt_saves_encrypted_password", func(t *testing.T) {
+		opts, _, err := config.Parse([]string{
+			"--config", cfgPath,
+			"--save-profile", "prod",
+			"--save-password",
+			"--host", "db.example.com",
+			"-u", "alice",
+			"app",
+			"-p",
+		})
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		var out, errOut bytes.Buffer
+		promptCalled := false
+		handled, code := handleProfileActionsWithPrompt(opts, &out, &errOut, func(p string) (string, error) {
+			promptCalled = true
+			if p != "Enter password: " {
+				t.Fatalf("unexpected prompt: %q", p)
+			}
+			return "interactiveSecret", nil
+		}, true)
+		if !handled || code != 0 {
+			t.Fatalf("save failed: handled=%v code=%d stderr=%q", handled, code, errOut.String())
+		}
+		if !promptCalled {
+			t.Fatal("expected interactive password prompt")
+		}
+		if !strings.Contains(out.String(), "encrypted") {
+			t.Fatalf("expected confirmation mentioning encryption, got %q", out.String())
+		}
+		if strings.Contains(out.String(), "interactiveSecret") || errOut.Len() != 0 {
+			t.Fatalf("unexpected output: stdout=%q stderr=%q", out.String(), errOut.String())
+		}
+
+		raw, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatalf("ReadFile: %v", err)
+		}
+		if strings.Contains(string(raw), "interactiveSecret") {
+			t.Fatalf("profiles.json leaked plaintext password:\n%s", raw)
+		}
+
+		// Loading saved profile resolves the password and beats ambient env.
+		loaded, _, err := config.Parse([]string{"--config", cfgPath, "--profile", "prod"})
+		if err != nil {
+			t.Fatalf("Parse load: %v", err)
+		}
+		if err := resolveAuth(loaded, func(string) string { return "otherEnv" }, nil, false); err != nil {
+			t.Fatalf("resolveAuth: %v", err)
+		}
+		if loaded.Password != "interactiveSecret" {
+			t.Fatalf("loaded password = %q, want interactiveSecret", loaded.Password)
+		}
+
+		// --list-profiles marks saved password without leaking it.
+		out.Reset()
+		errOut.Reset()
+		listOpts, _, err := config.Parse([]string{"--config", cfgPath, "--list-profiles"})
+		if err != nil {
+			t.Fatalf("Parse list: %v", err)
+		}
+		if handled, code := handleProfileActionsTo(listOpts, &out, &errOut); !handled || code != 0 {
+			t.Fatalf("list failed: handled=%v code=%d stderr=%q", handled, code, errOut.String())
+		}
+		if !strings.Contains(out.String(), "[password saved]") || strings.Contains(out.String(), "interactiveSecret") {
+			t.Fatalf("list output unexpected: %q", out.String())
+		}
+	})
+
+	t.Run("non_tty_without_password_value_errors", func(t *testing.T) {
+		opts, _, err := config.Parse([]string{
+			"--config", cfgPath,
+			"--save-profile", "ci",
+			"--save-password",
+			"--host", "db.example.com",
+			"-u", "alice",
+		})
+		if err != nil {
+			t.Fatalf("Parse: %v", err)
+		}
+		var out, errOut bytes.Buffer
+		handled, code := handleProfileActionsWithPrompt(opts, &out, &errOut, nil, false)
+		if !handled || code != 1 {
+			t.Fatalf("expected exit code 1, got handled=%v code=%d", handled, code)
+		}
+		if !strings.Contains(errOut.String(), "--save-password requires") {
+			t.Fatalf("unexpected stderr: %q", errOut.String())
+		}
+	})
 }

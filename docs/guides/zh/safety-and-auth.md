@@ -32,8 +32,11 @@ mongo-go --yes mongodb://127.0.0.1:27017/shop --eval 'DELETE FROM users;'
 保存与使用连接 Profile（绝不落盘明文密码）：
 
 ```bash
-# 保存 profile（URI 或 -p 中的密码会被剥离，绝不写入磁盘）
+# 保存 profile（默认不保存密码；URI 或 -p 中的密码会被剥离）
 mongo-go --host db.example.com --port 27017 -u alice --authenticationDatabase admin --save-profile prod
+
+# 显式保存本机绑定加密密码（未传密码值时在 stderr 交互提示输入且无回显）
+mongo-go --host db.example.com --port 27017 -u alice --authenticationDatabase admin --save-profile prod --save-password
 
 # 查看与删除 profile
 mongo-go --list-profiles
@@ -97,14 +100,15 @@ Cancelled: no changes were made.
 
 ### 认证、Profile 与凭据安全
 
-密码来源按以下四级优先级解析：
+密码来源按以下优先级解析：
 
 1. 显式 `-p <值>` / `--password=<值>`
-2. 裸 `-p`（明确要求交互提示输入密码；非 TTY 环境下直接报错并返回退出码 `1`，**不会**回退使用 `MONGO_GO_PASSWORD`）
-3. `MONGO_GO_PASSWORD` 环境变量（加载 profile 或指定用户名需要密码时生效）
-4. TTY 交互提示输入；非 TTY 环境下在发起连接前直接报错并返回退出码 `1`
+2. 裸 `-p`（明确要求在 stderr 显示 `Enter password: ` 交互提示且无回显；非 TTY 环境下直接报错并返回退出码 `1`，**不会**回退使用 `MONGO_GO_PASSWORD` 或 profile 中已保存的密码）
+3. Profile 中加密保存的密码（通过 `--save-profile --save-password` 写入）
+4. `MONGO_GO_PASSWORD` 环境变量（加载 profile 或指定用户名需要密码时生效）
+5. TTY 交互提示输入（stderr 显示 `Enter password: `，无回显）；非 TTY 环境下在发起连接前直接报错并返回退出码 `1`
 
-- **Profile（`~/.mongo-go/profiles.json` 或 `--config` / `MONGO_GO_CONFIG`）**：`--save-profile` 会移除 profile 中的明文 `password` 字段与 URI 密码，仅在确实传入/剥离密码时在 stderr 给出提示。旧的含明文密码 profile 仍可加载但输出一次性警告，重新保存即去除明文密码。
+- **Profile（`~/.mongo-go/profiles.json` 或 `--config` / `MONGO_GO_CONFIG`）**：`--save-profile` 默认不保存密码，仅在确实传入/剥离密码时在 stderr 给出提示；显式加 `--save-password` 会将密码以本机和当前系统用户绑定的 `AES-256-GCM` 密文（`password_enc`）落盘（定位等同 `mysql_config_editor`，防明文泄露与跨机拷贝复用；高敏生产环境仍推荐使用 `MONGO_GO_PASSWORD` 或交互式 `-p`）。旧的含明文密码 profile 仍可加载并输出一次性警告，重新保存即可去除明文。
 - **`-p` 参数解析**：`-p` 后紧跟非 flag 参数会被视为密码值（`-p <值>`）；若同时传脚本路径或位置参数，请用 `--` 分隔（例如 `mongo-go -u alice -p secret -- script.js`）。
 - **凭据脱敏**：密码脱敏（`***`）覆盖连接 URI、`?password=` 查询参数、单行 `db.auth("u","p")`（含字符串机制形式 `db.auth("u","p","SCRAM-SHA-256")` 及 `db.getSiblingDB("admin").auth(...)` / `connect(...).auth(...)`）、profile 列表、启动横幅、驱动/服务端报错以及 REPL 历史（按单行脱敏）。
 
