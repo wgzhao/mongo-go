@@ -47,7 +47,13 @@
 前往 [GitHub Releases](https://github.com/wgzhao/mongo-go/releases) 下载对应平台静态压缩包（`linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64`），解压并将 `mongo-go` 放入 `PATH`：
 
 ```bash
-# Linux / macOS（按需替换版本号、系统与架构）
+# Linux（Debian / Ubuntu）
+sudo apt install ./mongo-go_0.9.0_amd64.deb
+
+# Linux（RHEL / CentOS / Fedora）
+sudo dnf install ./mongo-go-0.9.0-1.x86_64.rpm
+
+# Linux / macOS 压缩包（按需替换版本号、系统与架构）
 tar -xzf mongo-go_v0.9.0_linux_amd64.tar.gz
 sudo mv mongo-go /usr/local/bin/
 mongo-go --version
