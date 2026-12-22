@@ -161,7 +161,7 @@ jobs:
           for pkg in dist/*.deb dist/*.rpm; do
             curl --fail-with-body -sS \
               -F "package=@${pkg}" \
-              "https://${FURY_TOKEN}@push.fury.io/wgzhao/"
+              "https://${FURY_TOKEN}@push.fury.io/xplore/"
           done
 
 

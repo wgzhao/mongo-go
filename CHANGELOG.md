@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Linux `.deb` / `.rpm` packaging with nFPM (`nfpm.yaml`, `.github/workflows/release.yml`, `README.md`, `README_zh.md`) (#63)**:
   - Added root `nfpm.yaml` (using `version_schema: semver`) to package the static `mongo-go` binary (`/usr/bin/mongo-go`), `LICENSE`, and `README.md` for `linux/amd64` and `linux/arm64`.
   - Updated the release workflow to install pinned `nfpm` `v2.49.2` with SHA-256 verification, build `.deb` and `.rpm` packages into `dist/`, include them in `checksums.txt`, and add Linux package install hints to release notes and bilingual READMEs.
-- **Gemfury package publishing (`.github/workflows/release.yml`) (#64)**: Uploads built `.deb` and `.rpm` packages to Gemfury (`push.fury.io/wgzhao/`) after publishing the GitHub Release (skipped cleanly when `FURY_TOKEN` is unset).
+- **Gemfury package publishing (`.github/workflows/release.yml`) (#64)**: Uploads built `.deb` and `.rpm` packages to Gemfury (`push.fury.io/xplore/`) after publishing the GitHub Release (skipped cleanly when `FURY_TOKEN` is unset).
 - **Landing page social metadata & favicon (`site/`) (#61)**: Added Open Graph and Twitter Card meta tags, an OG preview image, and a favicon.
 - **README downloads badge (`README.md`, `README_zh.md`) (#62)**: Added the GitHub release downloads badge.
 
