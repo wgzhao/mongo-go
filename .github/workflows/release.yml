@@ -23,6 +23,21 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Install nFPM
+        shell: bash
+        run: |
+          set -euo pipefail
+          NFPM_VERSION="v2.49.2"
+          NFPM_ARCHIVE="nfpm_${NFPM_VERSION#v}_Linux_x86_64.tar.gz"
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "${TMPDIR}"' EXIT
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/${NFPM_VERSION}/${NFPM_ARCHIVE}" -o "${TMPDIR}/${NFPM_ARCHIVE}"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/${NFPM_VERSION}/checksums.txt" -o "${TMPDIR}/checksums.txt"
+          (cd "${TMPDIR}" && sha256sum -c --ignore-missing checksums.txt)
+          tar -C "${TMPDIR}" -xzf "${TMPDIR}/${NFPM_ARCHIVE}" nfpm
+          sudo install -m 0755 "${TMPDIR}/nfpm" /usr/local/bin/nfpm
+          nfpm --version
+
       - name: Build release archives
         shell: bash
         run: |
@@ -64,10 +79,17 @@ jobs:
             else
               tar -C "${STAGE}" -czf "dist/mongo-go_${TAG}_${GOOS}_${GOARCH}.tar.gz" "mongo-go${EXT}" README.md LICENSE
             fi
+
+            if [ "${GOOS}" = "linux" ]; then
+              GOARCH="${GOARCH}" VERSION="${VERSION}" BIN_PATH="${STAGE}/mongo-go" \
+                nfpm package --config nfpm.yaml --packager deb --target dist/
+              GOARCH="${GOARCH}" VERSION="${VERSION}" BIN_PATH="${STAGE}/mongo-go" \
+                nfpm package --config nfpm.yaml --packager rpm --target dist/
+            fi
             rm -rf "${STAGE}"
           done
 
-          (cd dist && sha256sum *.tar.gz *.zip > checksums.txt)
+          (cd dist && sha256sum *.tar.gz *.zip *.deb *.rpm > checksums.txt)
           ls -lh dist/
 
       - name: Extract Release Notes from CHANGELOG.md
@@ -93,6 +115,8 @@ jobs:
             echo "### Installation"
             echo ""
             echo "Download the archive for your platform below, extract it, and place \`mongo-go\` (\`mongo-go.exe\` on Windows) in your \`PATH\`."
+            echo ""
+            echo "Linux packages: install with \`sudo apt install ./mongo-go_*.deb\` (Debian/Ubuntu) or \`sudo dnf install ./mongo-go-*.rpm\` (RHEL/CentOS/Fedora)."
             echo ""
             echo "Optional checksum verification: first download \`checksums.txt\` from this release and put it in the same directory as the archive, then run \`sha256sum -c --ignore-missing checksums.txt\` (on macOS use \`shasum -a 256 -c --ignore-missing checksums.txt\`; on Windows run in Git Bash or WSL, or compare \`Get-FileHash\` with the matching line in \`checksums.txt\`)."
             echo ""

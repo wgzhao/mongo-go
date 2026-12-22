@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://nfpm.goreleaser.com/schema.json
+name: "mongo-go"
+arch: "${GOARCH}"
+platform: "linux"
+version: "${VERSION}"
+version_schema: semver
+section: "utils"
+priority: "optional"
+maintainer: "Steven Zhao <wgzhao@gmail.com>"
+description: "A pure Go, zero-CGO MongoDB shell with a built-in SQL-like query engine."
+vendor: "wgzhao"
+homepage: "https://github.com/wgzhao/mongo-go"
+license: "MIT"
+contents:
+  - src: "${BIN_PATH}"
+    dst: "/usr/bin/mongo-go"
+    file_info:
+      mode: 0755
+  - src: "LICENSE"
+    dst: "/usr/share/doc/mongo-go/LICENSE"
+    file_info:
+      mode: 0644
+  - src: "README.md"
+    dst: "/usr/share/doc/mongo-go/README.md"
+    file_info:
+      mode: 0644
