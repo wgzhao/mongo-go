@@ -1,14 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches: [main, master]
-    paths-ignore:
-      - "**/*.md"
-      - "LICENSE"
-      - "docs/**"
-      - "site/**"
-      - ".github/ISSUE_TEMPLATE/**"
   pull_request:
     branches: [main, master]
     paths-ignore:
@@ -17,6 +9,9 @@ on:
       - "docs/**"
       - "site/**"
       - ".github/ISSUE_TEMPLATE/**"
+  schedule:
+    # Run weekly on Mondays at 03:00 UTC to keep the master CI badge fresh.
+    - cron: "0 3 * * 1"
   workflow_dispatch:
 
 jobs:
