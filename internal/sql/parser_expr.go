@@ -347,6 +347,8 @@ func (p *parser) parsePrimaryExpr() (Expr, error) {
 		}
 		p.advance()
 		return inner, nil
+	case tokParam:
+		return p.parseParam()
 	case tokString:
 		p.advance()
 		return &LiteralExpr{Value: tok.lit}, nil

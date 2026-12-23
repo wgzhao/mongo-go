@@ -9,10 +9,10 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/wgzhao/mongo-go/internal/output"
 	"github.com/wgzhao/mongo-go/internal/sql"
+	"github.com/wgzhao/mongo-go/internal/sqlexec"
 )
 
 func (e *Engine) handleSQL(query string) error {
@@ -63,179 +63,30 @@ func (e *Engine) handleSQLAt(query string, baseLine, baseCol int) error {
 	ctx, cancel := e.session.OpContext()
 	defer cancel()
 
-	coll := e.session.Database().Collection(plan.Collection)
-
 	switch plan.Kind {
 	case sql.PlanFind, sql.PlanAggregate:
-		var (
-			mc               *mongo.Cursor
-			effectiveMaxRows int64
-			emptyRow         bson.D
-		)
-		if plan.Limit == nil || *plan.Limit > 0 {
-			if plan.Limit == nil && e.maxRows > 0 {
-				effectiveMaxRows = e.maxRows
-			}
-			if plan.Kind == sql.PlanFind {
-				findOpts := options.Find()
-				if len(plan.Projection) > 0 {
-					findOpts.SetProjection(plan.Projection)
-				}
-				if len(plan.Sort) > 0 {
-					findOpts.SetSort(plan.Sort)
-				}
-				if plan.Skip != nil {
-					findOpts.SetSkip(*plan.Skip)
-				}
-				if plan.Limit != nil {
-					findOpts.SetLimit(*plan.Limit)
-				} else if effectiveMaxRows > 0 {
-					findOpts.SetLimit(effectiveMaxRows + 1)
-				}
-				mc, err = coll.Find(ctx, plan.Filter, findOpts)
-				if err != nil {
-					return err
-				}
-			} else {
-				pipeline := plan.Pipeline
-				if effectiveMaxRows > 0 {
-					pipeline = append(append([]bson.D(nil), plan.Pipeline...), bson.D{{Key: "$limit", Value: effectiveMaxRows + 1}})
-				}
-				mc, err = coll.Aggregate(ctx, pipeline, options.Aggregate().SetAllowDiskUse(true))
-				if err != nil {
-					return err
-				}
-				if len(plan.EmptyAggregateRow) > 0 && (plan.Skip == nil || *plan.Skip == 0) {
-					emptyRow = plan.EmptyAggregateRow
-				}
-			}
+		opened, err := sqlexec.OpenCursor(ctx, e.session.Database(), plan, sqlexec.Options{
+			MaxRows: e.maxRows,
+		})
+		if err != nil {
+			return err
 		}
 		var iter docIterator
-		if mc != nil {
-			iter = mc
+		if opened.Cursor != nil {
+			iter = opened.Cursor
 		}
 		cancel()
-		sqlCur := newSQLCursor(e, iter, plan.Columns, e.sqlFormat, e.sqlPageSize, effectiveMaxRows, emptyRow, plan.Warnings)
+		sqlCur := newSQLCursor(e, iter, plan.Columns, e.sqlFormat, e.sqlPageSize, opened.EffectiveMaxRows, opened.EmptyRow, plan.Warnings)
 		return e.streamSQLCursor(sqlCur)
-	case sql.PlanInsert:
-		if len(plan.Documents) == 1 {
-			res, err := coll.InsertOne(ctx, plan.Documents[0])
-			if err != nil {
-				return err
-			}
-			e.printSQLValue(bson.D{
-				{Key: "acknowledged", Value: res.Acknowledged},
-				{Key: "insertedId", Value: res.InsertedID},
-			})
-			e.printPlanWarnings(plan.Warnings)
-			return nil
-		}
-		inputs := make([]any, len(plan.Documents))
-		for i, d := range plan.Documents {
-			inputs[i] = d
-		}
-		res, err := coll.InsertMany(ctx, inputs)
-		if err != nil {
-			return err
-		}
-		ids := make(bson.D, 0, len(res.InsertedIDs))
-		for i, id := range res.InsertedIDs {
-			ids = append(ids, bson.E{Key: strconv.Itoa(i), Value: id})
-		}
-		e.printSQLValue(bson.D{
-			{Key: "acknowledged", Value: res.Acknowledged},
-			{Key: "insertedCount", Value: countVal(int64(len(res.InsertedIDs)))},
-			{Key: "insertedIds", Value: ids},
+	case sql.PlanInsert, sql.PlanUpsert, sql.PlanUpdate, sql.PlanDelete:
+		res, err := sqlexec.Exec(ctx, e.session.Database(), plan, sqlexec.Options{
+			AllowDestructive: true,
 		})
-		e.printPlanWarnings(plan.Warnings)
-		return nil
-	case sql.PlanUpsert:
-		if len(plan.UpsertOps) == 1 {
-			op := plan.UpsertOps[0]
-			res, err := executeSingleUpsert(ctx, coll, op)
-			if err != nil {
-				return err
-			}
-			e.printSQLValue(updateResultDoc(res))
-			e.printPlanWarnings(plan.Warnings)
-			return nil
-		}
-		hasTwoPhase := false
-		for _, op := range plan.UpsertOps {
-			if len(op.InsertDoc) > 0 {
-				hasTwoPhase = true
-				break
-			}
-		}
-		if hasTwoPhase {
-			var matched, modified, upserted int64
-			upsertedIDs := bson.D{}
-			for i, op := range plan.UpsertOps {
-				res, err := executeSingleUpsert(ctx, coll, op)
-				if err != nil {
-					return err
-				}
-				matched += res.MatchedCount
-				modified += res.ModifiedCount
-				upserted += res.UpsertedCount
-				if res.UpsertedID != nil {
-					upsertedIDs = append(upsertedIDs, bson.E{Key: strconv.Itoa(i), Value: res.UpsertedID})
-				}
-			}
-			e.printSQLValue(bson.D{
-				{Key: "acknowledged", Value: true},
-				{Key: "matchedCount", Value: countVal(matched)},
-				{Key: "modifiedCount", Value: countVal(modified)},
-				{Key: "upsertedCount", Value: countVal(upserted)},
-				{Key: "upsertedIds", Value: upsertedIDs},
-			})
-			e.printPlanWarnings(plan.Warnings)
-			return nil
-		}
-		models := make([]mongo.WriteModel, 0, len(plan.UpsertOps))
-		for _, op := range plan.UpsertOps {
-			models = append(models, mongo.NewUpdateOneModel().SetFilter(op.Filter).SetUpdate(op.Update).SetUpsert(true))
-		}
-		res, err := coll.BulkWrite(ctx, models)
 		if err != nil {
 			return err
 		}
-		upsertedIDs := make(bson.D, 0, len(res.UpsertedIDs))
-		idxs := make([]int64, 0, len(res.UpsertedIDs))
-		for idx := range res.UpsertedIDs {
-			idxs = append(idxs, idx)
-		}
-		sort.Slice(idxs, func(i, j int) bool { return idxs[i] < idxs[j] })
-		for _, idx := range idxs {
-			upsertedIDs = append(upsertedIDs, bson.E{Key: strconv.FormatInt(idx, 10), Value: res.UpsertedIDs[idx]})
-		}
-		e.printSQLValue(bson.D{
-			{Key: "acknowledged", Value: res.Acknowledged},
-			{Key: "matchedCount", Value: countVal(res.MatchedCount)},
-			{Key: "modifiedCount", Value: countVal(res.ModifiedCount)},
-			{Key: "upsertedCount", Value: countVal(res.UpsertedCount)},
-			{Key: "upsertedIds", Value: upsertedIDs},
-		})
-		e.printPlanWarnings(plan.Warnings)
-		return nil
-	case sql.PlanUpdate:
-		res, err := coll.UpdateMany(ctx, plan.Filter, plan.Update)
-		if err != nil {
-			return err
-		}
-		e.printSQLValue(updateResultDoc(res))
-		e.printPlanWarnings(plan.Warnings)
-		return nil
-	case sql.PlanDelete:
-		res, err := coll.DeleteMany(ctx, plan.Filter)
-		if err != nil {
-			return err
-		}
-		e.printSQLValue(bson.D{
-			{Key: "acknowledged", Value: res.Acknowledged},
-			{Key: "deletedCount", Value: countVal(res.DeletedCount)},
-		})
-		e.printPlanWarnings(plan.Warnings)
+		e.printSQLValue(formatSQLWriteResult(plan, res))
+		e.printPlanWarnings(res.Warnings)
 		return nil
 	}
 
@@ -298,42 +149,79 @@ func (e *Engine) checkSQLWritePlan(plan *sql.Plan) (GuardDecision, error) {
 	return e.checkWrite(op)
 }
 
-type upsertCollection interface {
-	UpdateOne(ctx context.Context, filter any, update any, opts ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error)
-	InsertOne(ctx context.Context, document any, opts ...options.Lister[options.InsertOneOptions]) (*mongo.InsertOneResult, error)
-}
+type upsertCollection = sqlexec.UpsertCollection
 
 func executeSingleUpsert(ctx context.Context, coll upsertCollection, op sql.UpsertOp) (*mongo.UpdateResult, error) {
-	if len(op.InsertDoc) == 0 {
-		return coll.UpdateOne(ctx, op.Filter, op.Update, options.UpdateOne().SetUpsert(true))
-	}
-	res, err := coll.UpdateOne(ctx, op.Filter, op.Update)
-	if err != nil {
-		return nil, err
-	}
-	if res.MatchedCount > 0 {
-		return res, nil
-	}
-	insRes, err := coll.InsertOne(ctx, op.InsertDoc)
-	if err == nil {
-		return &mongo.UpdateResult{
-			Acknowledged:  insRes.Acknowledged,
-			UpsertedCount: 1,
-			UpsertedID:    insRes.InsertedID,
-		}, nil
-	}
-	if mongo.IsDuplicateKeyError(err) {
-		dupErr := err
-		retryRes, retryErr := coll.UpdateOne(ctx, op.Filter, op.Update)
-		if retryErr != nil {
-			return nil, retryErr
+	return sqlexec.ExecuteSingleUpsert(ctx, coll, op)
+}
+
+func formatSQLWriteResult(plan *sql.Plan, res *sqlexec.ExecResult) bson.D {
+	switch plan.Kind {
+	case sql.PlanInsert:
+		if len(plan.Documents) == 1 {
+			var id any
+			if len(res.InsertedIDs) > 0 {
+				id = res.InsertedIDs[0]
+			}
+			return bson.D{
+				{Key: "acknowledged", Value: res.Acknowledged},
+				{Key: "insertedId", Value: id},
+			}
 		}
-		if retryRes != nil && retryRes.MatchedCount > 0 {
-			return retryRes, nil
+		ids := make(bson.D, 0, len(res.InsertedIDs))
+		for i, id := range res.InsertedIDs {
+			ids = append(ids, bson.E{Key: strconv.Itoa(i), Value: id})
 		}
-		return nil, dupErr
+		return bson.D{
+			{Key: "acknowledged", Value: res.Acknowledged},
+			{Key: "insertedCount", Value: countVal(int64(len(res.InsertedIDs)))},
+			{Key: "insertedIds", Value: ids},
+		}
+	case sql.PlanUpsert:
+		if len(plan.UpsertOps) == 1 {
+			var upsertedID any
+			if res.UpsertedIDs != nil {
+				upsertedID = res.UpsertedIDs[0]
+			}
+			return updateResultDoc(&mongo.UpdateResult{
+				Acknowledged:  res.Acknowledged,
+				MatchedCount:  res.MatchedCount,
+				ModifiedCount: res.ModifiedCount,
+				UpsertedCount: res.UpsertedCount,
+				UpsertedID:    upsertedID,
+			})
+		}
+		upsertedIDs := make(bson.D, 0, len(res.UpsertedIDs))
+		idxs := make([]int64, 0, len(res.UpsertedIDs))
+		for idx := range res.UpsertedIDs {
+			idxs = append(idxs, idx)
+		}
+		sort.Slice(idxs, func(i, j int) bool { return idxs[i] < idxs[j] })
+		for _, idx := range idxs {
+			upsertedIDs = append(upsertedIDs, bson.E{Key: strconv.FormatInt(idx, 10), Value: res.UpsertedIDs[idx]})
+		}
+		return bson.D{
+			{Key: "acknowledged", Value: res.Acknowledged},
+			{Key: "matchedCount", Value: countVal(res.MatchedCount)},
+			{Key: "modifiedCount", Value: countVal(res.ModifiedCount)},
+			{Key: "upsertedCount", Value: countVal(res.UpsertedCount)},
+			{Key: "upsertedIds", Value: upsertedIDs},
+		}
+	case sql.PlanUpdate:
+		return updateResultDoc(&mongo.UpdateResult{
+			Acknowledged:  res.Acknowledged,
+			MatchedCount:  res.MatchedCount,
+			ModifiedCount: res.ModifiedCount,
+			UpsertedCount: res.UpsertedCount,
+		})
+	case sql.PlanDelete:
+		return bson.D{
+			{Key: "acknowledged", Value: res.Acknowledged},
+			{Key: "deletedCount", Value: countVal(res.DeletedCount)},
+		}
+	default:
+		return bson.D{{Key: "acknowledged", Value: res.Acknowledged}}
 	}
-	return nil, err
 }
 
 type rowStreamWriter interface {

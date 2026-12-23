@@ -29,6 +29,7 @@ const (
 	tokMinus     // -
 	tokSlash     // /
 	tokPercent   // %
+	tokParam     // ? or $1, $2, ...
 )
 
 type token struct {
@@ -130,6 +131,25 @@ func (l *lexer) next() (token, error) {
 	case '%':
 		l.pos++
 		return token{kind: tokPercent, lit: "%", pos: start}, nil
+	case '?':
+		l.pos++
+		return token{kind: tokParam, lit: "?", pos: start}, nil
+	case '$':
+		if l.pos+1 < len(l.src) && isDigit(l.src[l.pos+1]) {
+			end := l.pos + 2
+			for end < len(l.src) && isDigit(l.src[end]) {
+				end++
+			}
+			isParam := end >= len(l.src)
+			if !isParam {
+				nextRune, _ := utf8.DecodeRuneInString(l.src[end:])
+				isParam = !isIdentPart(nextRune) && nextRune != '.'
+			}
+			if isParam {
+				l.pos = end
+				return token{kind: tokParam, lit: l.src[start:end], pos: start}, nil
+			}
+		}
 	case '=':
 		l.pos++
 		return token{kind: tokEq, lit: "=", pos: start}, nil
@@ -165,9 +185,9 @@ func (l *lexer) next() (token, error) {
 		return l.readQuotedIdent(c)
 	}
 
-	// Distinguish binary minus (after ident/number/rparen) from negative number literal.
+	// Distinguish binary minus (after ident/number/rparen/param) from negative number literal.
 	if c == '-' {
-		isBinary := l.lastKind == tokIdent || l.lastKind == tokNumber || l.lastKind == tokRParen
+		isBinary := l.lastKind == tokIdent || l.lastKind == tokNumber || l.lastKind == tokRParen || l.lastKind == tokParam
 		if !isBinary && l.pos+1 < len(l.src) && isDigit(l.src[l.pos+1]) {
 			return l.readNumber(), nil
 		}

@@ -133,13 +133,23 @@ func Parse(input string) (*SelectStmt, error) {
 
 const maxParseDepth = 256
 
+type paramStyle uint8
+
+const (
+	paramStyleNone paramStyle = iota
+	paramStylePositional
+	paramStyleNumbered
+)
+
 type parser struct {
-	tokens   []token
-	pos      int
-	src      string
-	baseLine int
-	baseCol  int
-	depth    int
+	tokens       []token
+	pos          int
+	src          string
+	baseLine     int
+	baseCol      int
+	depth        int
+	nextParamIdx int
+	paramStyle   paramStyle
 }
 
 func (p *parser) enterRecursion() error {
@@ -404,29 +414,33 @@ func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
 	}
 
 	if p.matchKeyword("LIMIT") {
-		n, err := p.parseNonNegInt("LIMIT")
+		n, param, err := p.parseNonNegIntOrParam("LIMIT")
 		if err != nil {
 			return nil, err
 		}
 		if p.cur().kind == tokComma {
 			p.advance()
-			cnt, err := p.parseNonNegInt("LIMIT count")
+			cnt, cntParam, err := p.parseNonNegIntOrParam("LIMIT count")
 			if err != nil {
 				return nil, err
 			}
-			stmt.Offset = &n
-			stmt.Limit = &cnt
+			stmt.Offset = n
+			stmt.OffsetParam = param
+			stmt.Limit = cnt
+			stmt.LimitParam = cntParam
 		} else {
-			stmt.Limit = &n
+			stmt.Limit = n
+			stmt.LimitParam = param
 		}
 	}
 
 	if p.matchKeyword("OFFSET") {
-		off, err := p.parseNonNegInt("OFFSET")
+		off, param, err := p.parseNonNegIntOrParam("OFFSET")
 		if err != nil {
 			return nil, err
 		}
-		stmt.Offset = &off
+		stmt.Offset = off
+		stmt.OffsetParam = param
 	}
 
 	if p.cur().kind == tokIdent {
@@ -439,15 +453,43 @@ func (p *parser) parseSelectStmt(explain bool) (*SelectStmt, error) {
 	return stmt, nil
 }
 
-func (p *parser) parseNonNegInt(label string) (int64, error) {
+func (p *parser) parseNonNegIntOrParam(label string) (*int64, *ParamExpr, error) {
+	if p.cur().kind == tokParam {
+		param, err := p.parseParam()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, param, nil
+	}
 	if p.cur().kind != tokNumber {
-		return 0, p.errMsg(fmt.Sprintf("expected integer for %s, got %s", label, p.got()), fmt.Sprintf("provide a non-negative integer after %s", label))
+		return nil, nil, p.errMsg(fmt.Sprintf("expected integer or parameter for %s, got %s", label, p.got()), fmt.Sprintf("provide a non-negative integer or parameter placeholder after %s", label))
 	}
 	n, err := strconv.ParseInt(p.advance().lit, 10, 64)
 	if err != nil || n < 0 {
-		return 0, p.errMsg(fmt.Sprintf("invalid non-negative integer for %s", label), fmt.Sprintf("provide a non-negative integer after %s", label))
+		return nil, nil, p.errMsg(fmt.Sprintf("invalid non-negative integer for %s", label), fmt.Sprintf("provide a non-negative integer after %s", label))
 	}
-	return n, nil
+	return &n, nil, nil
+}
+
+func (p *parser) parseParam() (*ParamExpr, error) {
+	tok := p.advance()
+	if tok.lit == "?" {
+		if p.paramStyle == paramStyleNumbered {
+			return nil, p.errAt(tok, "cannot mix positional (?) and numbered ($N) parameter placeholders", "use either '?' or '$1, $2, ...' consistently in the same statement")
+		}
+		p.paramStyle = paramStylePositional
+		p.nextParamIdx++
+		return &ParamExpr{Index: p.nextParamIdx, Raw: "?"}, nil
+	}
+	if p.paramStyle == paramStylePositional {
+		return nil, p.errAt(tok, "cannot mix positional (?) and numbered ($N) parameter placeholders", "use either '?' or '$1, $2, ...' consistently in the same statement")
+	}
+	p.paramStyle = paramStyleNumbered
+	idx, err := strconv.Atoi(tok.lit[1:])
+	if err != nil || idx < 1 {
+		return nil, p.errAt(tok, fmt.Sprintf("invalid parameter placeholder %s", tok.lit), "numbered parameters start at $1")
+	}
+	return &ParamExpr{Index: idx, Raw: tok.lit}, nil
 }
 
 func (p *parser) parseSelectList() ([]SelectItem, error) {

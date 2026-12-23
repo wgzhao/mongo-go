@@ -41,6 +41,10 @@ func TestDMLTautologicalWhereIsDestructive(t *testing.T) {
 		`1 = 1 AND TRUE`,
 		`(1 = 1) AND (TRUE) AND 1`,
 		`1=1 AND 1=1`,
+		`2 > 1`,
+		`'a' = 'a'`,
+		`x = 1 OR 1 = 1`,
+		`1 OR 0`,
 	}
 	for _, where := range tautologies {
 		for _, q := range []string{
@@ -69,10 +73,8 @@ func TestDMLNonTautologicalWhereIsPlainWrite(t *testing.T) {
 	queries := []string{
 		`DELETE FROM users WHERE _id != null`,
 		`DELETE FROM users WHERE a = a`,
-		`DELETE FROM users WHERE 1 OR 0`,
 		`UPDATE users SET age = 1 WHERE _id != null`,
 		`UPDATE users SET age = 1 WHERE a = a`,
-		`UPDATE users SET age = 1 WHERE 1 OR 0`,
 		`DELETE FROM users WHERE 1 = 2`,
 		`DELETE FROM users WHERE FALSE`,
 		`DELETE FROM users WHERE name = 'x'`,
