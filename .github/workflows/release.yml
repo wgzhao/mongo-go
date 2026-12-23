@@ -164,4 +164,12 @@ jobs:
               "https://${FURY_TOKEN}@push.fury.io/xplore/"
           done
 
+      - name: Trigger Go module proxy & pkg.go.dev indexing
+        continue-on-error: true
+        shell: bash
+        run: |
+          cd /tmp
+          GOPROXY=https://proxy.golang.org go list -m "github.com/wgzhao/mongo-go@${GITHUB_REF_NAME}"
+          curl -fsS -X POST "https://pkg.go.dev/fetch/github.com/wgzhao/mongo-go@${GITHUB_REF_NAME}" || true
+
 

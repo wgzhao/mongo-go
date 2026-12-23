@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-23
+
+Introduces the public **Go SDK** (`mongosql` & `mongosql/driver`), enabling Go applications to embed the SQL-to-MongoDB compiler and execution engine with zero JS/REPL dependencies.
+
+### Added
+
+- **Public `mongosql` Go SDK (`mongosql/`) (#70)**:
+  - Offline SQL compilation and plan inspection (`Compile`, `Explain`, `CountParams`, `(*Plan).FormatExplain()`, `(*Plan).IsWrite()`).
+  - Native MongoDB execution via package-level functions (`Query`, `Exec`, `OpenCursor`, `QueryPlan`, `ExecPlan`, `OpenPlanCursor`) and a reusable, goroutine-safe `Executor` (`mongosql.New(db, opts...)` with immutable `WithOptions`).
+  - Execution safety guardrails (`WithReadOnly`, `WithAllowDestructive`, `WithMaxRows`) and sentinel errors (`ErrReadOnly`, `ErrDestructiveWrite`, `ErrNotQuery`, `ErrNotDML`, `ErrNilDatabase`, `ErrNilPlan`, `ErrNilExecutor`).
+  - Depends strictly on `go.mongodb.org/mongo-driver/v2` with zero `goja`, `readline`, or `pflag` dependencies.
+- **Standard `database/sql` driver (`mongosql/driver`) (#70)**:
+  - Registers the `"mongogo"` driver (`sql.Open("mongogo", uri)`) with shared `*mongo.Client` connection pooling and `OpenDB`/`NewConnector` helpers for wrapping an existing `*mongo.Database`.
+  - Supports multi-host MongoDB URIs while parsing and stripping driver-specific options (`database`, `readOnly`, `allowDestructive`, `maxRows`, `starMode`, `schemaSampleSize`).
+  - Implements `driver.NamedValueChecker` (supporting BSON primitives like `bson.ObjectID` and `bson.Decimal128` alongside `sql.Null*`, `driver.Valuer`, and named scalar types), `SELECT *` column discovery (`infer` and `json` modes), and BSON-to-`driver.Value` mapping.
+- **SQL parameter placeholders (`internal/sql/`) (#70)**:
+  - Added positional (`?`) and numbered (`$1`, `$2`, ...) parameter placeholders across `SELECT`, `LIMIT`/`OFFSET`, subqueries, and DML statements, with strict scalar/BSON-primitive allowlist binding to prevent MongoDB operator injection.
+- **Release workflow Go proxy & `pkg.go.dev` indexing (`.github/workflows/release.yml`)**: Automatically notifies `proxy.golang.org` and `pkg.go.dev` on versioned releases so published SDK docs are indexed promptly.
+
+### Changed & Security
+
+- **Hardened DML destructive-write detection (`internal/sql/`, `internal/sqlexec/`) (#70)**: Any `UPDATE` or `DELETE` whose compiled MongoDB filter is empty (`{}`) — including tautological `WHERE` clauses (`2 > 1`, `'a' = 'a'`, `x = 1 OR 1 = 1`, `? = ?`) or hand-constructed empty-filter plans — is now flagged as destructive.
+- **Shared headless SQL executor (`internal/sqlexec/`, `internal/engine/sql_exec.go`) (#70)**: Unified CLI and SDK SQL execution paths (both `SELECT` cursors and DML writes including two-phase `ON CONFLICT` upserts).
+
 ## [1.0.0] - 2026-12-23
 
 First General Availability (GA) release of **mongo-go** — a pure Go, zero-CGO MongoDB 4.0+ shell with a built-in SQL-like query engine.
