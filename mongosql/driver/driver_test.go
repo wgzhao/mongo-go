@@ -228,6 +228,22 @@ func TestSQLDBGuardrailsAndPrepareOffline(t *testing.T) {
 	}
 	_ = rows2.Close()
 
+	// NamedValueChecker preserves standard database/sql conversions: sql.Null*,
+	// named scalar types, and custom driver.Valuer implementations.
+	type userStatus string
+	rows3, err := db.QueryContext(ctx,
+		"SELECT name FROM users WHERE status = ? AND nick = ? AND alt = ? AND age = ? AND tag = ? LIMIT 0",
+		userStatus("active"),
+		sql.NullString{String: "ally", Valid: true},
+		sql.NullString{Valid: false},
+		sql.NullInt64{Int64: 25, Valid: true},
+		customValuer("vip"),
+	)
+	if err != nil {
+		t.Fatalf("QueryContext with sql.Null*/Valuer/named scalar failed: %v", err)
+	}
+	_ = rows3.Close()
+
 	// NamedValueChecker rejects document/map operator injection through database/sql.
 	if _, err := db.QueryContext(ctx, "SELECT name FROM users WHERE name = ? LIMIT 0", bson.M{"$ne": nil}); err == nil {
 		t.Fatalf("expected error when binding bson.M via database/sql")
@@ -241,4 +257,10 @@ func TestSQLDBGuardrailsAndPrepareOffline(t *testing.T) {
 	if err := rawConn.Close(); err != nil {
 		t.Fatalf("Driver.Open conn.Close failed: %v", err)
 	}
+}
+
+type customValuer string
+
+func (c customValuer) Value() (sqldriver.Value, error) {
+	return string(c), nil
 }

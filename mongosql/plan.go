@@ -20,6 +20,8 @@ const (
 )
 
 // Plan is the compiled MongoDB execution plan for a SQL statement.
+// A Plan returned by Compile should be treated as read-only; mutating its
+// exported fields does not alter execution or FormatExplain behavior.
 type Plan struct {
 	Kind       PlanKind
 	Collection string

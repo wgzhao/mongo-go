@@ -385,7 +385,15 @@ func checkNamedValue(nv *driver.NamedValue) error {
 	if nv.Name != "" {
 		return fmt.Errorf("mongosql/driver: named parameter %q is not supported; use positional '?' or '$1' placeholders", nv.Name)
 	}
-	v, err := isql.NormalizeParamValue(nv.Value)
+	if v, err := isql.NormalizeParamValue(nv.Value); err == nil {
+		nv.Value = v
+		return nil
+	}
+	converted, err := driver.DefaultParameterConverter.ConvertValue(nv.Value)
+	if err != nil {
+		return fmt.Errorf("mongosql/driver: %w", err)
+	}
+	v, err := isql.NormalizeParamValue(converted)
 	if err != nil {
 		return fmt.Errorf("mongosql/driver: %w", err)
 	}
