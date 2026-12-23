@@ -137,7 +137,24 @@ source <(mongo-go completion bash)     # 或 zsh / fish | source
 | [初始化脚本与自动化](docs/guides/zh/init-automation.md) | `--eval`、`-f`、`--shell init.js`、退出码与非 TTY 行为 |
 | [Shell 补全安装与排查](docs/guides/zh/shell-completion.md) | `bash`/`zsh`/`fish` 持久化配置与排查 |
 
-参考文档：[SQL 支持矩阵](docs/sql-support.md) · [mongosh 兼容性差异](docs/mongosh-compat.md) · [English Docs](README.md#documentation)
+参考文档：[SQL 支持矩阵](docs/sql-support.md) · [mongosh 兼容性差异](docs/mongosh-compat.md) · [Go SDK 设计与路线图](docs/sdk-roadmap.md) · [English Docs](README.md#documentation)
+
+## Go SDK（`mongosql` 与 `database/sql` 驱动）
+
+可在 Go 应用中直接嵌入 SQL-to-MongoDB 编译器与执行引擎（仅依赖 `mongo-driver/v2`，零 JS/终端依赖）：
+
+```go
+// 1. 离线 SQL 编译 / EXPLAIN（无需数据库连接）
+explain, _ := mongosql.Explain("SELECT name, age FROM users WHERE age >= ? LIMIT ?", 18, 10)
+
+// 2. 原生执行器 + 安全护栏
+exec := mongosql.New(mongoDB, mongosql.WithReadOnly(true), mongosql.WithMaxRows(1000))
+res, _ := exec.Query(ctx, "SELECT name, age FROM users WHERE dept = $1", "eng")
+
+// 3. 标准 database/sql 驱动（"mongogo"）
+// import _ "github.com/wgzhao/mongo-go/mongosql/driver"
+db, _ := sql.Open("mongogo", "mongodb://localhost:27017/mydb?readOnly=true&maxRows=1000")
+```
 
 ## 参与贡献与许可证
 

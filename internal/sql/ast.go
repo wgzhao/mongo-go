@@ -25,9 +25,11 @@ type SelectStmt struct {
 	Where    Expr
 	GroupBy  []Expr
 	Having   Expr
-	OrderBy  []OrderItem
-	Limit    *int64
-	Offset   *int64
+	OrderBy     []OrderItem
+	Limit       *int64
+	Offset      *int64
+	LimitParam  *ParamExpr
+	OffsetParam *ParamExpr
 }
 
 func (*SelectStmt) stmtNode()                {}
@@ -164,6 +166,14 @@ type LiteralExpr struct {
 }
 
 func (*LiteralExpr) exprNode() {}
+
+// ParamExpr represents a query parameter placeholder (? or $1, $2, ...).
+type ParamExpr struct {
+	Index int    // 1-based parameter index
+	Raw   string // "?" or "$1"
+}
+
+func (*ParamExpr) exprNode() {}
 
 // FuncExpr represents an aggregate or scalar function call such as COUNT(*), SUM(amount),
 // LOWER(name), SUBSTR(name, 1, 3), or DATE_TRUNC('month', createdAt).

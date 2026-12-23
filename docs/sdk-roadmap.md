@@ -1,7 +1,7 @@
 # Go SDK Roadmap & Design Draft / Go SDK 演进路线与设计草案
 
-Status: **Draft (Post-v1.0.0 GA)**  
-Target: `v1.1.0`+ (CLI `v1.0.0` GA 期间保持 `internal/` 私有，不引入公开 Go API 兼容负担)
+Status: **Phase 1 & Phase 2 Implemented (`mongosql` + `mongosql/driver`)**  
+Target: `v1.1.0`+ (Phase 1 `mongosql` 与 Phase 2 `mongosql/driver` 已实现，Phase 3 保持按需评估)
 
 ## 1. 背景与定位（Why SDK, and Why Not Another ODM）
 
@@ -29,7 +29,7 @@ Go 生态中已有多个成熟的 MongoDB 驱动与 ODM 封装（官方 `mongo-g
 - 冻结并稳定 CLI 契约（flags、元命令 `\...`、退出码、输出格式、配置文件与历史路径）。
 - 集中修复稳定性与边界 Bug，完成 GA 发布。
 
-### Phase 1: `v1.1.0` — 公开 `mongosql` 包（SQL 编译 + 原生执行）
+### Phase 1: `v1.1.0` — 公开 `mongosql` 包（SQL 编译 + 原生执行） ✅ 已实现
 
 **目标**：提供极轻量、零终端依赖的 SQL 编译与执行 SDK；调用方引入该子包时仅依赖 `mongo-driver/v2`，**不拉取 `goja`、`readline`、`pflag`**。
 
@@ -88,7 +88,7 @@ func Query(ctx context.Context, db *mongo.Database, query string, args []any, op
 func Exec(ctx context.Context, db *mongo.Database, query string, args []any, opts ...Option) (*ExecResult, error)
 ```
 
-### Phase 2: `v1.2.0` — 标准 `database/sql` 驱动（`mongosql/driver`）
+### Phase 2: `v1.2.0` — 标准 `database/sql` 驱动（`mongosql/driver`） ✅ 已实现
 
 **目标**：基于 Phase 1 执行器实现 Go 标准库 `database/sql/driver` 接口，支持 `sql.Open("mongogo", uri)`，无缝接入 BI、报表、数据同步工具与现有 `database/sql` 生态。
 

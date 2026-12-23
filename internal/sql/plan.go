@@ -72,6 +72,9 @@ type Plan struct {
 
 // CompileStmt compiles any parsed SQL Statement (SELECT, INSERT, UPDATE, DELETE) into a Plan.
 func CompileStmt(stmt Statement) (*Plan, error) {
+	if n := CountParams(stmt); n > 0 {
+		return nil, fmt.Errorf("unbound parameter placeholder(s): query expects %d argument(s)", n)
+	}
 	switch s := stmt.(type) {
 	case *SelectStmt:
 		return Compile(s)

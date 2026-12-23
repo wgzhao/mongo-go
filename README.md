@@ -137,7 +137,24 @@ source <(mongo-go completion bash)     # or: zsh / fish | source
 | [Init Scripts & Automation](docs/guides/en/init-automation.md) | `--eval`, `-f`, `--shell init.js`, exit codes, non-TTY behavior |
 | [Shell Completion](docs/guides/en/shell-completion.md) | Persistent `bash`/`zsh`/`fish` setup and troubleshooting |
 
-Reference: [SQL Support Matrix](docs/sql-support.md) · [mongosh Compatibility Differences](docs/mongosh-compat.md) · [中文文档](README_zh.md#文档导航)
+Reference: [SQL Support Matrix](docs/sql-support.md) · [mongosh Compatibility Differences](docs/mongosh-compat.md) · [Go SDK Roadmap](docs/sdk-roadmap.md) · [中文文档](README_zh.md#文档导航)
+
+## Go SDK (`mongosql` & `database/sql`)
+
+Embed the SQL-to-MongoDB compiler and execution engine directly in Go applications (depends only on `mongo-driver/v2`, with zero JS/REPL dependencies):
+
+```go
+// 1. Offline SQL compilation / EXPLAIN (no DB connection required)
+explain, _ := mongosql.Explain("SELECT name, age FROM users WHERE age >= ? LIMIT ?", 18, 10)
+
+// 2. Native execution with safety guardrails
+exec := mongosql.New(mongoDB, mongosql.WithReadOnly(true), mongosql.WithMaxRows(1000))
+res, _ := exec.Query(ctx, "SELECT name, age FROM users WHERE dept = $1", "eng")
+
+// 3. Standard database/sql driver ("mongogo")
+// import _ "github.com/wgzhao/mongo-go/mongosql/driver"
+db, _ := sql.Open("mongogo", "mongodb://localhost:27017/mydb?readOnly=true&maxRows=1000")
+```
 
 ## Contributing & License
 
