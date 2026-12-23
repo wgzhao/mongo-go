@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
@@ -130,6 +129,26 @@ func TestGuardrailsAndValidation(t *testing.T) {
 		if !errors.Is(err, mongosql.ErrDestructiveWrite) {
 			t.Fatalf("expected ErrDestructiveWrite for tautological WHERE, got %v", err)
 		}
+		_, err = mongosql.Exec(ctx, db, "DELETE FROM users WHERE 2 > 1", nil)
+		if !errors.Is(err, mongosql.ErrDestructiveWrite) {
+			t.Fatalf("expected ErrDestructiveWrite for 2 > 1, got %v", err)
+		}
+		// Hand-constructed Plan with Destructive=false and empty Filter must still be rejected.
+		handPlan := &mongosql.Plan{Kind: mongosql.PlanDelete, Collection: "users"}
+		_, err = mongosql.ExecPlan(ctx, db, handPlan)
+		if !errors.Is(err, mongosql.ErrDestructiveWrite) {
+			t.Fatalf("expected ErrDestructiveWrite for hand-constructed empty-filter Plan, got %v", err)
+		}
+	})
+
+	t.Run("nil executor returns ErrNilExecutor", func(t *testing.T) {
+		var nilExec *mongosql.Executor
+		if _, err := nilExec.Query(ctx, "SELECT * FROM users"); !errors.Is(err, mongosql.ErrNilExecutor) {
+			t.Fatalf("expected ErrNilExecutor, got %v", err)
+		}
+		if _, err := nilExec.Exec(ctx, "DELETE FROM users WHERE _id = 1"); !errors.Is(err, mongosql.ErrNilExecutor) {
+			t.Fatalf("expected ErrNilExecutor, got %v", err)
+		}
 	})
 
 	t.Run("LIMIT 0 short-circuits without network", func(t *testing.T) {
@@ -174,77 +193,4 @@ func TestExecutorOptionsImmutability(t *testing.T) {
 	if len(res.Rows) != 0 {
 		t.Fatalf("expected 0 rows, got %d", len(res.Rows))
 	}
-}
-
-type fakeUpsertColl struct {
-	updateCalls int
-	insertCalls int
-	updateFn    func(call int) (*mongo.UpdateResult, error)
-	insertFn    func(call int) (*mongo.InsertOneResult, error)
-}
-
-func (f *fakeUpsertColl) UpdateOne(_ context.Context, _ any, _ any, _ ...options.Lister[options.UpdateOneOptions]) (*mongo.UpdateResult, error) {
-	f.updateCalls++
-	return f.updateFn(f.updateCalls)
-}
-
-func (f *fakeUpsertColl) InsertOne(_ context.Context, _ any, _ ...options.Lister[options.InsertOneOptions]) (*mongo.InsertOneResult, error) {
-	f.insertCalls++
-	return f.insertFn(f.insertCalls)
-}
-
-func TestExecuteSingleUpsertTwoPhase(t *testing.T) {
-	ctx := context.Background()
-	op := mongosql.UpsertOp{
-		Filter:    bson.D{{Key: "_id", Value: "u1"}},
-		Update:    bson.D{{Key: "$set", Value: bson.D{{Key: "name", Value: "Alice"}}}},
-		InsertDoc: bson.D{{Key: "_id", Value: "u1"}, {Key: "name", Value: "Alice"}},
-	}
-
-	t.Run("insert fallback on zero match", func(t *testing.T) {
-		fc := &fakeUpsertColl{
-			updateFn: func(int) (*mongo.UpdateResult, error) {
-				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
-			},
-			insertFn: func(int) (*mongo.InsertOneResult, error) {
-				return &mongo.InsertOneResult{Acknowledged: true, InsertedID: "u1"}, nil
-			},
-		}
-		res, err := mongosql.ExecuteSingleUpsert(ctx, fc, op)
-		if err != nil {
-			t.Fatalf("ExecuteSingleUpsert failed: %v", err)
-		}
-		if res.UpsertedCount != 1 || res.UpsertedID != "u1" {
-			t.Fatalf("unexpected result: %+v", res)
-		}
-		if fc.updateCalls != 1 || fc.insertCalls != 1 {
-			t.Fatalf("expected 1 update and 1 insert, got %d/%d", fc.updateCalls, fc.insertCalls)
-		}
-	})
-
-	t.Run("duplicate key race retries update", func(t *testing.T) {
-		fc := &fakeUpsertColl{
-			updateFn: func(call int) (*mongo.UpdateResult, error) {
-				if call == 1 {
-					return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 0}, nil
-				}
-				return &mongo.UpdateResult{Acknowledged: true, MatchedCount: 1, ModifiedCount: 1}, nil
-			},
-			insertFn: func(int) (*mongo.InsertOneResult, error) {
-				return nil, mongo.WriteException{
-					WriteErrors: mongo.WriteErrors{{Code: 11000, Message: "duplicate key"}},
-				}
-			},
-		}
-		res, err := mongosql.ExecuteSingleUpsert(ctx, fc, op)
-		if err != nil {
-			t.Fatalf("ExecuteSingleUpsert retry failed: %v", err)
-		}
-		if res.MatchedCount != 1 || res.ModifiedCount != 1 {
-			t.Fatalf("unexpected retry result: %+v", res)
-		}
-		if fc.updateCalls != 2 || fc.insertCalls != 1 {
-			t.Fatalf("expected 2 updates and 1 insert, got %d/%d", fc.updateCalls, fc.insertCalls)
-		}
-	})
 }

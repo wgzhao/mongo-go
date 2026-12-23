@@ -180,4 +180,43 @@ func TestParamsErrors(t *testing.T) {
 			t.Fatalf("expected literal string filter, got %+v", plan.Filter)
 		}
 	})
+
+	t.Run("operator injection via document/map rejected", func(t *testing.T) {
+		badArgs := []any{
+			bson.D{{Key: "$ne", Value: nil}},
+			bson.M{"$exists": true},
+			map[string]any{"$gt": ""},
+			bson.A{bson.M{"$ne": 1}},
+			struct{ X int }{X: 1},
+		}
+		for _, arg := range badArgs {
+			if _, err := ParseAndCompile("DELETE FROM users WHERE id = ?", arg); err == nil || !strings.Contains(err.Error(), "unsupported parameter type") {
+				t.Fatalf("expected unsupported parameter type error for %T, got %v", arg, err)
+			}
+		}
+	})
+
+	t.Run("numbered placeholder gap rejected", func(t *testing.T) {
+		_, err := ParseAndCompile("SELECT * FROM users WHERE a = $2", 1, 2)
+		if err == nil || !strings.Contains(err.Error(), "gap in numbered parameter placeholders") {
+			t.Fatalf("expected gap error, got %v", err)
+		}
+	})
+
+	t.Run("subquery parameter error propagated", func(t *testing.T) {
+		_, err := ParseAndCompile("SELECT * FROM users WHERE dept IN (SELECT name FROM depts LIMIT ?)", -5)
+		if err == nil || !strings.Contains(err.Error(), "non-negative") {
+			t.Fatalf("expected subquery LIMIT error, got %v", err)
+		}
+	})
+
+	t.Run("parameterized tautology DELETE is destructive", func(t *testing.T) {
+		plan, err := ParseAndCompile("DELETE FROM users WHERE ? = ?", 1, 1)
+		if err != nil {
+			t.Fatalf("ParseAndCompile failed: %v", err)
+		}
+		if !plan.Destructive {
+			t.Fatalf("expected DELETE WHERE ? = ? with equal args to be Destructive=true")
+		}
+	})
 }

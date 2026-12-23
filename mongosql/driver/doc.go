@@ -17,8 +17,9 @@
 //
 // # DSN Query Parameters
 //
-// Standard MongoDB URI parameters are forwarded to mongo-driver/v2. The
-// following driver-specific query parameters are parsed and stripped before
+// Standard MongoDB URI parameters (including multi-host URIs with mixed ports)
+// are preserved verbatim in their original order and forwarded to mongo-driver/v2.
+// The following driver-specific query parameters are parsed and stripped before
 // passing the URI to mongo-driver/v2:
 //
 //   - database: database name fallback when the URI path does not specify one
@@ -28,7 +29,27 @@
 //   - starMode: "infer" (default) or "json" — how SELECT * determines columns
 //   - schemaSampleSize: integer (default 100) — rows buffered to infer SELECT * columns
 //
-// # BSON to driver.Value Mapping
+// # SELECT * Column Discovery
+//
+// Because MongoDB collections are schemaless, SELECT * supports two modes:
+//
+//   - infer (default): buffers up to schemaSampleSize rows and unions their
+//     top-level field names (placing _id first when present). Note: fields that
+//     appear only in documents after the initial sample window are silently
+//     omitted from the result columns. For heterogeneous or evolving schemas,
+//     use explicit column projections or starMode=json.
+//   - json: streams a single column named "doc" containing each document
+//     serialized as relaxed Extended JSON.
+//
+// # Parameter Binding & BSON Type Mapping
+//
+// Both positional (?) and numbered ($1, $2, ...) placeholders are supported.
+// Connections and statements implement driver.NamedValueChecker, allowing
+// callers to bind MongoDB BSON primitives (bson.ObjectID, bson.Decimal128,
+// bson.DateTime, bson.Binary, bson.Regex, bson.Timestamp, bson.A) directly
+// through database/sql in addition to standard Go scalar types.
+//
+// Result values are mapped to database/sql/driver.Value as follows:
 //
 //   - string, bool, int64, float64, time.Time, nil -> native driver.Value
 //   - bson.DateTime -> time.Time (UTC)

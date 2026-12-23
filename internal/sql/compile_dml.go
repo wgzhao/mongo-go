@@ -386,19 +386,14 @@ func setNestedField(doc bson.D, path string, val any) bson.D {
 func compileUpdate(stmt *UpdateStmt) (*Plan, error) {
 	c := &compiler{baseAliases: map[string]bool{stmt.Collection: true}}
 	filter := bson.D{}
-	destructive := false
-	if stmt.Where == nil {
-		destructive = true
-	} else {
+	if stmt.Where != nil {
 		var err error
 		filter, err = c.compileFilter(stmt.Where, c.resolveField)
 		if err != nil {
 			return nil, err
 		}
-		if isTautologyWhere(stmt.Where) && len(filter) == 0 {
-			destructive = true
-		}
 	}
+	destructive := len(filter) == 0
 
 	var setDoc, incDoc bson.D
 	seenFields := make(map[string]bool, len(stmt.Assignments))
@@ -446,32 +441,6 @@ func compileUpdate(stmt *UpdateStmt) (*Plan, error) {
 		Warnings:    c.warnings,
 		Destructive: destructive,
 	}, nil
-}
-
-// isTautologyWhere recognizes the fixed always-true WHERE forms that make an
-// UPDATE/DELETE equivalent to an unfiltered whole-collection operation:
-// TRUE, 1, 1 = 1 (case/whitespace/outer parentheses ignored by the parser)
-// and AND combinations of those forms.
-func isTautologyWhere(expr Expr) bool {
-	switch n := expr.(type) {
-	case *LiteralExpr:
-		if b, ok := n.Value.(bool); ok {
-			return b
-		}
-		if v, ok := literalNumber(n); ok {
-			return v == 1
-		}
-	case *BinaryExpr:
-		switch n.Op {
-		case "AND":
-			return isTautologyWhere(n.Left) && isTautologyWhere(n.Right)
-		case "=":
-			l, okL := literalNumber(n.Left)
-			r, okR := literalNumber(n.Right)
-			return okL && okR && l == 1 && r == 1
-		}
-	}
-	return false
 }
 
 func literalNumber(expr Expr) (float64, bool) {
@@ -522,19 +491,14 @@ func signedNumber(v any, negate bool) (any, error) {
 func compileDelete(stmt *DeleteStmt) (*Plan, error) {
 	c := &compiler{baseAliases: map[string]bool{stmt.Collection: true}}
 	filter := bson.D{}
-	destructive := false
-	if stmt.Where == nil {
-		destructive = true
-	} else {
+	if stmt.Where != nil {
 		var err error
 		filter, err = c.compileFilter(stmt.Where, c.resolveField)
 		if err != nil {
 			return nil, err
 		}
-		if isTautologyWhere(stmt.Where) && len(filter) == 0 {
-			destructive = true
-		}
 	}
+	destructive := len(filter) == 0
 	return &Plan{
 		Kind:        PlanDelete,
 		Collection:  stmt.Collection,

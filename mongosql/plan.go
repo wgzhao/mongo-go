@@ -4,6 +4,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 
 	isql "github.com/wgzhao/mongo-go/internal/sql"
+	"github.com/wgzhao/mongo-go/internal/sqlexec"
 )
 
 // PlanKind identifies the compiled MongoDB operation for a SQL statement.
@@ -17,16 +18,6 @@ const (
 	PlanUpdate    PlanKind = "update"
 	PlanDelete    PlanKind = "delete"
 )
-
-// UpsertOp represents a single compiled upsert operation.
-// When InsertDoc is non-empty, execution performs UpdateOne(Filter, Update)
-// without upsert and falls back to InsertOne(InsertDoc) on zero matches
-// (retrying UpdateOne on duplicate-key race).
-type UpsertOp struct {
-	Filter    bson.D
-	Update    any    // bson.D (update operators) or bson.A (update pipeline)
-	InsertDoc bson.D // non-empty when two-phase update-or-insert is required
-}
 
 // Plan is the compiled MongoDB execution plan for a SQL statement.
 type Plan struct {
@@ -43,9 +34,8 @@ type Plan struct {
 	// Aggregate pipeline (when Kind == PlanAggregate).
 	Pipeline []bson.D
 
-	// DML payloads (when Kind == PlanInsert, PlanUpsert, or PlanUpdate).
+	// DML payloads (when Kind == PlanInsert or PlanUpdate).
 	Documents []bson.D
-	UpsertOps []UpsertOp
 	Update    bson.D
 
 	// Columns holds the explicit SELECT projection column order (empty for SELECT *).
@@ -63,8 +53,13 @@ type Plan struct {
 	FilterFields []string
 
 	// Destructive is true for UPDATE/DELETE plans that operate on the whole
-	// collection (missing WHERE or tautological WHERE such as WHERE 1=1).
+	// collection (missing WHERE or empty compiled filter).
 	Destructive bool
+
+	// raw retains the compiled internal plan so FormatExplain and execution avoid
+	// redundant field copying. When a Plan is hand-constructed (raw == nil),
+	// internalPlan() constructs one on demand.
+	raw *isql.Plan
 }
 
 // IsWrite reports whether the plan mutates data (INSERT, UPSERT, UPDATE, or DELETE).
@@ -72,12 +67,7 @@ func (p *Plan) IsWrite() bool {
 	if p == nil {
 		return false
 	}
-	switch p.Kind {
-	case PlanInsert, PlanUpsert, PlanUpdate, PlanDelete:
-		return true
-	default:
-		return false
-	}
+	return sqlexec.IsWritePlan(p.internalPlan())
 }
 
 // FormatExplain renders the plan as a human-readable, copy-pasteable mongosh command.
@@ -85,7 +75,7 @@ func (p *Plan) FormatExplain() string {
 	if p == nil {
 		return ""
 	}
-	return p.toInternal().FormatExplain()
+	return p.internalPlan().FormatExplain()
 }
 
 // Compile parses, binds args, and compiles a SQL statement into a MongoDB
@@ -122,17 +112,6 @@ func fromInternalPlan(ip *isql.Plan) *Plan {
 	if ip == nil {
 		return nil
 	}
-	var upserts []UpsertOp
-	if len(ip.UpsertOps) > 0 {
-		upserts = make([]UpsertOp, len(ip.UpsertOps))
-		for i, op := range ip.UpsertOps {
-			upserts[i] = UpsertOp{
-				Filter:    op.Filter,
-				Update:    op.Update,
-				InsertDoc: op.InsertDoc,
-			}
-		}
-	}
 	return &Plan{
 		Kind:              PlanKind(ip.Kind),
 		Collection:        ip.Collection,
@@ -143,30 +122,22 @@ func fromInternalPlan(ip *isql.Plan) *Plan {
 		Limit:             ip.Limit,
 		Pipeline:          ip.Pipeline,
 		Documents:         ip.Documents,
-		UpsertOps:         upserts,
 		Update:            ip.Update,
 		Columns:           ip.Columns,
 		EmptyAggregateRow: ip.EmptyAggregateRow,
 		Warnings:          ip.Warnings,
 		FilterFields:      ip.FilterFields,
 		Destructive:       ip.Destructive,
+		raw:               ip,
 	}
 }
 
-func (p *Plan) toInternal() *isql.Plan {
+func (p *Plan) internalPlan() *isql.Plan {
 	if p == nil {
 		return nil
 	}
-	var upserts []isql.UpsertOp
-	if len(p.UpsertOps) > 0 {
-		upserts = make([]isql.UpsertOp, len(p.UpsertOps))
-		for i, op := range p.UpsertOps {
-			upserts[i] = isql.UpsertOp{
-				Filter:    op.Filter,
-				Update:    op.Update,
-				InsertDoc: op.InsertDoc,
-			}
-		}
+	if p.raw != nil {
+		return p.raw
 	}
 	return &isql.Plan{
 		Kind:              isql.PlanKind(p.Kind),
@@ -178,7 +149,6 @@ func (p *Plan) toInternal() *isql.Plan {
 		Limit:             p.Limit,
 		Pipeline:          p.Pipeline,
 		Documents:         p.Documents,
-		UpsertOps:         upserts,
 		Update:            p.Update,
 		Columns:           p.Columns,
 		EmptyAggregateRow: p.EmptyAggregateRow,

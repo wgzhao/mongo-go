@@ -58,6 +58,20 @@ func TestParseDSN(t *testing.T) {
 		}
 	})
 
+	t.Run("multi-host mixed ports preserves query order and encoding", func(t *testing.T) {
+		cfg, err := ParseDSN("mongodb://h1:27017,h2/mydb?replicaSet=rs0&readOnly=true&authMechanism=SCRAM-SHA-256&appName=my%20app")
+		if err != nil {
+			t.Fatalf("ParseDSN multi-host failed: %v", err)
+		}
+		if cfg.Database != "mydb" || !cfg.ReadOnly {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
+		wantURI := "mongodb://h1:27017,h2/mydb?replicaSet=rs0&authMechanism=SCRAM-SHA-256&appName=my%20app"
+		if cfg.URI != wantURI {
+			t.Fatalf("clean URI = %q, want %q", cfg.URI, wantURI)
+		}
+	})
+
 	t.Run("errors", func(t *testing.T) {
 		badDSNs := []string{
 			"",
@@ -203,5 +217,28 @@ func TestSQLDBGuardrailsAndPrepareOffline(t *testing.T) {
 	// Named parameter rejection.
 	if _, err := namedValuesToArgs([]sqldriver.NamedValue{{Name: "id", Ordinal: 1, Value: 1}}); err == nil {
 		t.Fatalf("expected error for named parameter")
+	}
+
+	// NamedValueChecker allows bson.ObjectID & bson.Decimal128 through database/sql.
+	oid := bson.NewObjectID()
+	dec, _ := bson.ParseDecimal128("99.95")
+	rows2, err := db.QueryContext(ctx, "SELECT name FROM users WHERE _id = ? AND price = ? LIMIT 0", oid, dec)
+	if err != nil {
+		t.Fatalf("QueryContext with BSON primitives failed: %v", err)
+	}
+	_ = rows2.Close()
+
+	// NamedValueChecker rejects document/map operator injection through database/sql.
+	if _, err := db.QueryContext(ctx, "SELECT name FROM users WHERE name = ? LIMIT 0", bson.M{"$ne": nil}); err == nil {
+		t.Fatalf("expected error when binding bson.M via database/sql")
+	}
+
+	// Driver.Open returns a connection that cleans up its owned mongo.Client on Close.
+	rawConn, err := (&Driver{}).Open("mongodb://127.0.0.1:27017/driver_open_test")
+	if err != nil {
+		t.Fatalf("Driver.Open failed: %v", err)
+	}
+	if err := rawConn.Close(); err != nil {
+		t.Fatalf("Driver.Open conn.Close failed: %v", err)
 	}
 }

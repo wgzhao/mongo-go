@@ -6,7 +6,8 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
+
+	"github.com/wgzhao/mongo-go/internal/sqlexec"
 )
 
 // Cursor streams result documents from a compiled SELECT query without buffering
@@ -61,7 +62,6 @@ func (c *Cursor) Next(ctx context.Context) bool {
 		return false
 	}
 	if c.mc == nil {
-		// Short-circuited query (e.g. LIMIT 0).
 		c.closed = true
 		return false
 	}
@@ -89,8 +89,6 @@ func (c *Cursor) Next(ctx context.Context) bool {
 		return false
 	}
 
-	// Synthesize the SQL-standard single row for ungrouped aggregate queries
-	// when the collection/filter matches zero documents.
 	if c.delivered == 0 && len(c.emptyRow) > 0 {
 		c.current = cloneDoc(c.emptyRow)
 		c.emptyRow = nil
@@ -142,82 +140,21 @@ func (c *Cursor) Close(ctx context.Context) error {
 	return nil
 }
 
-func openPlanCursor(ctx context.Context, db *mongo.Database, plan *Plan, opts execOptions) (*Cursor, error) {
-	if db == nil {
-		return nil, ErrNilDatabase
-	}
+func openPlanCursor(ctx context.Context, db *mongo.Database, plan *Plan, opts sqlexec.Options) (*Cursor, error) {
 	if plan == nil {
 		return nil, ErrNilPlan
 	}
-	if plan.IsWrite() {
-		return nil, ErrNotQuery
+	opened, err := sqlexec.OpenCursor(ctx, db, plan.internalPlan(), opts)
+	if err != nil {
+		return nil, err
 	}
-	if plan.Kind != PlanFind && plan.Kind != PlanAggregate {
-		return nil, fmt.Errorf("mongosql: unsupported query plan kind %q", plan.Kind)
-	}
-
-	cur := &Cursor{
+	return &Cursor{
+		mc:       opened.Cursor,
 		columns:  plan.Columns,
 		warnings: plan.Warnings,
-	}
-
-	// Short-circuit LIMIT 0 without hitting the server.
-	if plan.Limit != nil && *plan.Limit == 0 {
-		return cur, nil
-	}
-
-	var effectiveMaxRows int64
-	if plan.Limit == nil && opts.maxRows > 0 {
-		effectiveMaxRows = opts.maxRows
-	}
-	cur.maxRows = effectiveMaxRows
-
-	coll := db.Collection(plan.Collection)
-	var (
-		mc  *mongo.Cursor
-		err error
-	)
-
-	if plan.Kind == PlanFind {
-		findOpts := options.Find()
-		if len(plan.Projection) > 0 {
-			findOpts.SetProjection(plan.Projection)
-		}
-		if len(plan.Sort) > 0 {
-			findOpts.SetSort(plan.Sort)
-		}
-		if plan.Skip != nil {
-			findOpts.SetSkip(*plan.Skip)
-		}
-		if plan.Limit != nil {
-			findOpts.SetLimit(*plan.Limit)
-		} else if effectiveMaxRows > 0 {
-			findOpts.SetLimit(effectiveMaxRows + 1)
-		}
-		filter := plan.Filter
-		if filter == nil {
-			filter = bson.D{}
-		}
-		mc, err = coll.Find(ctx, filter, findOpts)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		pipeline := plan.Pipeline
-		if effectiveMaxRows > 0 {
-			pipeline = append(append([]bson.D(nil), plan.Pipeline...), bson.D{{Key: "$limit", Value: effectiveMaxRows + 1}})
-		}
-		mc, err = coll.Aggregate(ctx, pipeline, options.Aggregate().SetAllowDiskUse(true))
-		if err != nil {
-			return nil, err
-		}
-		if len(plan.EmptyAggregateRow) > 0 && (plan.Skip == nil || *plan.Skip == 0) {
-			cur.emptyRow = plan.EmptyAggregateRow
-		}
-	}
-
-	cur.mc = mc
-	return cur, nil
+		maxRows:  opened.EffectiveMaxRows,
+		emptyRow: opened.EmptyRow,
+	}, nil
 }
 
 func cloneDoc(d bson.D) bson.D {

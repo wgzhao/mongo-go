@@ -9,11 +9,10 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
-	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
 	"github.com/wgzhao/mongo-go/internal/output"
 	"github.com/wgzhao/mongo-go/internal/sql"
-	"github.com/wgzhao/mongo-go/mongosql"
+	"github.com/wgzhao/mongo-go/internal/sqlexec"
 )
 
 func (e *Engine) handleSQL(query string) error {
@@ -64,62 +63,25 @@ func (e *Engine) handleSQLAt(query string, baseLine, baseCol int) error {
 	ctx, cancel := e.session.OpContext()
 	defer cancel()
 
-	coll := e.session.Database().Collection(plan.Collection)
-
 	switch plan.Kind {
 	case sql.PlanFind, sql.PlanAggregate:
-		var (
-			mc               *mongo.Cursor
-			effectiveMaxRows int64
-			emptyRow         bson.D
-		)
-		if plan.Limit == nil || *plan.Limit > 0 {
-			if plan.Limit == nil && e.maxRows > 0 {
-				effectiveMaxRows = e.maxRows
-			}
-			if plan.Kind == sql.PlanFind {
-				findOpts := options.Find()
-				if len(plan.Projection) > 0 {
-					findOpts.SetProjection(plan.Projection)
-				}
-				if len(plan.Sort) > 0 {
-					findOpts.SetSort(plan.Sort)
-				}
-				if plan.Skip != nil {
-					findOpts.SetSkip(*plan.Skip)
-				}
-				if plan.Limit != nil {
-					findOpts.SetLimit(*plan.Limit)
-				} else if effectiveMaxRows > 0 {
-					findOpts.SetLimit(effectiveMaxRows + 1)
-				}
-				mc, err = coll.Find(ctx, plan.Filter, findOpts)
-				if err != nil {
-					return err
-				}
-			} else {
-				pipeline := plan.Pipeline
-				if effectiveMaxRows > 0 {
-					pipeline = append(append([]bson.D(nil), plan.Pipeline...), bson.D{{Key: "$limit", Value: effectiveMaxRows + 1}})
-				}
-				mc, err = coll.Aggregate(ctx, pipeline, options.Aggregate().SetAllowDiskUse(true))
-				if err != nil {
-					return err
-				}
-				if len(plan.EmptyAggregateRow) > 0 && (plan.Skip == nil || *plan.Skip == 0) {
-					emptyRow = plan.EmptyAggregateRow
-				}
-			}
+		opened, err := sqlexec.OpenCursor(ctx, e.session.Database(), plan, sqlexec.Options{
+			MaxRows: e.maxRows,
+		})
+		if err != nil {
+			return err
 		}
 		var iter docIterator
-		if mc != nil {
-			iter = mc
+		if opened.Cursor != nil {
+			iter = opened.Cursor
 		}
 		cancel()
-		sqlCur := newSQLCursor(e, iter, plan.Columns, e.sqlFormat, e.sqlPageSize, effectiveMaxRows, emptyRow, plan.Warnings)
+		sqlCur := newSQLCursor(e, iter, plan.Columns, e.sqlFormat, e.sqlPageSize, opened.EffectiveMaxRows, opened.EmptyRow, plan.Warnings)
 		return e.streamSQLCursor(sqlCur)
 	case sql.PlanInsert, sql.PlanUpsert, sql.PlanUpdate, sql.PlanDelete:
-		res, err := mongosql.ExecPlan(ctx, e.session.Database(), toMongoSQLPlan(plan), mongosql.WithAllowDestructive(true))
+		res, err := sqlexec.Exec(ctx, e.session.Database(), plan, sqlexec.Options{
+			AllowDestructive: true,
+		})
 		if err != nil {
 			return err
 		}
@@ -187,49 +149,13 @@ func (e *Engine) checkSQLWritePlan(plan *sql.Plan) (GuardDecision, error) {
 	return e.checkWrite(op)
 }
 
-type upsertCollection = mongosql.UpsertCollection
+type upsertCollection = sqlexec.UpsertCollection
 
 func executeSingleUpsert(ctx context.Context, coll upsertCollection, op sql.UpsertOp) (*mongo.UpdateResult, error) {
-	return mongosql.ExecuteSingleUpsert(ctx, coll, mongosql.UpsertOp{
-		Filter:    op.Filter,
-		Update:    op.Update,
-		InsertDoc: op.InsertDoc,
-	})
+	return sqlexec.ExecuteSingleUpsert(ctx, coll, op)
 }
 
-func toMongoSQLPlan(p *sql.Plan) *mongosql.Plan {
-	var upserts []mongosql.UpsertOp
-	if len(p.UpsertOps) > 0 {
-		upserts = make([]mongosql.UpsertOp, len(p.UpsertOps))
-		for i, op := range p.UpsertOps {
-			upserts[i] = mongosql.UpsertOp{
-				Filter:    op.Filter,
-				Update:    op.Update,
-				InsertDoc: op.InsertDoc,
-			}
-		}
-	}
-	return &mongosql.Plan{
-		Kind:              mongosql.PlanKind(p.Kind),
-		Collection:        p.Collection,
-		Filter:            p.Filter,
-		Projection:        p.Projection,
-		Sort:              p.Sort,
-		Skip:              p.Skip,
-		Limit:             p.Limit,
-		Pipeline:          p.Pipeline,
-		Documents:         p.Documents,
-		UpsertOps:         upserts,
-		Update:            p.Update,
-		Columns:           p.Columns,
-		EmptyAggregateRow: p.EmptyAggregateRow,
-		Warnings:          p.Warnings,
-		FilterFields:      p.FilterFields,
-		Destructive:       p.Destructive,
-	}
-}
-
-func formatSQLWriteResult(plan *sql.Plan, res *mongosql.ExecResult) bson.D {
+func formatSQLWriteResult(plan *sql.Plan, res *sqlexec.ExecResult) bson.D {
 	switch plan.Kind {
 	case sql.PlanInsert:
 		if len(plan.Documents) == 1 {

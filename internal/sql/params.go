@@ -13,38 +13,64 @@ import (
 // anywhere in stmt, or 0 if the statement has no parameter placeholders.
 func CountParams(stmt Statement) int {
 	maxIdx := 0
-	walkStmtParams(stmt, func(p *ParamExpr) {
-		if p != nil && p.Index > maxIdx {
+	_ = visitStmtParams(stmt, func(p *ParamExpr) (Expr, error) {
+		if p.Index > maxIdx {
 			maxIdx = p.Index
 		}
-	})
+		return p, nil
+	}, nil)
 	return maxIdx
 }
 
 // BindParams validates args against the placeholders in stmt and replaces every
 // ParamExpr in-place with a typed LiteralExpr (and resolves LimitParam/OffsetParam).
+//
+// Only scalar and safe BSON value types (including arrays of those types) are
+// permitted. Document/map types (bson.D, bson.M, map[string]any, structs) are
+// rejected to prevent MongoDB query-operator injection (such as {"$ne": null}).
 func BindParams(stmt Statement, args []any) error {
-	expected := CountParams(stmt)
-	if len(args) < expected {
-		return fmt.Errorf("not enough arguments for SQL query: expected %d, got %d", expected, len(args))
+	maxIdx := 0
+	used := make(map[int]bool)
+	_ = visitStmtParams(stmt, func(p *ParamExpr) (Expr, error) {
+		if p.Index > maxIdx {
+			maxIdx = p.Index
+		}
+		used[p.Index] = true
+		return p, nil
+	}, nil)
+
+	for i := 1; i <= maxIdx; i++ {
+		if !used[i] {
+			return fmt.Errorf("gap in numbered parameter placeholders: $%d is not used", i)
+		}
 	}
-	if len(args) > expected {
-		return fmt.Errorf("too many arguments for SQL query: expected %d, got %d", expected, len(args))
+	if len(args) < maxIdx {
+		return fmt.Errorf("not enough arguments for SQL query: expected %d, got %d", maxIdx, len(args))
 	}
-	if expected == 0 {
+	if len(args) > maxIdx {
+		return fmt.Errorf("too many arguments for SQL query: expected %d, got %d", maxIdx, len(args))
+	}
+	if maxIdx == 0 {
 		return nil
 	}
 
 	normalized := make([]any, len(args))
 	for i, arg := range args {
-		v, err := normalizeParamValue(arg)
+		v, err := NormalizeParamValue(arg)
 		if err != nil {
 			return fmt.Errorf("argument %d: %w", i+1, err)
 		}
 		normalized[i] = v
 	}
 
-	return bindStmtParams(stmt, normalized)
+	return visitStmtParams(stmt,
+		func(p *ParamExpr) (Expr, error) {
+			return &LiteralExpr{Value: normalized[p.Index-1]}, nil
+		},
+		func(label string, p *ParamExpr) (int64, error) {
+			return paramToNonNegInt(label, normalized[p.Index-1])
+		},
+	)
 }
 
 // ParseAndCompile parses query, binds args (if any), and compiles the statement
@@ -60,7 +86,9 @@ func ParseAndCompile(query string, args ...any) (*Plan, error) {
 	return CompileStmt(stmt)
 }
 
-func normalizeParamValue(v any) (any, error) {
+// NormalizeParamValue validates and normalizes a Go/BSON query parameter value.
+// Document/map and unknown types are rejected to prevent MongoDB operator injection.
+func NormalizeParamValue(v any) (any, error) {
 	if v == nil {
 		return nil, nil
 	}
@@ -100,31 +128,36 @@ func normalizeParamValue(v any) (any, error) {
 		copy(cp, x)
 		return bson.Binary{Data: cp}, nil
 	case bson.DateTime, bson.ObjectID, bson.Decimal128, bson.Regex,
-		bson.Binary, bson.Timestamp, bson.Undefined, bson.Null,
-		bson.D, bson.M, bson.A:
+		bson.Binary, bson.Timestamp, bson.Undefined, bson.Null:
 		return x, nil
+	case bson.A:
+		return normalizeSliceParam(x)
 	case []any:
-		out := make(bson.A, len(x))
-		for i, elem := range x {
-			nv, err := normalizeParamValue(elem)
-			if err != nil {
-				return nil, err
-			}
-			out[i] = nv
-		}
-		return out, nil
+		return normalizeSliceParam(x)
 	}
 
-	// Dereference pointers (e.g. *string, *int64, *time.Time).
+	// Dereference pointers to allowed scalar/BSON types (e.g. *string, *int64, *time.Time).
 	rv := reflect.ValueOf(v)
 	if rv.Kind() == reflect.Ptr {
 		if rv.IsNil() {
 			return nil, nil
 		}
-		return normalizeParamValue(rv.Elem().Interface())
+		return NormalizeParamValue(rv.Elem().Interface())
 	}
 
-	return v, nil
+	return nil, fmt.Errorf("unsupported parameter type %T (only scalar, BSON primitive, and array values are allowed)", v)
+}
+
+func normalizeSliceParam(elems []any) (bson.A, error) {
+	out := make(bson.A, len(elems))
+	for i, elem := range elems {
+		nv, err := NormalizeParamValue(elem)
+		if err != nil {
+			return nil, fmt.Errorf("array element %d: %w", i, err)
+		}
+		out[i] = nv
+	}
+	return out, nil
 }
 
 func paramToNonNegInt(label string, v any) (int64, error) {
@@ -138,171 +171,89 @@ func paramToNonNegInt(label string, v any) (int64, error) {
 	return n, nil
 }
 
-func walkStmtParams(stmt Statement, fn func(*ParamExpr)) {
-	switch s := stmt.(type) {
-	case *SelectStmt:
-		if s == nil {
-			return
-		}
-		for _, cte := range s.CTEs {
-			walkStmtParams(cte.Query, fn)
-		}
-		for _, item := range s.Columns {
-			walkExprParams(item.Expr, fn)
-		}
-		if s.From.Subquery != nil {
-			walkStmtParams(s.From.Subquery, fn)
-		}
-		for _, j := range s.Joins {
-			if j.Table.Subquery != nil {
-				walkStmtParams(j.Table.Subquery, fn)
-			}
-			if j.Unnest != nil {
-				walkExprParams(j.Unnest.Expr, fn)
-			}
-		}
-		walkExprParams(s.Where, fn)
-		for _, g := range s.GroupBy {
-			walkExprParams(g, fn)
-		}
-		walkExprParams(s.Having, fn)
-		for _, o := range s.OrderBy {
-			walkExprParams(o.Expr, fn)
-		}
-		if s.LimitParam != nil {
-			fn(s.LimitParam)
-		}
-		if s.OffsetParam != nil {
-			fn(s.OffsetParam)
-		}
-	case *InsertStmt:
-		if s == nil {
-			return
-		}
-		for _, row := range s.Rows {
-			for _, e := range row {
-				walkExprParams(e, fn)
-			}
-		}
-		if s.OnConflict != nil {
-			for _, a := range s.OnConflict.Assignments {
-				walkExprParams(a.Value, fn)
-			}
-		}
-	case *UpdateStmt:
-		if s == nil {
-			return
-		}
-		for _, a := range s.Assignments {
-			walkExprParams(a.Value, fn)
-		}
-		walkExprParams(s.Where, fn)
-	case *DeleteStmt:
-		if s == nil {
-			return
-		}
-		walkExprParams(s.Where, fn)
-	}
-}
+type paramExprFn func(*ParamExpr) (Expr, error)
+type paramIntFn func(label string, p *ParamExpr) (int64, error)
 
-func walkExprParams(expr Expr, fn func(*ParamExpr)) {
-	if expr == nil {
-		return
-	}
-	switch e := expr.(type) {
-	case *ParamExpr:
-		fn(e)
-	case *FuncExpr:
-		for _, a := range e.Args {
-			walkExprParams(a, fn)
-		}
-		if len(e.Args) == 0 && e.Arg != nil {
-			walkExprParams(e.Arg, fn)
-		}
-	case *CaseExpr:
-		walkExprParams(e.Operand, fn)
-		for _, w := range e.Whens {
-			walkExprParams(w.Cond, fn)
-			walkExprParams(w.Then, fn)
-		}
-		walkExprParams(e.Else, fn)
-	case *ArithExpr:
-		walkExprParams(e.Left, fn)
-		walkExprParams(e.Right, fn)
-	case *BinaryExpr:
-		walkExprParams(e.Left, fn)
-		walkExprParams(e.Right, fn)
-	case *UnaryExpr:
-		walkExprParams(e.Expr, fn)
-	case *InExpr:
-		walkExprParams(e.Expr, fn)
-		for _, v := range e.Values {
-			walkExprParams(v, fn)
-		}
-	case *InSubqueryExpr:
-		walkExprParams(e.Expr, fn)
-		walkStmtParams(e.Subquery, fn)
-	case *BetweenExpr:
-		walkExprParams(e.Expr, fn)
-		walkExprParams(e.Low, fn)
-		walkExprParams(e.High, fn)
-	case *IsNullExpr:
-		walkExprParams(e.Expr, fn)
-	}
-}
-
-func bindStmtParams(stmt Statement, args []any) error {
+// visitStmtParams walks every parameter placeholder in stmt once.
+// When intFn is non-nil, LimitParam and OffsetParam are resolved into Limit/Offset
+// and cleared; when intFn is nil, they are passed to exprFn for read-only inspection.
+func visitStmtParams(stmt Statement, exprFn paramExprFn, intFn paramIntFn) error {
 	switch s := stmt.(type) {
 	case *SelectStmt:
 		if s == nil {
 			return nil
 		}
 		for i := range s.CTEs {
-			if err := bindStmtParams(s.CTEs[i].Query, args); err != nil {
+			if err := visitStmtParams(s.CTEs[i].Query, exprFn, intFn); err != nil {
 				return err
 			}
 		}
 		for i := range s.Columns {
-			s.Columns[i].Expr = bindExprParams(s.Columns[i].Expr, args)
+			e, err := visitExprParams(s.Columns[i].Expr, exprFn, intFn)
+			if err != nil {
+				return err
+			}
+			s.Columns[i].Expr = e
 		}
 		if s.From.Subquery != nil {
-			if err := bindStmtParams(s.From.Subquery, args); err != nil {
+			if err := visitStmtParams(s.From.Subquery, exprFn, intFn); err != nil {
 				return err
 			}
 		}
 		for i := range s.Joins {
 			if s.Joins[i].Table.Subquery != nil {
-				if err := bindStmtParams(s.Joins[i].Table.Subquery, args); err != nil {
+				if err := visitStmtParams(s.Joins[i].Table.Subquery, exprFn, intFn); err != nil {
 					return err
 				}
 			}
 			if s.Joins[i].Unnest != nil {
-				s.Joins[i].Unnest.Expr = bindExprParams(s.Joins[i].Unnest.Expr, args)
+				e, err := visitExprParams(s.Joins[i].Unnest.Expr, exprFn, intFn)
+				if err != nil {
+					return err
+				}
+				s.Joins[i].Unnest.Expr = e
 			}
 		}
-		s.Where = bindExprParams(s.Where, args)
-		for i := range s.GroupBy {
-			s.GroupBy[i] = bindExprParams(s.GroupBy[i], args)
+		var err error
+		if s.Where, err = visitExprParams(s.Where, exprFn, intFn); err != nil {
+			return err
 		}
-		s.Having = bindExprParams(s.Having, args)
+		for i := range s.GroupBy {
+			if s.GroupBy[i], err = visitExprParams(s.GroupBy[i], exprFn, intFn); err != nil {
+				return err
+			}
+		}
+		if s.Having, err = visitExprParams(s.Having, exprFn, intFn); err != nil {
+			return err
+		}
 		for i := range s.OrderBy {
-			s.OrderBy[i].Expr = bindExprParams(s.OrderBy[i].Expr, args)
+			if s.OrderBy[i].Expr, err = visitExprParams(s.OrderBy[i].Expr, exprFn, intFn); err != nil {
+				return err
+			}
 		}
 		if s.LimitParam != nil {
-			n, err := paramToNonNegInt("LIMIT", args[s.LimitParam.Index-1])
-			if err != nil {
+			if intFn != nil {
+				n, err := intFn("LIMIT", s.LimitParam)
+				if err != nil {
+					return err
+				}
+				s.Limit = &n
+				s.LimitParam = nil
+			} else if _, err := exprFn(s.LimitParam); err != nil {
 				return err
 			}
-			s.Limit = &n
-			s.LimitParam = nil
 		}
 		if s.OffsetParam != nil {
-			n, err := paramToNonNegInt("OFFSET", args[s.OffsetParam.Index-1])
-			if err != nil {
+			if intFn != nil {
+				n, err := intFn("OFFSET", s.OffsetParam)
+				if err != nil {
+					return err
+				}
+				s.Offset = &n
+				s.OffsetParam = nil
+			} else if _, err := exprFn(s.OffsetParam); err != nil {
 				return err
 			}
-			s.Offset = &n
-			s.OffsetParam = nil
 		}
 	case *InsertStmt:
 		if s == nil {
@@ -310,12 +261,20 @@ func bindStmtParams(stmt Statement, args []any) error {
 		}
 		for i := range s.Rows {
 			for j := range s.Rows[i] {
-				s.Rows[i][j] = bindExprParams(s.Rows[i][j], args)
+				e, err := visitExprParams(s.Rows[i][j], exprFn, intFn)
+				if err != nil {
+					return err
+				}
+				s.Rows[i][j] = e
 			}
 		}
 		if s.OnConflict != nil {
 			for i := range s.OnConflict.Assignments {
-				s.OnConflict.Assignments[i].Value = bindExprParams(s.OnConflict.Assignments[i].Value, args)
+				e, err := visitExprParams(s.OnConflict.Assignments[i].Value, exprFn, intFn)
+				if err != nil {
+					return err
+				}
+				s.OnConflict.Assignments[i].Value = e
 			}
 		}
 	case *UpdateStmt:
@@ -323,73 +282,122 @@ func bindStmtParams(stmt Statement, args []any) error {
 			return nil
 		}
 		for i := range s.Assignments {
-			s.Assignments[i].Value = bindExprParams(s.Assignments[i].Value, args)
+			e, err := visitExprParams(s.Assignments[i].Value, exprFn, intFn)
+			if err != nil {
+				return err
+			}
+			s.Assignments[i].Value = e
 		}
-		s.Where = bindExprParams(s.Where, args)
+		var err error
+		if s.Where, err = visitExprParams(s.Where, exprFn, intFn); err != nil {
+			return err
+		}
 	case *DeleteStmt:
 		if s == nil {
 			return nil
 		}
-		s.Where = bindExprParams(s.Where, args)
+		var err error
+		if s.Where, err = visitExprParams(s.Where, exprFn, intFn); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func bindExprParams(expr Expr, args []any) Expr {
+func visitExprParams(expr Expr, exprFn paramExprFn, intFn paramIntFn) (Expr, error) {
 	if expr == nil {
-		return nil
+		return nil, nil
 	}
+	var err error
 	switch e := expr.(type) {
 	case *ParamExpr:
-		return &LiteralExpr{Value: args[e.Index-1]}
+		return exprFn(e)
 	case *FuncExpr:
 		for i := range e.Args {
-			e.Args[i] = bindExprParams(e.Args[i], args)
+			if e.Args[i], err = visitExprParams(e.Args[i], exprFn, intFn); err != nil {
+				return nil, err
+			}
 		}
 		if len(e.Args) > 0 {
 			e.Arg = e.Args[0]
 		} else if e.Arg != nil {
-			e.Arg = bindExprParams(e.Arg, args)
+			if e.Arg, err = visitExprParams(e.Arg, exprFn, intFn); err != nil {
+				return nil, err
+			}
 		}
-		return e
+		return e, nil
 	case *CaseExpr:
-		e.Operand = bindExprParams(e.Operand, args)
+		if e.Operand, err = visitExprParams(e.Operand, exprFn, intFn); err != nil {
+			return nil, err
+		}
 		for i := range e.Whens {
-			e.Whens[i].Cond = bindExprParams(e.Whens[i].Cond, args)
-			e.Whens[i].Then = bindExprParams(e.Whens[i].Then, args)
+			if e.Whens[i].Cond, err = visitExprParams(e.Whens[i].Cond, exprFn, intFn); err != nil {
+				return nil, err
+			}
+			if e.Whens[i].Then, err = visitExprParams(e.Whens[i].Then, exprFn, intFn); err != nil {
+				return nil, err
+			}
 		}
-		e.Else = bindExprParams(e.Else, args)
-		return e
+		if e.Else, err = visitExprParams(e.Else, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		return e, nil
 	case *ArithExpr:
-		e.Left = bindExprParams(e.Left, args)
-		e.Right = bindExprParams(e.Right, args)
-		return e
-	case *BinaryExpr:
-		e.Left = bindExprParams(e.Left, args)
-		e.Right = bindExprParams(e.Right, args)
-		return e
-	case *UnaryExpr:
-		e.Expr = bindExprParams(e.Expr, args)
-		return e
-	case *InExpr:
-		e.Expr = bindExprParams(e.Expr, args)
-		for i := range e.Values {
-			e.Values[i] = bindExprParams(e.Values[i], args)
+		if e.Left, err = visitExprParams(e.Left, exprFn, intFn); err != nil {
+			return nil, err
 		}
-		return e
+		if e.Right, err = visitExprParams(e.Right, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		return e, nil
+	case *BinaryExpr:
+		if e.Left, err = visitExprParams(e.Left, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		if e.Right, err = visitExprParams(e.Right, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		return e, nil
+	case *UnaryExpr:
+		if e.Expr, err = visitExprParams(e.Expr, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		return e, nil
+	case *InExpr:
+		if e.Expr, err = visitExprParams(e.Expr, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		for i := range e.Values {
+			if e.Values[i], err = visitExprParams(e.Values[i], exprFn, intFn); err != nil {
+				return nil, err
+			}
+		}
+		return e, nil
 	case *InSubqueryExpr:
-		e.Expr = bindExprParams(e.Expr, args)
-		_ = bindStmtParams(e.Subquery, args)
-		return e
+		if e.Expr, err = visitExprParams(e.Expr, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		if err := visitStmtParams(e.Subquery, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		return e, nil
 	case *BetweenExpr:
-		e.Expr = bindExprParams(e.Expr, args)
-		e.Low = bindExprParams(e.Low, args)
-		e.High = bindExprParams(e.High, args)
-		return e
+		if e.Expr, err = visitExprParams(e.Expr, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		if e.Low, err = visitExprParams(e.Low, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		if e.High, err = visitExprParams(e.High, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		return e, nil
 	case *IsNullExpr:
-		e.Expr = bindExprParams(e.Expr, args)
-		return e
+		if e.Expr, err = visitExprParams(e.Expr, exprFn, intFn); err != nil {
+			return nil, err
+		}
+		return e, nil
 	default:
-		return expr
+		return expr, nil
 	}
 }

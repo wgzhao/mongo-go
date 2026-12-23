@@ -133,6 +133,14 @@ func Parse(input string) (*SelectStmt, error) {
 
 const maxParseDepth = 256
 
+type paramStyle uint8
+
+const (
+	paramStyleNone paramStyle = iota
+	paramStylePositional
+	paramStyleNumbered
+)
+
 type parser struct {
 	tokens       []token
 	pos          int
@@ -141,7 +149,7 @@ type parser struct {
 	baseCol      int
 	depth        int
 	nextParamIdx int
-	paramStyle   string // "" (none), "?" (positional), or "$" (numbered)
+	paramStyle   paramStyle
 }
 
 func (p *parser) enterRecursion() error {
@@ -466,17 +474,17 @@ func (p *parser) parseNonNegIntOrParam(label string) (*int64, *ParamExpr, error)
 func (p *parser) parseParam() (*ParamExpr, error) {
 	tok := p.advance()
 	if tok.lit == "?" {
-		if p.paramStyle == "$" {
+		if p.paramStyle == paramStyleNumbered {
 			return nil, p.errAt(tok, "cannot mix positional (?) and numbered ($N) parameter placeholders", "use either '?' or '$1, $2, ...' consistently in the same statement")
 		}
-		p.paramStyle = "?"
+		p.paramStyle = paramStylePositional
 		p.nextParamIdx++
 		return &ParamExpr{Index: p.nextParamIdx, Raw: "?"}, nil
 	}
-	if p.paramStyle == "?" {
+	if p.paramStyle == paramStylePositional {
 		return nil, p.errAt(tok, "cannot mix positional (?) and numbered ($N) parameter placeholders", "use either '?' or '$1, $2, ...' consistently in the same statement")
 	}
-	p.paramStyle = "$"
+	p.paramStyle = paramStyleNumbered
 	idx, err := strconv.Atoi(tok.lit[1:])
 	if err != nil || idx < 1 {
 		return nil, p.errAt(tok, fmt.Sprintf("invalid parameter placeholder %s", tok.lit), "numbered parameters start at $1")

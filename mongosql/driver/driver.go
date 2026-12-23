@@ -11,6 +11,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
 
+	isql "github.com/wgzhao/mongo-go/internal/sql"
 	"github.com/wgzhao/mongo-go/mongosql"
 )
 
@@ -33,17 +34,29 @@ func init() {
 // Driver implements database/sql/driver.Driver and driver.DriverContext.
 type Driver struct{}
 
-// Open opens a new connection using the provided MongoDB DSN.
+// Open opens a standalone connection using the provided MongoDB DSN.
+// Closing the returned connection disconnects its underlying *mongo.Client.
 func (d *Driver) Open(dsn string) (driver.Conn, error) {
-	connector, err := d.OpenConnector(dsn)
+	connector, err := d.openConnector(dsn)
 	if err != nil {
 		return nil, err
 	}
-	return connector.Connect(context.Background())
+	c, err := connector.Connect(context.Background())
+	if err != nil {
+		_ = connector.Close()
+		return nil, err
+	}
+	mc := c.(*conn)
+	mc.closeHook = connector.Close
+	return mc, nil
 }
 
 // OpenConnector parses dsn and creates a Connector backed by a shared *mongo.Client.
 func (d *Driver) OpenConnector(dsn string) (driver.Connector, error) {
+	return d.openConnector(dsn)
+}
+
+func (d *Driver) openConnector(dsn string) (*Connector, error) {
 	cfg, err := ParseDSN(dsn)
 	if err != nil {
 		return nil, err
@@ -67,26 +80,24 @@ func (d *Driver) OpenConnector(dsn string) (driver.Connector, error) {
 type ConnectorOption func(*connectorConfig)
 
 type connectorConfig struct {
-	readOnly         bool
-	allowDestructive bool
-	maxRows          int64
+	execOpts         []mongosql.Option
 	starMode         StarMode
 	schemaSampleSize int
 }
 
 // WithReadOnly rejects DML write statements with mongosql.ErrReadOnly.
 func WithReadOnly(v bool) ConnectorOption {
-	return func(c *connectorConfig) { c.readOnly = v }
+	return func(c *connectorConfig) { c.execOpts = append(c.execOpts, mongosql.WithReadOnly(v)) }
 }
 
 // WithAllowDestructive controls whether unguarded UPDATE/DELETE statements are allowed.
 func WithAllowDestructive(v bool) ConnectorOption {
-	return func(c *connectorConfig) { c.allowDestructive = v }
+	return func(c *connectorConfig) { c.execOpts = append(c.execOpts, mongosql.WithAllowDestructive(v)) }
 }
 
 // WithMaxRows caps the number of rows returned for SELECT queries without LIMIT.
 func WithMaxRows(n int64) ConnectorOption {
-	return func(c *connectorConfig) { c.maxRows = n }
+	return func(c *connectorConfig) { c.execOpts = append(c.execOpts, mongosql.WithMaxRows(n)) }
 }
 
 // WithStarMode configures how SELECT * maps documents to SQL columns.
@@ -111,16 +122,6 @@ func NewConnector(db *mongo.Database, opts ...ConnectorOption) *Connector {
 			opt(&cfg)
 		}
 	}
-	var execOpts []mongosql.Option
-	if cfg.readOnly {
-		execOpts = append(execOpts, mongosql.WithReadOnly(true))
-	}
-	if cfg.allowDestructive {
-		execOpts = append(execOpts, mongosql.WithAllowDestructive(true))
-	}
-	if cfg.maxRows > 0 {
-		execOpts = append(execOpts, mongosql.WithMaxRows(cfg.maxRows))
-	}
 	var client *mongo.Client
 	if db != nil {
 		client = db.Client()
@@ -129,7 +130,7 @@ func NewConnector(db *mongo.Database, opts ...ConnectorOption) *Connector {
 		driver:           &Driver{},
 		client:           client,
 		ownsClient:       false,
-		exec:             mongosql.New(db, execOpts...),
+		exec:             mongosql.New(db, cfg.execOpts...),
 		starMode:         cfg.starMode,
 		schemaSampleSize: cfg.schemaSampleSize,
 	}
@@ -184,18 +185,24 @@ type conn struct {
 	exec             *mongosql.Executor
 	starMode         StarMode
 	schemaSampleSize int
+	closeHook        func() error
 	closed           bool
 }
 
 var (
 	_ driver.Conn               = (*conn)(nil)
 	_ driver.ConnPrepareContext = (*conn)(nil)
+	_ driver.NamedValueChecker  = (*conn)(nil)
 	_ driver.Pinger             = (*conn)(nil)
 	_ driver.QueryerContext     = (*conn)(nil)
 	_ driver.ExecerContext      = (*conn)(nil)
 	_ driver.SessionResetter    = (*conn)(nil)
 	_ driver.Validator          = (*conn)(nil)
 )
+
+func (c *conn) CheckNamedValue(nv *driver.NamedValue) error {
+	return checkNamedValue(nv)
+}
 
 func (c *conn) Ping(ctx context.Context) error {
 	if c.closed {
@@ -228,7 +235,13 @@ func (c *conn) PrepareContext(_ context.Context, query string) (driver.Stmt, err
 }
 
 func (c *conn) Close() error {
+	if c.closed {
+		return nil
+	}
 	c.closed = true
+	if c.closeHook != nil {
+		return c.closeHook()
+	}
 	return nil
 }
 
@@ -289,10 +302,15 @@ type stmt struct {
 }
 
 var (
-	_ driver.Stmt             = (*stmt)(nil)
-	_ driver.StmtExecContext  = (*stmt)(nil)
-	_ driver.StmtQueryContext = (*stmt)(nil)
+	_ driver.Stmt              = (*stmt)(nil)
+	_ driver.StmtExecContext   = (*stmt)(nil)
+	_ driver.StmtQueryContext  = (*stmt)(nil)
+	_ driver.NamedValueChecker = (*stmt)(nil)
 )
+
+func (s *stmt) CheckNamedValue(nv *driver.NamedValue) error {
+	return checkNamedValue(nv)
+}
 
 func (s *stmt) Close() error {
 	s.closed = true
@@ -361,6 +379,18 @@ func (r *execResult) RowsAffected() (int64, error) {
 	default:
 		return 0, nil
 	}
+}
+
+func checkNamedValue(nv *driver.NamedValue) error {
+	if nv.Name != "" {
+		return fmt.Errorf("mongosql/driver: named parameter %q is not supported; use positional '?' or '$1' placeholders", nv.Name)
+	}
+	v, err := isql.NormalizeParamValue(nv.Value)
+	if err != nil {
+		return fmt.Errorf("mongosql/driver: %w", err)
+	}
+	nv.Value = v
+	return nil
 }
 
 func namedValuesToArgs(named []driver.NamedValue) ([]any, error) {

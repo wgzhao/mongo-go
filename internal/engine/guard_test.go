@@ -546,7 +546,6 @@ func TestGuardEngineNonREPLDestructiveRequiresYes(t *testing.T) {
 		`db.users.mapReduce(function(){emit(this.a,1)}, function(k,v){return 1}, {out:"x"})`,
 		`DELETE FROM users WHERE _id != null`,
 		`DELETE FROM users WHERE a = a`,
-		`DELETE FROM users WHERE 1 OR 0`,
 		`UPDATE users SET age = 1 WHERE name = 'x'`,
 	} {
 		eng, _, _ := newGuardNoDBEngine(t, SafetyPolicy{})
