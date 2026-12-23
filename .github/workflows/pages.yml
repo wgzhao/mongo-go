@@ -12,6 +12,9 @@ on:
       - ".github/workflows/pages.yml"
   release:
     types: [published]
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -26,6 +29,7 @@ concurrency:
 jobs:
   build:
     name: Build Static Site & SQL WASM
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -46,7 +50,10 @@ jobs:
 
           TAG="${{ github.event.release.tag_name }}"
           if [ -z "${TAG}" ]; then
-            TAG="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+            TAG="$(git -c versionsort.suffix=- tag -l 'v*' --sort=-v:refname | grep -v '-' | head -n 1 || true)"
+          fi
+          if [ -z "${TAG}" ]; then
+            TAG="$(git -c versionsort.suffix=- tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
           fi
           if [ -n "${TAG}" ]; then
             printf 'window.MONGO_GO_VERSION = "%s";\n' "${TAG}" > _site/version.js
