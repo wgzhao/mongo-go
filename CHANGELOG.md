@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-23
+
+First General Availability (GA) release of **mongo-go** — a pure Go, zero-CGO MongoDB 4.0+ shell with a built-in SQL-like query engine.
+
+### Highlights
+
+- **Built-in SQL Engine & `EXPLAIN ANALYZE`**: Query and modify MongoDB collections with mysql/psql-style `SELECT`, `WHERE`, `GROUP BY`/`HAVING`, same-database equality `INNER`/`LEFT JOIN`, `WITH` CTEs, derived tables, `UNNEST`, `CASE WHEN`, scalar functions, strict SQL three-valued `NULL` semantics, `INSERT ... ON CONFLICT`, `UPDATE`, `DELETE`, offline `EXPLAIN`, and `EXPLAIN ANALYZE SELECT` with index advice.
+- **Interactive REPL & DBA Ergonomics**: Context-aware Tab completion (SQL, JS, meta-commands, indexes/fields), real-time syntax highlighting, persistent redacted history (`~/.mongo-go_history`, `\history`), external editor (`\e`), interactive pager (`PAGER` / `\pset pager`), live query monitoring (`\watch --diff` / `--diff-only`), runtime connection switching (`\connect`), `--shell` init scripts, first-run `\hints`, and fast `_id`-descending `DESCRIBE` / `\d` (default `20` docs, `5s` timeout cap, explicit `SAMPLE [n]`).
+- **Unified Safety & Credential Protection**: Single session-level `WriteGuard` (`--readonly`, `--dry-run`, `--yes`, interactive destructive confirmation, `0/1/2/3/4` exit-code contract), opt-in machine-bound `AES-256-GCM` encrypted profile passwords (`--save-password`), `MONGO_GO_PASSWORD`, and credential redaction across output, errors, and history.
+- **Multi-Platform Distribution**: Static zero-CGO archives for Linux, macOS, and Windows, plus Linux `.deb` / `.rpm` packages (nFPM + Gemfury) and outer shell completion (`mongo-go completion bash|zsh|fish`).
+
+### Fixed & Maintenance (since `v1.0.0-rc3`)
+
+- **Release packaging (`nfpm.yaml`) (#66)**: Enabled environment variable expansion for `BIN_PATH` so nFPM resolves the staged Linux binary cleanly during `.deb` / `.rpm` packaging.
+- **CI workflow scheduling (`.github/workflows/ci.yml`) (#67, #68)**: Switched scheduled CI runs to weekly cadence and skipped redundant push triggers alongside pull-request checks.
+
+> Consolidates all changes from `v1.0.0-rc1`, `v1.0.0-rc2`, and `v1.0.0-rc3` below.
+
 ## [1.0.0-rc3] - 2026-12-22
 
 ### Added
